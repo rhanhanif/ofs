@@ -271,6 +271,18 @@ the firmware loads itself. For a BIOS USB stick, write `build/bios/ofs-bios.img`
   sixteenth inode and the ninth handle. A forked child shares the body of an open
   file and not the position in it: the parent, after the wait, reads at its own
   offset and finds the bytes its child wrote there.
+- and there is **a console a program can talk to**: `tty_read` blocks when the ring
+  is empty instead of returning `-EAGAIN`, and the wait is real — two processes ask
+  for a character, one key arrives, exactly one of them receives it, and the other
+  finds the ring empty and blocks again. A process that asks for a character at a
+  pointer it may not write is refused with `-EFAULT` *before* a character is spent
+  on it; a process that asks for two bytes and finds one gets one. The kernel
+  echoes nothing: what appears on screen is what the program prints, which is why
+  the same slice adds `tty_write`, a raw byte channel with no pid prefix. And the
+  shell is a real ring-3 program: it prompts, echoes as it reads, handles
+  backspace, runs `echo`, `help` and `exit`, and says `bogus: no such command` to
+  everything else — the boot test asserts the transcript, not the code that
+  produced it.
 
 ![P1 boot slice console](docs/images/p1-console.png)
 
@@ -284,9 +296,9 @@ OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd make test
 ### Not there yet
 
 SMP, demand paging, threads, priorities, and the UEFI secure-boot/Ed25519 path.
-Those are the next slices. Nothing reads the keyboard yet: the ring has a reader,
-but no call lets a process drain it, and there is no shell to want one. The driver
-keeps no modifier state, so `Shift`+`a` is `a`; the layout is compiled in; `E0`
+Those are the next slices. There is no pipe yet: the last syscall of the P1 line
+is the one that connects two programs, and the shell runs its commands itself.
+The keyboard driver keeps no modifier state, so `Shift`+`a` is `a`; the layout is compiled in; `E0`
 keys produce nothing, and key repeat is not synthesized. The filesystem has one
 directory and no `unlink`, so a body a program writes is never returned: the 64
 KiB ceiling and the sixteen-inode table are what bound it. `fork` copies rather
@@ -297,6 +309,7 @@ The kernel now runs entirely in the top 2 GiB, which
 another one, which [`specs/process-lifecycle.md`](specs/process-lifecycle.md)
 documents, a process can replace itself, which
 [`specs/exec.md`](specs/exec.md) documents, there are files to open, read and
-write, which [`specs/ramfs.md`](specs/ramfs.md) documents, and a key pressed on
-the keyboard reaches a buffer the kernel can read, which
-[`specs/keyboard.md`](specs/keyboard.md) documents.
+write, which [`specs/ramfs.md`](specs/ramfs.md) documents, a key pressed on the
+keyboard reaches a buffer the kernel can read, which
+[`specs/keyboard.md`](specs/keyboard.md) documents, and a process can wait for that
+key and be woken by it, which [`specs/tty.md`](specs/tty.md) documents.

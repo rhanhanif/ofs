@@ -46,6 +46,7 @@ mod sched;
 mod serial;
 mod syscall;
 mod time;
+mod tty;
 mod user;
 
 use bootinfo::{BootInfo, BOOT_VERSION, BOOT_INFO_SIZE};
@@ -608,6 +609,12 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     // --- 8d. the filesystem, from ring 3 -----------------------------------
     // After `exec`, because the filesystem's seed set is what `exec` resolves.
     sched::fs_self_test();
+
+    // --- 8e. the console's input side, and the shell that wants it ---------
+    // Last of the process tests: it is the only one that expects keystrokes
+    // during `run()`, and the only one whose transcript a reader of this log is
+    // meant to follow as a session.
+    tty::self_test();
 
     // --- 9. the screen really has text on it ------------------------------
     let ink = console::self_test();

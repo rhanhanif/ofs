@@ -21,6 +21,7 @@
 //! Requirements: `specs/scheduler.md`, `specs/process-lifecycle.md`.
 
 use core::arch::global_asm;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::console;
 use crate::fs::{OpenFile, MAX_HANDLES};
@@ -64,12 +65,23 @@ impl Resume {
     }
 }
 
+/// What a blocked process is waiting for (`specs/process-lifecycle.md` L10,
+/// `specs/tty.md` T4).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WaitFor {
+    /// A child, or any child when the pid is zero, to end.
+    Child(u64),
+    /// A character to appear in the console's input ring. The wake is the timer's
+    /// job (`specs/tty.md` T5): the keyboard handler's is to take the byte.
+    Input,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Free,
     Ready,
     Running,
-    /// Blocked in `proc_wait`, waiting for a child to end.
+    /// Blocked, and `wait` says on what.
     Waiting,
     /// Ended, and the scheduler has not finished leaving its stack yet.
     Dead,
@@ -88,7 +100,7 @@ struct Process {
     exit_value: u64,
     exit_faulted: bool,
     /// What this process is blocked on while it is in `Waiting`.
-    wait_pid: u64,
+    wait: WaitFor,
     /// How to resume it, and where.
     resume: Resume,
     /// `None` once the process has been reaped.
@@ -101,6 +113,11 @@ struct Process {
     /// bytes, so `fork` copies the table and both processes keep reading where they
     /// were (`specs/ramfs.md` F7).
     handles: [OpenFile; MAX_HANDLES],
+    /// Whether the first block on input has been printed. A shell blocks for every
+    /// character it reads, and a log line per keystroke buries the transcript that
+    /// line is meant to sit beside; the counter is the per-block evidence
+    /// (`specs/tty.md` T4).
+    blocked_reported: bool,
 }
 
 impl Process {
@@ -110,12 +127,13 @@ impl Process {
         parent: 0,
         exit_value: 0,
         exit_faulted: false,
-        wait_pid: 0,
+        wait: WaitFor::Child(0),
         resume: Resume::Frame,
         space: None,
         kernel_top: 0,
         rsp: 0,
         handles: [OpenFile::EMPTY; MAX_HANDLES],
+        blocked_reported: false,
     };
 }
 
@@ -142,7 +160,11 @@ static mut PROCESSES: [Process; MAX_PROCESSES] = [
 static mut CURRENT: usize = 0;
 /// True between the first `run` and the last process ending. A tick that arrives
 /// while it is false is an ordinary tick during bring-up, not a missed switch.
-static mut RUNNING: bool = false;
+///
+/// Atomic, not a plain flag: it is written immediately before a wait loop that
+/// halts, and a store the compiler is free to sink past that loop is a storm of
+/// switches taken out of a process that has already ended (`specs/tty.md` T4).
+static RUNNING: AtomicBool = AtomicBool::new(false);
 static mut NEXT_PID: u64 = 1;
 /// Physical frame holding every process's kernel stack, divided into slots.
 static mut ARENA: u64 = 0;
@@ -152,6 +174,9 @@ static mut SWITCHES: u64 = 0;
 /// never blocked would leave this at zero, so it is the counter that proves the
 /// parent actually waited instead of spinning (`specs/process-lifecycle.md` L10).
 static mut BLOCKS: u64 = 0;
+/// Times a process blocked on input was made runnable again. The character is the
+/// interrupt's evidence; this counter is the scheduler's (`specs/tty.md` T5).
+static mut WAKES: u64 = 0;
 /// Forks that produced a child.
 static mut FORKS: u64 = 0;
 /// Execs that replaced an image, and `proc_exec` calls that were made at all.
@@ -331,11 +356,12 @@ pub fn init() {
         PREEMPTIONS = 0;
         SWITCHES = 0;
         BLOCKS = 0;
+        WAKES = 0;
         FORKS = 0;
         EXECS = 0;
         EXEC_ATTEMPTS = 0;
         CURRENT = 0;
-        RUNNING = false;
+        RUNNING.store(false, Ordering::SeqCst);
     }
 
     // The MSRs the syscall instruction uses are configured once; which stack the
@@ -432,11 +458,12 @@ pub fn create(image: &[u8], poison: bool) -> Option<u64> {
         process.parent = 0;
         process.exit_value = 0;
         process.exit_faulted = false;
-        process.wait_pid = 0;
+        process.wait = WaitFor::Child(0);
         process.resume = Resume::Frame;
         process.kernel_top = top;
         process.rsp = rsp;
         process.handles = [OpenFile::EMPTY; MAX_HANDLES];
+        process.blocked_reported = false;
         process.space = Some(space);
     }
 
@@ -574,15 +601,51 @@ fn wake_parent(parent: u64, child_pid: u64) {
     unsafe {
         for index in 0..MAX_PROCESSES {
             let process = &mut *process(index);
-            if process.pid != parent
-                || process.state != State::Waiting
-                || (process.wait_pid != 0 && process.wait_pid != child_pid)
-            {
+            if process.pid != parent || process.state != State::Waiting {
                 continue;
+            }
+            match process.wait {
+                // `proc_wait` with a pid waits for that one, with zero for any.
+                WaitFor::Child(target) if target == 0 || target == child_pid => {}
+                _ => continue,
             }
             process.state = State::Ready;
             return;
         }
+    }
+}
+
+/// Wakes every process blocked on input, and counts it.
+///
+/// All of them, not one: with one character and two readers the queue decides who
+/// gets it, because the loser re-checks the ring, finds it empty, and blocks
+/// again (`specs/tty.md` T6). Choosing a winner here would need the scheduler to
+/// know how many bytes exist and to hand them out, which is the ring's job.
+fn wake_input_waiters() {
+    // SAFETY: single-threaded; every index is in range.
+    unsafe {
+        for index in 0..MAX_PROCESSES {
+            let process = &mut *process(index);
+            if process.state == State::Waiting && process.wait == WaitFor::Input {
+                process.state = State::Ready;
+                WAKES += 1;
+            }
+        }
+    }
+}
+
+/// True when some process is blocked on input, which the timer can still wake.
+///
+/// The state matters as much as the reason: a process that has ended keeps the
+/// reason it last blocked with, and counting that as a waiter would make the
+/// scheduler idle for a reader that is itself dead.
+fn input_waiter_exists() -> bool {
+    // SAFETY: single-threaded; every index is in range.
+    unsafe {
+        (0..MAX_PROCESSES).any(|index| {
+            let process = &*process(index);
+            process.state == State::Waiting && process.wait == WaitFor::Input
+        })
     }
 }
 
@@ -616,10 +679,31 @@ unsafe fn resume_saved(index: usize) -> ! {
 pub fn on_tick(frame: u64) -> Option<u64> {
     // SAFETY: called from the timer handler, single CPU, interrupts off.
     unsafe {
-        if !RUNNING {
+        // The keyboard handler's job is to take the byte, so the wake is here: a
+        // process waiting for input becomes runnable on the tick after a character
+        // exists (`specs/tty.md` T5). Doing it in the handler would put the
+        // scheduler inside an interrupt, where it would have to be correct about a
+        // half-delivered byte as well.
+        //
+        // Before the `RUNNING` check on purpose: a process that is ending has no
+        // scheduling decision to make, but it may be idling for a reader to
+        // become runnable, and that reader is woken here.
+        if crate::kbd::pending() > 0 {
+            wake_input_waiters();
+        }
+        if !RUNNING.load(Ordering::SeqCst) {
             return None;
         }
         let current = CURRENT;
+        // Only a process that was actually running is preempted. A waiting one
+        // can be standing on this very stack -- the idle loop that blocks inside
+        // a call halts with its own frame on it -- and marking that process ready
+        // would make a wait that has no character behind it schedulable, which is
+        // the spin T4 forbids wearing a delay. Such a process is resumed by a
+        // wake and by nothing else.
+        if (*process(current)).state != State::Running {
+            return None;
+        }
         let next = next_ready(current)?;
 
         let running = &mut *process(current);
@@ -665,6 +749,44 @@ pub fn exit_current(value: u64, faulted: bool) -> ! {
     // chosen, or the scheduler would see nothing ready and call it a deadlock.
     wake_parent(parent, pid);
 
+    // A process blocked on input is woken by the scheduler, not by another
+    // process ending, so an empty ready set is not necessarily a deadlock: idle
+    // until a reader can run (`specs/tty.md` T5). `RUNNING` is cleared first so
+    // the tick does not also try to switch away from a process that is already
+    // dead.
+    if next_ready(dying).is_none() && input_waiter_exists() {
+        // The scheduler is out of the way until a reader exists to run.
+        RUNNING.store(false, Ordering::SeqCst);
+        loop {
+            if next_ready(dying).is_some() {
+                break;
+            }
+            if crate::kbd::pending() > 0 {
+                // A character exists, so the reading process can be made
+                // runnable right here. Waiting for the tick instead would be a
+                // wait on a tick that cannot arrive: the loop below halts with
+                // interrupts on, but a character that is *already* in the ring
+                // leaves this loop spinning with them off
+                // (`specs/tty.md` T5).
+                wake_input_waiters();
+                if next_ready(dying).is_none() {
+                    panic::panic_now("deadlock: a character is waiting and no reader can take it");
+                }
+                break;
+            }
+            // Nothing to hand over: sleep until a key raises the keyboard's line
+            // or the tick comes round. The count is atomic, so this test cannot be
+            // hoisted out of the loop.
+            crate::time::enable_interrupts();
+            // SAFETY: halting with interrupts enabled returns on the next
+            // interrupt, and a key raises the keyboard's line as the byte is
+            // queued in the controller.
+            unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
+            crate::time::disable_interrupts();
+        }
+        RUNNING.store(true, Ordering::SeqCst);
+    }
+
     // SAFETY: as above.
     let next = next_ready(dying);
 
@@ -693,7 +815,7 @@ pub fn exit_current(value: u64, faulted: bool) -> ! {
             // leaving, because the kernel code that called `run` was running with
             // them on and did not agree to give them up.
             unsafe {
-                RUNNING = false;
+                RUNNING.store(false, Ordering::SeqCst);
                 CURRENT = 0;
                 paging::load_cr3(paging::kernel_pml4());
                 finish(dying);
@@ -856,7 +978,7 @@ pub fn has_child(target: u64, parent: u64) -> bool {
 /// registers and the stack pointer and enters the next process; the return from
 /// this call happens when some other process's switch resumes the image saved
 /// here.
-pub fn block_on(wait_pid: u64) {
+pub fn block_until(reason: WaitFor) {
     // SAFETY: single-threaded, interrupts off (this is a syscall), and every index
     // is in range.
     unsafe {
@@ -864,26 +986,66 @@ pub fn block_on(wait_pid: u64) {
         let (pid, next) = {
             let process = &mut *process(current);
             process.state = State::Waiting;
-            process.wait_pid = wait_pid;
-            let next = match next_ready(current) {
-                Some(next) => next,
-                // Nobody could ever wake this process again. Spinning would be
-                // worse: it would hide the bug behind a hang.
-                None => panic::panic_now("deadlock: nothing can run while a process waits"),
-            };
-            (process.pid, next)
+            process.wait = reason;
+            match next_ready(current) {
+                Some(next) => (process.pid, Some(next)),
+                None => {
+                    // Nothing else can run. For a child that is a deadlock worth
+                    // naming; an input waiter, though, is woken by the timer, so
+                    // this process idles on its own kernel stack instead
+                    // (`specs/tty.md` T4). A parent waiting for a child that is
+                    // itself waiting for input is the same case.
+                    if !input_waiter_exists() {
+                        panic::panic_now("deadlock: nothing can run while a process waits");
+                    }
+                    (process.pid, None)
+                }
+            }
         };
-        console::print("[ofs-kernel] sched: pid ");
-        console::print_dec(pid);
-        if wait_pid == 0 {
-            console::println(" blocked in proc_wait for any child");
-        } else {
-            console::print(" blocked in proc_wait for pid ");
-            console::print_dec(wait_pid);
-            console::println("");
+        match reason {
+            WaitFor::Child(target) => {
+                console::print("[ofs-kernel] sched: pid ");
+                console::print_dec(pid);
+                if target == 0 {
+                    console::println(" blocked in proc_wait for any child");
+                } else {
+                    console::print(" blocked in proc_wait for pid ");
+                    console::print_dec(target);
+                    console::println("");
+                }
+            }
+            WaitFor::Input => {
+                let process = &mut *process(current);
+                if !process.blocked_reported {
+                    process.blocked_reported = true;
+                    console::print("[ofs-kernel] tty: pid ");
+                    console::print_dec(pid);
+                    console::println(" blocked on input");
+                }
+            }
         }
 
         BLOCKS += 1;
+
+        let Some(next) = next else {
+            // Idle rather than switch: there is no one to switch to, and the one
+            // thing that can end this wait is a character arriving. The condition
+            // is the ring's own atomic count, not this process's state: a plain
+            // read of `state` in a loop is a read the compiler may hoist out of
+            // the loop, which turns the wait into a spin that never notices its
+            // own end (`specs/tty.md` T4).
+            while crate::kbd::pending() == 0 {
+                crate::time::enable_interrupts();
+                // SAFETY: halting with interrupts enabled returns on the next
+                // interrupt; the timer arrives at least every 10 ms and a key
+                // raises the keyboard's line as soon as one is pressed.
+                core::arch::asm!("hlt", options(nomem, nostack));
+                crate::time::disable_interrupts();
+            }
+            (*process(current)).state = State::Running;
+            return;
+        };
+
         prepare(next);
 
         let current_process = &mut *process(current);
@@ -1178,7 +1340,7 @@ pub fn fork_current(args: &syscall::SyscallArgs) -> u64 {
         child.parent = parent_pid;
         child.exit_value = 0;
         child.exit_faulted = false;
-        child.wait_pid = 0;
+        child.wait = WaitFor::Child(0);
         child.resume = Resume::Frame;
         child.kernel_top = top;
         child.rsp = rsp;
@@ -1259,7 +1421,7 @@ pub fn run() -> usize {
     // SAFETY: single-threaded bring-up; the table is not touched concurrently.
     unsafe {
         crate::time::disable_interrupts();
-        RUNNING = true;
+        RUNNING.store(true, Ordering::SeqCst);
         prepare(index);
         ofs_sched_start((*process(index)).rsp)
     }
@@ -1272,6 +1434,32 @@ pub fn run() -> usize {
 pub fn stats() -> (u64, u64) {
     // SAFETY: single-threaded.
     unsafe { (SWITCHES, PREEMPTIONS) }
+}
+
+/// Blocks that gave up the CPU inside a syscall, and input waits the timer ended.
+///
+/// A reader that spun instead of blocking would leave the first number still and a
+/// wait that never happened would leave the second at zero (`specs/tty.md` T14).
+pub fn block_stats() -> (u64, u64) {
+    // SAFETY: single-threaded.
+    unsafe { (BLOCKS, WAKES) }
+}
+
+/// Forgets the block and wake counts, so a test reports on its own processes.
+pub fn reset_block_stats() {
+    // SAFETY: single-threaded, and the previous test has finished.
+    unsafe {
+        BLOCKS = 0;
+        WAKES = 0;
+    }
+}
+
+/// Forgets the recorded outcomes, so a test reports on its own processes.
+pub fn reset_outcomes() {
+    // SAFETY: single-threaded, and the previous test has finished.
+    unsafe {
+        OUTCOME_COUNT = 0;
+    }
 }
 
 /// The recorded outcomes, in the order the processes ended.
@@ -1398,6 +1586,7 @@ pub fn fork_self_test() {
     unsafe {
         OUTCOME_COUNT = 0;
         BLOCKS = 0;
+        WAKES = 0;
         FORKS = 0;
         EXECS = 0;
         EXEC_ATTEMPTS = 0;

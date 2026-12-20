@@ -22,6 +22,7 @@ document changes first.
 | [`address-space.md`](address-space.md) | Kernel virtual layout, direct map, mapping and frame rules | draft |
 | [`interrupts.md`](interrupts.md) | PIC/APIC setup, ACPI MADT discovery, IO APIC routing, timer and tick rules | draft |
 | [`keyboard.md`](keyboard.md) | PS/2 8042 controller, scancode sets, the keyboard ring buffer | draft |
+| [`tty.md`](tty.md) | `tty_read`/`tty_write`, blocking for input, waking a reader, the shell | draft |
 | [`heap.md`](heap.md) | Kernel heap window, block format, alignment and coalescing rules | draft |
 | [`user-mode.md`](user-mode.md) | Ring 3 entry and exit, ELF64 loading, the syscall entry path | draft |
 | [`scheduler.md`](scheduler.md) | Per-process address spaces, kernel stacks, preemptive round-robin | draft |

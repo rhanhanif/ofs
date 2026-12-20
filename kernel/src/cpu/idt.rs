@@ -636,6 +636,10 @@ pub extern "C" fn ofs_exception_dispatch(frame: *mut InterruptFrame) -> u64 {
         // the timer vector is offered a switch; every other interrupt returns to
         // whatever it interrupted.
         if f.vector == irq::TIMER_VECTOR as u64 {
+            // Before the scheduler looks for something to run: a scripted
+            // keystroke is due now, and the process it is for should be
+            // runnable by the time this tick decides (`specs/tty.md` T13).
+            crate::tty::pump();
             if let Some(next) = crate::sched::on_tick(here) {
                 return next;
             }

@@ -27,6 +27,27 @@ check_marker() {
     return 1
 }
 
+# check_marker_count LOG TEXT COUNT
+#
+# Requires the text to appear exactly COUNT times. Where `check_marker` proves
+# that something happened, this proves it happened once -- the difference between
+# "a reader took the character" and "every reader took the same character".
+check_marker_count() {
+    local log="$1"
+    local text="$2"
+    local want="$3"
+    # Occurrences, not lines: `tty_write` does not end a line, so two readers that
+    # both report can print on the same one, and `grep -c` would count them once.
+    local got
+    got=$(grep -oF -- "$text" "$log" | wc -l)
+    if [[ "$got" -eq "$want" ]]; then
+        echo "  ok   $text (x$want)"
+        return 0
+    fi
+    echo "  FAIL $text (expected $want, found $got)"
+    return 1
+}
+
 # check_kernel LOG QEMU_STATUS
 #
 # The kernel bring-up markers, the panic guard, and the exit status. QEMU is
@@ -215,6 +236,52 @@ check_kernel() {
     # F9: nothing is still open once the process that held it has ended.
     check_marker "$log" "[ofs-kernel] fs: 0 handles open, 16 inodes, 24 bytes owned" || fail=1
     check_marker "$log" "[ofs-kernel] fs self test passed" || fail=1
+
+    # --- the console, input side: a process can ask for a character --------
+    # specs/tty.md §5 maps each marker to the requirement it proves.
+    # T10/T11: the shell prompted and echoed what was typed at it.
+    check_marker "$log" "ofs> " || fail=1
+    # T12: the command it knows printed its argument. The typed line has to be a
+    # line of its own, not a substring of some longer line: a substring test would
+    # pass even if the shell echoed each character on a line of its own, and a
+    # kernel that echoed as well turns the line into `eecchhoo hhii`.
+    if ! grep -qxF -- "echo hi" "$log"; then
+        echo "  FAIL echo hi (the typed line is not on a line of its own)"
+        fail=1
+    else
+        echo "  ok   echo hi"
+    fi
+    if ! grep -qxF -- "hi" "$log"; then
+        echo "  FAIL hi (no line of its own after the command)"
+        fail=1
+    else
+        echo "  ok   hi"
+    fi
+    # ...and the one it does not know said so instead of doing something.
+    check_marker "$log" "bogus: no such command" || fail=1
+    # T13: the shell ended by itself, with status 0.
+    check_marker_count "$log" "tty: shell pid " 1 || fail=1
+    check_marker "$log" "[ofs-kernel] tty: the shell ran, echoed and exited" || fail=1
+    # T2: both readers asked for a character at an address they may not write,
+    # were refused, and were still handed their own character afterwards.
+    check_marker_count "$log" "tty: reader refused a bad buffer" 2 || fail=1
+    # T15: an unreadable range printed nothing and was refused rather than read.
+    check_marker_count "$log" "tty: reader refused a bad write" 2 || fail=1
+    # T4: every process that was handed a character printed exactly one block --
+    # the shell and both readers -- which is what "it stopped instead of spinning"
+    # looks like from outside.
+    check_marker_count "$log" " blocked on input" 3 || fail=1
+    # T5: at least one of them had to be made runnable again, because a parked
+    # process runs only after a wake.
+    check_marker "$log" " block(s), " || fail=1
+    check_marker "$log" " wake(s)" || fail=1
+    # T6/T14: two readers, two characters, and each character reached exactly one
+    # of them -- the count is what makes "one reader" an assertion.
+    check_marker_count "$log" 'tty: reader got "x"' 1 || fail=1
+    check_marker_count "$log" 'tty: reader got "y"' 1 || fail=1
+    check_marker_count "$log" "tty: reader pid " 2 || fail=1
+    check_marker "$log" "[ofs-kernel] tty: one character reached one reader, the other waited for the next" || fail=1
+    check_marker "$log" "[ofs-kernel] tty self test passed" || fail=1
 
     check_marker "$log" "[ofs-kernel] P1 slice complete" || fail=1
 

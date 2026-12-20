@@ -39,6 +39,10 @@ pub const FORK_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fork.elf
 pub const EXEC_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/exec.elf"));
 pub const EXEC_CHILD_IMAGE: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/exec-child.elf"));
+/// The shell: prompt, line editing, and three commands.
+pub const SH_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sh.elf"));
+/// A program that asks for one character and reports it.
+pub const READER_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ttyread.elf"));
 /// The image that exercises the filesystem calls.
 pub const FS_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fs.elf"));
 

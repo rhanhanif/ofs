@@ -103,6 +103,8 @@ returns `ENOSYS`.
 | `0x0502` | `domain_set_limits` | `handle, const struct limits *` | 0 |
 | `0x0600` | `dev_open` | `const char *path, u32 flags` | handle |
 | `0x0601` | `dev_mmap` | `handle, size_t len, u64 off` | addr |
+| `0x0610` | `tty_read` | `void *buf, size_t n` | bytes |
+| `0x0611` | `tty_write` | `const void *buf, size_t n` | bytes |
 | `0x0700` | `net_socket` | `u32 domain, u32 type, u32 proto` | handle |
 | `0x0701` | `net_bind` | `handle, const void *addr, u32 len` | 0 |
 | `0x0702` | `net_connect` | `handle, const void *addr, u32 len` | 0 |

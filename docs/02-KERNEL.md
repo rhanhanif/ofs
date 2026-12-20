@@ -259,6 +259,70 @@ became atomics, which the compiler may not fold, and the loop now `hlt`s until t
 next tick, which is what stops a 200 ms wait from burning a core. Either alone
 passes; the atomics are the correctness argument.
 
+#### 2.1.4 The console, and the first process that waited
+
+[`specs/tty.md`](../specs/tty.md) is the contract.
+
+The keyboard slice ended with a buffer and no reader. Handing a character to a
+process is four instructions; making a process *wait* for one is the whole slice,
+and it turned out to be four separate problems.
+
+**The wait itself.** A process that asks for a character when the ring is empty
+gives up the CPU with the reason `Input` — the same `block_until` that `proc_wait`
+already used, with a second reason worth distinguishing, because a child and a
+byte are woken by different things. If nothing else can run, the process idles on
+its own kernel stack: `sti; hlt; cli` in a loop, with the loop's condition taken
+from the ring's atomic count and not from the process's own state. That choice is
+the lesson from the keyboard slice applied one level up: a plain read of state in
+a wait loop is a read the compiler may hoist out, which turns the wait into a spin
+that never notices its own end.
+
+**The wake, in the scheduler.** `wake_input_waiters` makes every process waiting
+on `Input` runnable when a character exists. It is called from the timer tick, and
+from the scheduler's own idle loop, and never from the keyboard handler: the
+handler's job is to take the byte, and a handler that knew about the scheduler
+would have to be correct about the scheduler inside an interrupt.
+
+The third problem was not a tty problem at all, and it is the same lesson a third
+time. The scheduler's `RUNNING` flag was a plain `static mut`, written immediately
+before a wait loop that halted; the compiler sank the store past the loop, so the
+tick still believed a process that had already ended was running, and switched away
+from it in the middle of `proc_exit`. The process's slot was never freed and the
+next exit found a dead process in the ready set. The flag is an `AtomicBool` now,
+and — more to the point — no wait loop reads it any more: both of them wait on the
+ring's atomic count, which is state the compiler cannot fold and which is also the
+thing they actually care about.
+
+The fourth was the reverse: the tick preempted a process whose frame happened to be
+on the current stack even when that process was `Waiting`, which made a wait
+schedulable and hid a missing wake. `on_tick` now requires `State::Running` before
+it touches a process, so a blocked reader is resumed by a wake and by nothing else.
+
+Both were found by the boot test while this slice was being built. Neither is
+observable in the shape it ended in — reverting either one leaves the test green,
+and [`specs/tty.md`](../specs/tty.md) §5.1 records that as "no difference" rather
+than pretending the test still catches them. The atomic and the state check stay
+because they are the invariant, not because a test would fail without them.
+
+**The output side, in one call.** A prompt and an echo have to be printed exactly
+as the program means them, and `log_write` is not that: it prefixes the pid and
+ends the line, which is right for a kernel log and wrong for `ofs> `. `tty_write`
+prints the bytes and nothing else, which is what makes the shell's transcript
+readable — and what makes the kernel's refusal to echo a decision the reader can
+see.
+
+**The shell.** `sh` is a ring-3 program: prompt, read one character, echo it,
+handle `0x08` by printing backspace, space, backspace, end the line on `\n`, and
+run `echo`, `help` or `exit`. One character per call on purpose, so that a key
+typed while the previous line runs is not swallowed by a buffered read.
+
+The self test types through the controller rather than around it. After `run()`
+the timer is the only code still executing in kernel mode, so each scripted byte
+is armed for a tick and injected into the 8042's output buffer; the byte then
+takes the real path through IRQ 1, the IO APIC, the handler and the ring. That is
+slower than a direct poke and it is the difference between testing the console and
+testing a copy of it.
+
 ### 2.2 Memory management
 
 - Physical allocator: buddy plus per-CPU page cache.

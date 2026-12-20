@@ -434,6 +434,27 @@ fn inject(scancode: u8) {
     }
 }
 
+/// Types one character, by finding its make code in the table for the set in use.
+///
+/// The reverse lookup is the point: the caller names a character, and which byte
+/// that is depends on how this controller is translating (`specs/tty.md` T13). It
+/// also means a scripted line is written as the text it spells.
+pub fn inject_character(character: u8) -> bool {
+    let table: &[(u8, u8); 64] = match unsafe { SET } {
+        ScancodeSet::One => &SET_ONE,
+        ScancodeSet::Two => &SET_TWO,
+    };
+    // Several scancodes can carry the same character -- the keypad's digits sit
+    // next to the main row's -- and any of them is a real key for it.
+    for (scancode, mapped) in table {
+        if *mapped == character {
+            inject(*scancode);
+            return true;
+        }
+    }
+    false
+}
+
 /// Injects scancodes and checks what arrived.
 ///
 /// Runs after interrupts are on, because the point is the interrupt path.

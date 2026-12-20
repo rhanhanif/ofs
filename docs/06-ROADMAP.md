@@ -64,6 +64,7 @@ PS/2, serial and framebuffer console.
 | Kernel heap: boundary tags, coalescing, `GlobalAlloc` over `Box`/`Vec` | done |
 | IO APIC programming, MADT interrupt source overrides | done |
 | PS/2 keyboard: 8042, both scancode sets, 64-byte ring | done |
+| `tty_read`/`tty_write`: blocking input, waking a reader, ring-3 shell | done |
 | SMP: AP trampoline, per-CPU data | not started |
 | Demand paging, VMA tree | not started |
 | ELF64 loader, per-process user window, `iretq` into ring 3 | done |

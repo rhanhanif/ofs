@@ -42,6 +42,8 @@ const SYS_FILE_WRITE: u64 = 0x0103;
 const SYS_FILE_SEEK: u64 = 0x0104;
 const SYS_FILE_STAT: u64 = 0x0105;
 const SYS_FILE_READDIR: u64 = 0x0107;
+const SYS_TTY_READ: u64 = 0x0610;
+const SYS_TTY_WRITE: u64 = 0x0611;
 const SYS_LOG_WRITE: u64 = 0x0900;
 
 // --- Error codes (specs/syscall-ofs.md §6) ---------------------------------
@@ -339,6 +341,31 @@ fn log_write(level: u32, message: u64, length: u64) -> u64 {
     length
 }
 
+/// `tty_read(buf, n)`: up to `n` characters, blocking while there are none.
+///
+/// The whole range is checked before a character is taken, so a call that fails
+/// with `-EFAULT` has consumed nothing (`specs/tty.md` T2). Running with
+/// interrupts off is fine: a call that must wait gives up the CPU through
+/// `tty::read`, which is the same path `proc_wait` takes.
+fn tty_read(buffer: u64, length: u64) -> u64 {
+    let Ok(destination) = user_bytes_mut(buffer, length) else {
+        return EFAULT as u64;
+    };
+    crate::tty::read(destination) as u64
+}
+
+/// `tty_write(buf, n)`: raw bytes, no prefix and no newline.
+///
+/// The console's output side for a program that is drawing a prompt rather than
+/// writing a log line (`specs/tty.md` T15).
+fn tty_write(buffer: u64, length: u64) -> u64 {
+    let Ok(bytes) = user_bytes(buffer, length) else {
+        return EFAULT as u64;
+    };
+    crate::tty::write(bytes);
+    length
+}
+
 /// Checks that `address` may be written as four bytes by the caller.
 ///
 /// The write is done by the kernel at ring 0, so the check has to be the strict
@@ -397,7 +424,7 @@ fn proc_wait(pid: u64, status: u64, flags: u64) -> u64 {
         if !sched::has_child(pid, me) {
             return ECHILD as u64;
         }
-        sched::block_on(pid);
+        sched::block_until(sched::WaitFor::Child(pid));
     }
 }
 
@@ -564,6 +591,8 @@ pub extern "C" fn ofs_syscall_dispatch(args: *const SyscallArgs) -> u64 {
         SYS_FILE_SEEK => file_seek(args.a1, args.a2 as i64, args.a3 as u32),
         SYS_FILE_STAT => file_stat(args.a1, args.a2),
         SYS_FILE_READDIR => file_readdir(args.a1, args.a2, args.a3),
+        SYS_TTY_READ => tty_read(args.a1, args.a2),
+        SYS_TTY_WRITE => tty_write(args.a1, args.a2),
         SYS_LOG_WRITE => log_write(args.a1 as u32, args.a2, args.a3),
         _ => ENOSYS as u64,
     }
