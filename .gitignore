@@ -1,0 +1,22 @@
+# Local Indonesian working copies — not published (repo is English-only)
+docs/id/
+
+# Build output
+/build/
+/out/
+/target/
+*.iso
+*.img
+*.o
+*.a
+*.so
+*.elf
+*.efi
+*.bin
+
+# Editor and OS noise
+.idea/
+.vscode/
+*.swp
+.DS_Store
+*~

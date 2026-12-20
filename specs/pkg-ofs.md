@@ -1,0 +1,190 @@
+# `.ofs` Package Format
+
+**Version:** 0.1 · **Status:** draft · **Applies to:** `ofs-pkg`, `ofs-store`,
+`ofs-build`
+
+## 1. Scope
+
+Defines the on-disk container, the payload archive, the manifest, and the
+signing rules for every OFS installable object: applications, runtimes, drivers,
+themes, kernel updates, and wrapped Windows or Android payloads.
+
+## 2. Container layout
+
+```
+offset  size   content
+0x00    8      magic "OFSPKG\0\0"
+0x08    2      format major (u16le) = 1
+0x0A    2      format minor (u16le) = 0
+0x0C    4      header length (u32le)
+0x10    4      flags (u32le): bit0 signed, bit1 delta, bit2 encrypted(none yet)
+0x14    8      total file length (u64le)
+0x1C    8      payload offset (u64le)
+0x24    8      payload length (u64le)
+0x2C    8      manifest offset (u64le)
+0x34    4      manifest length (u32le)
+0x38    4      cbor length (u32le)
+0x3C    4      cbor offset follows header (u32le, relative to 0x40)
+0x40    ...    CBOR metadata header
+        ...    manifest (UTF-8 TOML)
+        ...    payload (ofsarc stream)
+        ...    SBOM (canonical CBOR, sorted by path)
+        ...    signature block
+```
+
+All offsets are absolute from the start of the file. Fields are fixed-width and
+little-endian; readers MUST reject a file whose declared total length differs
+from the actual file size.
+
+## 3. CBOR metadata header
+
+Canonical CBOR (RFC 8949 §4.2: shortest form, definite lengths, map keys sorted
+by encoded bytes). Required keys:
+
+| Key | Type | Meaning |
+|---|---|---|
+| `id` | text | reverse-DNS package identifier, `[a-z0-9._-]`, 3–128 chars |
+| `version` | text | SemVer 2.0.0 |
+| `arch` | text | `x86_64` (only value in v1) |
+| `kind` | text | `app`, `runtime`, `driver`, `theme`, `kernel`, `meta` |
+| `runtime` | text | `native`, `win32-x86_64`, `win32-x86`, `android`, `linux-elf` |
+| `payload_hash` | bytes(32) | BLAKE3 of the payload region |
+| `manifest_hash` | bytes(32) | BLAKE3 of the manifest region |
+| `sbom_hash` | bytes(32) | BLAKE3 of the SBOM region |
+| `installed_size` | uint | bytes after extraction |
+| `api_min` | text | minimum `ofs_api` version required |
+
+Optional: `epoch` (int, default 0), `conflicts` (array of ids),
+`provides` (array of virtual ids), `signer` (text), `build_id` (text).
+
+## 4. Manifest
+
+Human-readable TOML. The CBOR header is authoritative for machine decisions; the
+manifest documents intent and provides capability requests.
+
+```toml
+[app]
+id = "com.vendor.notepadpp"
+name = "Notepad++"
+version = "8.7.1"
+kind = "app"
+runtime = "win32-x86_64"
+entry = "notepad++.exe"
+summary = "Text editor"
+license = "GPL-3.0-or-later"
+homepage = "https://example.invalid"
+
+[requires]
+ofs_api = ">=1.2"
+runtimes = ["ofs-win32>=1.0"]
+
+[caps]
+fs = ["/state/{app}/**", "/home/{user}/Documents/**"]
+net = []
+input = ["keyboard", "pointer"]
+display = ["window"]
+devices = []
+```
+
+`{app}` and `{user}` are expanded by the installer. Capability names are defined
+in [`sandbox.md`](sandbox.md).
+
+Validation rules:
+
+1. `caps` is mandatory, even if empty, for `kind = "app"`.
+2. No capability may grant write access to `/system` unless
+   `kind = "driver"` or `kind = "kernel"`.
+3. `entry` MUST exist in the payload and MUST match the declared `runtime`.
+
+## 5. Payload: `ofsarc`
+
+A simple, verifiable archive:
+
+```
+"OFSARC\0\0" | u32 block_size (default 65536) | u32 file_count
+repeated record:
+   u8  type            (0 = file, 1 = dir, 2 = symlink, 3 = hardlink)
+   varint path_len
+   bytes path          (UTF-8, no leading '/', no "..", no control chars)
+   varint mode         (POSIX mode bits, only 0o777 and setuid stripped)
+   varint mtime        (seconds since epoch)
+   varint size         (0 for dir/symlink)
+   varint data_len     (compressed length, 0 for dir/symlink)
+   bytes  data         (compressed with OFSC)
+```
+
+- OFSC is a block codec with two modes: `fast` (LZ4-compatible dictionary-free,
+  ~500 MB/s decompression) and `dense` (zstd-level ratio, slower). The codec
+  identifier is stored per record.
+- Paths MUST be normalised and MUST NOT escape the install root.
+- Symbolic links MUST NOT be absolute and MUST NOT contain `..`.
+- Hardlinks are restricted to paths inside the same package.
+- Setuid/setgid bits are stripped; capabilities are granted only via `caps`.
+
+## 6. SBOM
+
+Canonical CBOR array of `{path, size, blake3, mode}` sorted by `path` bytes,
+plus a `provenance` map: `builder`, `build_time`, `source_ref` (commit hash),
+`reproducible` (bool). The installer MUST verify every extracted file against
+the SBOM and abort on mismatch.
+
+## 7. Signature block
+
+```
+u16 algos (bitmask) | u16 signer_count | u16 signature_len
+Ed25519 signature (64 bytes) over: header || CBOR || manifest || payload || SBOM
+key id (bytes(8)) = BLAKE3(public_key)[..8]
+public key (bytes(32))
+```
+
+Verification rules:
+
+1. At least one signature MUST verify against a key in the active trust set
+   (`/system/keys/{repo,author}`).
+2. In Developer Mode, unsigned packages MAY be installed; the action is logged
+   and the package is flagged `untrusted` permanently.
+3. A package whose `payload_hash` does not match the header MUST be rejected
+   before extraction.
+
+## 8. Installation sequence
+
+1. Read the fixed header; validate magic, version, lengths, total size.
+2. Verify `payload_hash`, `manifest_hash`, `sbom_hash`.
+3. Verify signature against the trust set.
+4. Parse the CBOR header and manifest; validate ids, capabilities, `entry`.
+5. Check dependency resolution against the target profile (see
+   [`generations.md`](generations.md)).
+6. Extract into the content-addressed store, verifying each file against the
+   SBOM.
+7. Create the app view (`/apps/<id>/root`), sandbox definition and launcher
+   entry.
+8. Commit a new generation atomically.
+
+Any failure at steps 1–8 MUST leave the previous generation active and collect
+partially written store objects.
+
+## 9. Delta packages
+
+`flags.delta = 1` marks a package whose manifest contains an `[delta]` table:
+
+```toml
+[delta]
+from = ["1.2.3", "1.2.4"]
+method = "bsdiff-ofs"     # block-level diff over SBOM entries
+```
+
+Applying a delta MUST produce byte-identical content to the full package; the
+installer verifies the resulting file hashes against the target SBOM.
+
+## 10. Compliance tests
+
+| ID | Test |
+|---|---|
+| `[pkg/2.1]` | truncated or length-mismatched container rejected |
+| `[pkg/3.2]` | non-canonical CBOR rejected |
+| `[pkg/4.3]` | manifest/entry mismatch rejected |
+| `[pkg/5.3]` | path traversal (`../`) rejected |
+| `[pkg/5.5]` | setuid bit stripped on extraction |
+| `[pkg/6.1]` | SBOM mismatch aborts and leaves no partial generation |
+| `[pkg/7.3]` | payload hash mismatch rejected before extraction |
+| `[pkg/9.1]` | delta result byte-identical to full package |

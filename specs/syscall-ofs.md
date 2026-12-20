@@ -1,0 +1,166 @@
+# Native Syscall ABI (`ofs_abi`)
+
+**Version:** 0.1 · **Status:** draft · **Applies to:** `ofs-kernel`,
+`ofs-libc`, `ofsrt`
+
+## 1. Scope
+
+Defines the native syscall interface used by OFS-native processes
+(`personality = OFS`). Linux, Win32 and Bionic personalities have their own
+entry tables that translate into the operations defined here.
+
+## 2. Calling convention
+
+| Item | Rule |
+|---|---|
+| Instruction | `syscall` (entry), `sysret` (return) |
+| Number | `%rax` |
+| Arguments | `%rdi`, `%rsi`, `%rdx`, `%r10`, `%r8`, `%r9` (max 6) |
+| Return | `%rax` |
+| Errors | `%rax` = negative `errno` in `[-1, -4095]`; `%rax >= 0` is success |
+| Clobbered | `%rcx`, `%r11` |
+| Stack | user stack preserved; kernel never uses the user stack |
+| Preservation | all other registers preserved across the call |
+
+Reserved for future extension: a seventh argument may be passed in `%r12` only
+for syscalls whose table entry is flagged `arity7`. Such syscalls are avoided
+unless necessary.
+
+## 3. Numbering scheme
+
+```
+0x0000 – 0x00FF   core process and memory
+0x0100 – 0x01FF   filesystem and VFS
+0x0200 – 0x02FF   IPC, ports, shared memory
+0x0300 – 0x03FF   synchronisation and time
+0x0400 – 0x04FF   capabilities and security
+0x0500 – 0x05FF   resource domains
+0x0600 – 0x06FF   devices and DMA
+0x0700 – 0x07FF   networking
+0x0800 – 0x08FF   graphics (KMS/DRM helpers)
+0x0900 – 0x09FF   debugging and tracing
+0x0A00 – 0x0FFF   reserved
+0x1000 – 0x1FFF   personality-specific private calls (never portable)
+```
+
+Numbers are assigned once and never reused. A removed call keeps its number and
+returns `ENOSYS`.
+
+## 4. Core table (v0.1)
+
+| # | Name | Args | Returns |
+|---|---|---|---|
+| `0x0001` | `proc_exit` | `int status` | never returns |
+| `0x0002` | `proc_fork` | – | pid |
+| `0x0003` | `proc_exec` | `const char *path, char **argv, char **envp` | never returns on success |
+| `0x0004` | `proc_wait` | `pid, int *status, u32 flags` | pid |
+| `0x0005` | `proc_getpid` | – | pid |
+| `0x0006` | `proc_spawn` | `const struct spawn_req *` | pid + handle |
+| `0x0010` | `mem_map` | `void *hint, size_t len, u32 prot, u32 flags, handle fd, u64 off` | addr |
+| `0x0011` | `mem_unmap` | `void *addr, size_t len` | 0 |
+| `0x0012` | `mem_protect` | `void *addr, size_t len, u32 prot` | 0 |
+| `0x0013` | `mem_advise` | `void *addr, size_t len, u32 advice` | 0 |
+| `0x0014` | `mem_remap` | `void *old, size_t oldlen, size_t newlen, u32 flags` | addr |
+| `0x0020` | `thread_create` | `const struct thread_req *` | tid |
+| `0x0021` | `thread_exit` | `int code` | never returns |
+| `0x0022` | `thread_yield` | – | 0 |
+| `0x0023` | `thread_setaffinity` | `tid, u64 mask` | 0 |
+| `0x0100` | `file_open` | `const char *path, u32 flags, u32 mode` | handle |
+| `0x0101` | `file_close` | `handle` | 0 |
+| `0x0102` | `file_read` | `handle, void *buf, size_t n` | bytes |
+| `0x0103` | `file_write` | `handle, const void *buf, size_t n` | bytes |
+| `0x0104` | `file_seek` | `handle, i64 off, u32 whence` | offset |
+| `0x0105` | `file_stat` | `handle, struct ofs_stat *` | 0 |
+| `0x0106` | `file_statat` | `handle dirfd, const char *path, u32 flags, struct ofs_stat *` | 0 |
+| `0x0107` | `file_readdir` | `handle, void *buf, size_t n` | bytes |
+| `0x0108` | `file_mkdir` | `handle dirfd, const char *path, u32 mode` | 0 |
+| `0x0109` | `file_unlink` | `handle dirfd, const char *path, u32 flags` | 0 |
+| `0x010A` | `file_rename` | `handle a, const char *pa, handle b, const char *pb, u32 flags` | 0 |
+| `0x010B` | `file_ioctl` | `handle, u64 request, void *arg` | value |
+| `0x010C` | `file_sync` | `handle, u32 flags` | 0 |
+| `0x0110` | `mount` | `const struct mount_req *` | 0 |
+| `0x0111` | `umount` | `const char *path, u32 flags` | 0 |
+| `0x0120` | `snap_create` | `handle subvol, const char *name, u32 flags` | snap id |
+| `0x0121` | `snap_activate` | `snap id, u32 flags` | 0 |
+| `0x0122` | `snap_list` | `void *buf, size_t n` | bytes |
+| `0x0200` | `port_create` | `u32 flags` | handle |
+| `0x0201` | `port_send` | `handle, const void *msg, size_t len, handle *handles, u32 nh` | 0 |
+| `0x0202` | `port_recv` | `handle, void *msg, size_t len, handle *handles, u32 *nh` | bytes |
+| `0x0203` | `port_wait` | `handle, u64 timeout_ns` | 0 |
+| `0x0210` | `shm_create` | `size_t len, u32 flags` | handle |
+| `0x0211` | `shm_map` | `handle, u32 prot` | addr |
+| `0x0300` | `wait_multi` | `const struct wait_req *reqs, u32 n, u64 timeout_ns` | index |
+| `0x0301` | `futex_wait` | `u32 *addr, u32 expected, u64 timeout_ns` | 0 |
+| `0x0302` | `futex_wake` | `u32 *addr, u32 count` | woken |
+| `0x0303` | `clock_get` | `u32 clock_id, struct ofs_timespec *` | 0 |
+| `0x0304` | `timer_create` | `const struct timer_req *` | handle |
+| `0x0400` | `cap_check` | `const char *name, u32 flags` | 0 |
+| `0x0401` | `cap_request` | `const char *name, u32 flags` | 0 |
+| `0x0402` | `cap_drop` | `const char *name` | 0 |
+| `0x0403` | `cap_delegate` | `handle proc, const char *name, u32 flags` | 0 |
+| `0x0500` | `domain_create` | `const struct domain_req *` | handle |
+| `0x0501` | `domain_attach` | `handle domain, pid` | 0 |
+| `0x0502` | `domain_set_limits` | `handle, const struct limits *` | 0 |
+| `0x0600` | `dev_open` | `const char *path, u32 flags` | handle |
+| `0x0601` | `dev_mmap` | `handle, size_t len, u64 off` | addr |
+| `0x0700` | `net_socket` | `u32 domain, u32 type, u32 proto` | handle |
+| `0x0701` | `net_bind` | `handle, const void *addr, u32 len` | 0 |
+| `0x0702` | `net_connect` | `handle, const void *addr, u32 len` | 0 |
+| `0x0703` | `net_send` | `handle, const void *buf, size_t n, u32 flags` | bytes |
+| `0x0704` | `net_recv` | `handle, void *buf, size_t n, u32 flags` | bytes |
+| `0x0800` | `drm_ioctl` | `handle, u64 request, void *arg` | value |
+| `0x0900` | `log_write` | `u32 level, const char *msg, size_t len` | 0 |
+
+## 5. Handles
+
+- Handles are opaque 32-bit values, per-process, never reused before wrap.
+- Handle `0` is invalid. `AT_FDCWD`-style convenience is provided by negative
+  sentinel values documented per call, never by `0`.
+- Handles carry rights (`read`, `write`, `exec`, `map`, `send`, `dup`). A call
+  that exceeds rights returns `EPERM`.
+
+## 6. Error codes
+
+The native ABI uses its own table; personality layers map to their own
+conventions (`errno`, `NTSTATUS`, Java exceptions).
+
+| Value | Name | Meaning |
+|---|---|---|
+| 1 | `EPERM` | capability missing |
+| 2 | `ENOENT` | not found |
+| 3 | `EBADF` | invalid handle |
+| 4 | `EAGAIN` | would block |
+| 5 | `ENOMEM` | out of memory |
+| 6 | `EACCES` | rights insufficient |
+| 7 | `EFAULT` | invalid user pointer |
+| 8 | `EEXIST` | already exists |
+| 9 | `ENOTDIR` | not a directory |
+| 10 | `EISDIR` | is a directory |
+| 11 | `EINVAL` | invalid argument |
+| 12 | `ENOSPC` | no space |
+| 13 | `EROFS` | read-only |
+| 14 | `ETIMEDOUT` | timeout |
+| 15 | `EINTR` | interrupted |
+| 16 | `ENOSYS` | not implemented |
+| 17 | `EBUSY` | busy |
+
+## 7. Requirements
+
+1. Kernel MUST validate every user pointer with an access-check helper; a fault
+   while copying returns `EFAULT` rather than killing the caller, except for
+   pointers passed to `user_copy_*` explicitly marked as must-fault.
+2. Syscalls MUST be restartable: `EINTR` is only returned for calls documented
+   as interruptible.
+3. No syscall may block indefinitely without a timeout variant.
+4. Any new syscall MUST have a negative test proving that missing capabilities
+   produce `EPERM`.
+
+## 8. Compliance tests
+
+| ID | Test |
+|---|---|
+| `[syscall/2.1]` | return convention and clobber list verified by a libc-level wrapper test |
+| `[syscall/4.1]` | every listed number exists and rejects invalid handles with `EBADF` |
+| `[syscall/5.2]` | handle rights enforced (`EPERM` on write to read-only handle) |
+| `[syscall/7.1]` | unmapped pointer yields `EFAULT`, process survives |
+| `[syscall/7.4]` | negative tests for all capability-gated calls |

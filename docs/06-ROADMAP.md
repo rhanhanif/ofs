@@ -1,0 +1,159 @@
+# 06 — Roadmap, Risks, Open Decisions
+
+## 1. Scheduling principles
+
+- Every phase has **testable acceptance criteria**, not "looks like it works".
+- Every phase produces **something the owner can actually use**.
+- Phases may overlap but never skip: Plasma before libc is a dead end.
+- Specifications precede code (`specs/` is written first, per decision D16).
+
+## 2. Phases
+
+### P0 — Boot foundation (3–6 weeks)
+
+| Work | Output |
+|---|---|
+| Repository skeleton, `ofs-build`, thin Makefile | `make iso` |
+| CI: headless QEMU (UEFI and BIOS) on every commit | status badge |
+| `boot/uefi`: own EFI application, GOP, memory map | "OFS boot" screen |
+| `boot/bios`: MBR stage1 plus stage2, VBE | same on legacy BIOS |
+| Long mode, early GDT/IDT, serial log, panic handler | readable serial log |
+| `ofs-mkfs` plus disk image | `ofs.img` |
+
+**Acceptance:** boots in QEMU UEFI, QEMU BIOS and a real laptop; clean shutdown.
+**Demo:** identity screen with memory map and framebuffer info.
+
+### P1 — Useful minimum kernel (2–4 months)
+
+Memory (paging, heap, demand paging, COW fork) · APIC, timers, SMP · scheduler ·
+native syscalls · ELF loader · user mode · early `ofs-libc` · shell · ramfs ·
+PS/2, serial and framebuffer console.
+
+**Acceptance:** `fork`/`exec`/`wait`/`pipe` suite passes; shell provides `ls`,
+`cat`, `echo`, `ps`; one hour of stress without a crash; boot under 2 seconds.
+**Demo:** interactive shell on an old laptop.
+
+### P2 — Storage, OFSFS, init (3–5 months)
+
+OFSFS v1 (COW, checksums, snapshots) · VFS · AHCI/NVMe/virtio-blk · GPT ·
+`ofs-init` plus unit graph · `ofs-log` · basic `ofs-udev` · `ofs-pkg` ·
+`ofs-snap`.
+
+**Acceptance:** install a package, reboot, still present; instant snapshot and
+rollback; clean fsck after 100 simulated power losses.
+**Demo:** installable OS with update and rollback.
+
+### P3 — System services and core Linux ABI (4–6 months)
+
+First 120+ Linux syscalls · procfs/sysfs subset · futex · epoll/signalfd/timerfd
+· full signals · sockets through `ofs-netd` · vDSO · `ofs-dbus` · `ofs-logind` ·
+`ofs-audiod` (PulseAudio protocol) · `ofs-libc` glibc ABI v0.5.
+
+**Acceptance:** real glibc binaries (coreutils, bash, curl) run unpatched.
+**Demo:** Linux command-line applications from another distribution running.
+
+### P4 — Graphics stack and L1 libc (5–8 months)
+
+DRM uAPI T1 · evdev input · `ofs-comp` · `ofs-text` · `ofs-ui` ·
+`ofs-egl`/`ofs-gles2` v0.5 · `ofs-greeter`.
+
+**Acceptance:** a graphical session with test clients; UI 1080p ≥ 60 fps on
+HD 4000; idle under 512 MB; compositor survives 24 hours.
+**Demo:** OFS greeter plus Wayland test applications on old hardware.
+
+### P5 — Compatibility ladder L2–L4 plus store and sandbox (6–10 months)
+
+libstdc++/libgcc/libm/pthread/zlib · `libwayland-ABI` · `libxkbcommon-ABI` ·
+`libinput-ABI` · `libdrm-ABI` · `libudev-ABI` · `ofs-polkit` · portal ·
+`ofs-store` daemon and GUI · capability sandbox · Developer Mode · TUF metadata.
+
+**Acceptance:** `.ofs` packages install inside a sandbox; a deliberately
+malicious test application is contained; delta updates work.
+**Demo:** unified store searching three catalogues at once.
+
+### P6 — Qt 6, KF6, KWin, Plasma 6 (6–12 months)
+
+Build the Qt 6 stack (Core, Gui, Widgets, Qml, Quick) against our ABI · KF6 ·
+KWin · Plasma · `ofs-x11` for legacy applications.
+
+**Acceptance:** real Plasma 6 session logs in, panels work, Qt applications
+open, session stable for 8 hours.
+**Demo:** Plasma 6 on OFS, on Intel HD 4000.
+
+### P7 — Integrated Win32 (12–24 months, after P6)
+
+W1 PE loader and `ntdll` → W2 `kernel32`/`msvcrt` → W3 `user32`/`gdi32` →
+W4 `comctl32`/`shell32`/`ole32` → W5 `msi`/`msix` → W6 WoW64 → W7 D3D subset →
+W8 `.bat` and `.ps1`.
+
+**Acceptance per stage:** W1–W2 real command-line tools; W3–W4 everyday GUI
+applications; W5 installers.
+**Demo:** a Windows application appears in the OFS launcher, opens a file from
+the user's home directory, with no prefix directory anywhere.
+
+### P8 — Android (12–24 months, can overlap P7)
+
+`libbionic` · ART port · minimal framework · graphics, audio and permission
+bridges · `ofs-dex` AOT · APK to `.ofs` wrapping · compatibility badges.
+
+**Acceptance:** Java-only APKs run; then APKs with native `.so` libraries.
+**Demo:** Android applications in OFS windows, one store.
+
+### P9 — Hardening and release (continuous)
+
+Reproducible builds · Secure Boot · self-hosted toolchain (`ofs-cc`, `ofs-as`) ·
+graphical installer · user documentation · beta programme.
+
+## 3. Honest timeline summary
+
+| Target | Estimate (one developer plus AI, part time) |
+|---|---|
+| Boots to shell | 3–6 weeks |
+| Installed OS with packages and snapshots | 6–10 months |
+| Graphical session running | 12–18 months |
+| Real Linux binaries running | 18–24 months |
+| Plasma 6 session | 30–48 months |
+| Windows GUI applications | 36–60 months |
+| Native APKs | 36–60 months |
+
+Context, not discouragement: Redox took roughly a decade of community work to
+reach a comparable stage, and SerenityOS similarly. With contributors the
+timeline compresses two to four times.
+
+## 4. Risks and mitigations
+
+| Risk | Impact | Mitigation |
+|---|---|---|
+| Scope too large (kernel + three runtimes + desktop + store) | Project stalls | Sequential phases, each usable; Win32 only after the desktop is stable |
+| GPU T3 driver work (i915/amdgpu uAPI) | No 3D | T0/T1 already display a full session; software 3D; T3 optional |
+| Plasma's systemd-adjacent dependencies | Plasma fails to log in | Own `ofs-greeter`, complete `ofs-logind`, early Qt build experiments |
+| Bionic plus ART complexity | Android delayed | Native-only first; ART as a staged port with a test suite |
+| "Zero dependencies" slows everything | Burnout | Documented bootstrap exemption; libraries written once serve three worlds |
+| Limited test hardware | Bugs survive | QEMU matrix plus two real machines (Ivy Bridge and one AMD) |
+| Legal (Windows API patents, .NET, Play Services) | Legal risk | Clean-room implementation from public documentation; no trademarks in names; `.ps1` low priority |
+| Solo burnout | Project stops | A demo per phase; this document as anchor; weekly small milestones |
+
+## 5. Open decisions
+
+| # | Question | Status |
+|---|---|---|
+| O1 | What does `OFS` stand for? | open |
+| O2 | License: GPL-3.0-or-later (proposed), MPL-2.0, or MIT/Apache-2.0? | proposed GPL-3.0-or-later |
+| O3 | Kernel module ABI: stable within a major version, or rebuild per release? | proposed rebuild per release |
+| O4 | Priority order of P7 versus P8 (Windows first or Android first)? | proposed Windows first |
+| O5 | Is ext4 write support required (dual-boot read-write) or is read-only enough? | proposed read-only first |
+| O6 | Is `.ps1` a serious target or a late nice-to-have? | proposed late |
+| O7 | Which real machine is the primary hardware test target? | open |
+
+## 6. First concrete steps
+
+Immediate work, in order:
+
+1. Finish `specs/` (boot protocol, syscalls, package format, sandbox, ABI lists).
+2. `boot/uefi`: EFI application that prints the banner and memory map.
+3. `boot/bios`: MBR stage1 plus stage2 reaching VBE graphics.
+4. `kernel/arch/x86_64`: entry, serial "hello", panic handler, shutdown.
+5. `scripts/test-boot.sh`: QEMU UEFI and BIOS smoke test wired into CI.
+
+Result: an ISO that actually boots on QEMU and a laptop, with readable logs —
+the foundation for every later phase.

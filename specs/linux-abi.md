@@ -1,0 +1,115 @@
+# Linux ABI Personality (`linux_abi`)
+
+**Version:** 0.1 · **Status:** draft · **Applies to:** `ofs-kernel`,
+`ofs-libc`, payload builds
+
+## 1. Scope
+
+Defines how a process with `personality = LINUX` executes: which syscalls are
+supported, how they map to native operations, and what the kernel must present
+so that unmodified glibc binaries behave correctly.
+
+Baseline target: **Linux 6.x on x86_64**, glibc 2.28 and newer.
+
+## 2. Personality rules
+
+1. A process has exactly one personality for its lifetime. `execve` may switch
+   personality only when the new image requires it (ELF interpreter path rules,
+   see §5).
+2. A `LINUX` process MUST NOT link against `libbionic` or `ofs-win32` objects.
+   The loader rejects mixed imports with `ELIBBAD`.
+3. `LINUX` processes see Linux semantics: `errno` numbers, `struct stat`
+   layout, `AT_*` constants, `O_*` flags, `SIG*` numbers, `CLONE_*` bits.
+   Deviations are bugs, not features.
+4. The kernel exposes `uname` reporting `Linux` with a fixed, documented
+   version string plus an `OFS` suffix in `version`, so software that parses
+   `release` works while diagnostics remain honest.
+
+## 3. Syscall coverage by phase
+
+| Group | Calls | Phase |
+|---|---|---|
+| Startup | `execve`, `brk`, `arch_prctl`, `set_tid_address`, `set_robust_list`, `rseq` | P3 |
+| Memory | `mmap`, `munmap`, `mprotect`, `madvise`, `mremap`, `msync`, `mlock`/`munlock` | P3 |
+| Files | `openat`, `close`, `read`, `write`, `pread64`, `pwrite64`, `lseek`, `fstat`, `newfstatat`, `statx`, `getdents64`, `mkdirat`, `unlinkat`, `renameat2`, `linkat`, `symlinkat`, `readlinkat`, `fchmod`, `fchown`, `utimensat`, `fallocate`, `copy_file_range` | P3 |
+| Process | `clone`, `clone3`, `fork`, `vfork`, `wait4`, `exit`, `exit_group`, `getpid`, `gettid`, `getppid`, `kill`, `tgkill`, `setpgid`, `setsid` | P3 |
+| Signals | `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, `rt_sigsuspend`, `sigaltstack`, `signalfd4` | P3 |
+| Sync | `futex`, `epoll_create1`, `epoll_ctl`, `epoll_wait`, `epoll_pwait`, `eventfd2`, `timerfd_create`, `timerfd_settime`, `inotify_init1`, `inotify_add_watch`, `pipe2` | P3 |
+| Time | `clock_gettime` (vDSO), `clock_nanosleep`, `nanosleep`, `gettimeofday`, `time`, `timer_create`/`settime`/`delete` | P3 |
+| Identity | `getuid`, `geteuid`, `getgid`, `getegid`, `setuid`, `setgid`, `getgroups`, `capget`, `capset` | P3 |
+| Memory info | `sysinfo`, `getrlimit`, `setrlimit`, `prlimit64` | P3 |
+| Sockets | `socket`, `bind`, `listen`, `accept4`, `connect`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `setsockopt`, `getsockopt`, `shutdown`, `getsockname`, `getpeername` | P3 |
+| Devices | `ioctl`, `poll`, `ppoll`, `select`, `pselect6` | P3 |
+| Random | `getrandom` | P3 |
+| Namespaces | `unshare`, `setns`, `mount`, `umount2`, `pivot_root` | P4 |
+| Advanced | `ptrace`, `seccomp`, `io_uring_setup`/`enter`/`register`, `memfd_create`, `pidfd_open`, `process_vm_readv`, `sched_setaffinity` | P5+ |
+
+Anything not listed MUST return `ENOSYS`, and the call MUST be logged once per
+process to help identify missing coverage in real applications.
+
+## 4. Translation policy
+
+| Linux concept | Native operation |
+|---|---|
+| fd | handle (rights derived from `O_*` flags) |
+| `struct stat` | converted from `struct ofs_stat`; layout MUST match x86_64 Linux |
+| `ioctl` | passed to the device driver with the raw Linux request number; drivers validate size/type |
+| `epoll` | `wait_multi` with an epoll emulation object |
+| `futex` | `futex_wait`/`futex_wake` with identical semantics for `FUTEX_WAIT`, `WAKE`, `REQUEUE`, `WAIT_BITSET`, `CMP_REQUEUE` |
+| `clone` | `proc_fork` plus explicit namespace/flag mapping; unsupported flags fail with `EINVAL`, never silently ignored |
+| `signalfd`, `timerfd`, `eventfd`, `inotify` | native objects with polling integration |
+| `socket` | forwarded to `ofs-netd` over a shared ring |
+| `/proc`, `/sys` | read-only generated views; see §6 |
+
+## 5. Loading and `execve`
+
+- ELF is loaded by the kernel for the initial image, then `ofs-ld.so` resolves
+  shared libraries for dynamic executables.
+- Interpreter selection: a `LINUX` process requires an interpreter path under
+  `/system/lib/linux/` or an explicitly permitted compatibility prefix.
+  Anything pointing at `/lib64/ld-linux-x86-64.so.2` is redirected to the OFS
+  loader; the redirect is recorded in the audit log.
+- `AT_SECURE` is set only when capabilities differ from the default set.
+- `argv`, `envp` and `auxv` are passed exactly as Linux expects, including
+  `AT_PHDR`, `AT_ENTRY`, `AT_BASE`, `AT_RANDOM`, `AT_SYSINFO_EHDR` (the vDSO).
+
+## 6. vDSO, `/proc`, `/sys`
+
+- vDSO exports `clock_gettime`, `gettimeofday`, `time`, `getcpu`. The image is
+  built by the kernel build, ABI-stable across OFS minor versions.
+- `/proc` minimum: `self/{cmdline,status,maps,fd,environ}`, `meminfo`,
+  `cpuinfo`, `mounts`, `loadavg`, `stat`, `uptime`, `sys/kernel/osrelease`.
+- `/sys` minimum: `class/drm`, `class/input`, `class/net`, `devices/system/cpu`,
+  `kernel/mm/transparent_hugepage/enabled` (read-only).
+- Values MUST be consistent with what the syscalls return; a `/proc` view that
+  contradicts a syscall is treated as a bug.
+
+## 7. ioctl surface
+
+| Family | Requirement |
+|---|---|
+| `TCGETS`/`TCSETS` family | full for PTY and console |
+| `EVIOCG*`/`EVIOCS*` | input event devices |
+| `DRM_IOCTL_*` | per [`04-GRAPHICS.md`](../docs/04-GRAPHICS.md) §2 |
+| `FS_IOC_GETFLAGS` | read-only first |
+| `FIONREAD`, `FIONBIO` | required |
+| Unknown request | `ENOTTY` |
+
+## 8. Requirements
+
+1. Every supported syscall MUST have a positive and a negative test.
+2. No syscall may return a Linux error number that the mapping table does not
+   define; unmapped native errors map to `EIO` and log a warning.
+3. `clone` MUST reject unknown flag bits rather than approximating.
+4. The kernel MUST maintain a machine-readable coverage report, regenerated by
+   CI and published in `tests/linabi/coverage.md`.
+
+## 9. Compliance tests
+
+| ID | Test |
+|---|---|
+| `[linabi/2.2]` | mixed personality import rejected with `ELIBBAD` |
+| `[linabi/3.x]` | per-group binary tests using real distro binaries |
+| `[linabi/5.2]` | loader redirect audited |
+| `[linabi/6.1]` | `/proc` view matches `sysinfo` output |
+| `[linabi/8.4]` | coverage report regenerated and diffed in CI |

@@ -1,0 +1,143 @@
+# Boot Protocol
+
+**Version:** 0.1 · **Status:** draft · **Applies to:** `ofs-boot` (UEFI and
+BIOS), `ofs-kernel`
+
+## 1. Scope
+
+Defines how `ofs-boot` transfers control to the kernel, and the read-only data
+the kernel receives. Anything not listed here is undefined and MUST NOT be
+relied upon.
+
+## 2. Boot info block
+
+The bootloader allocates the block below page-aligned, outside any region the
+kernel will use for its own allocator, and passes its physical address in
+`%rdi` at kernel entry.
+
+All integers are little-endian. `reserved` fields MUST be zero.
+
+```c
+#define OFS_BOOT_MAGIC   0x4F465342u  /* "OFSB" */
+#define OFS_BOOT_VERSION 0x0001u
+
+struct ofs_boot_info {
+    u32 magic;            /* 0x00  MUST equal OFS_BOOT_MAGIC */
+    u16 version;          /* 0x04  MUST be <= OFS_BOOT_VERSION supported by kernel */
+    u16 flags;            /* 0x06  bit0: developer mode, bit1: secure boot enabled */
+    u32 size;             /* 0x08  total size of this block in bytes */
+    u32 checksum;         /* 0x0C  CRC-32C over the whole block with this field zeroed */
+
+    u64 mmap_ptr;         /* 0x10  physical address of memory map array */
+    u32 mmap_count;       /* 0x18  number of entries */
+    u32 mmap_entry_size;  /* 0x1C  bytes per entry (48) */
+
+    u64 fb_ptr;           /* 0x20  physical address of linear framebuffer, 0 if none */
+    u32 fb_width;         /* 0x28  pixels */
+    u32 fb_height;        /* 0x2C  pixels */
+    u32 fb_pitch;         /* 0x30  bytes per scanline */
+    u32 fb_bpp;           /* 0x34  bits per pixel (32 typical) */
+    u32 fb_format;        /* 0x38  0=RGBX8888 1=BGRX8888 2=RGB565 3=other */
+    u32 fb_flags;         /* 0x3C  bit0: pitch may be changed by kernel */
+
+    u64 acpi_rsdp;        /* 0x40  physical address of RSDP, 0 if absent */
+    u64 smbios_ptr;       /* 0x48  physical address of SMBIOS entry point */
+    u64 cmdline_ptr;      /* 0x50  physical address of NUL-terminated UTF-8 string */
+    u32 cmdline_len;      /* 0x58  length excluding NUL */
+    u32 boot_drive;       /* 0x5C  0=none, 1=BIOS drive, 2=EFI handle-based */
+
+    u64 initrd_ptr;       /* 0x60  optional initial filesystem image */
+    u64 initrd_len;       /* 0x68  bytes */
+    u64 kernel_phys_base; /* 0x70  where the kernel image was loaded */
+    u64 kernel_phys_end;  /* 0x78  end of the loaded image */
+    u8  reserved[64];     /* 0x80  must be zero */
+} __attribute__((packed));   /* size 0xC0 */
+```
+
+## 3. Memory map entries
+
+```c
+struct ofs_mmap_entry {
+    u64 base;    /* physical start, 4 KiB aligned */
+    u64 length;  /* bytes, 4 KiB aligned, non-zero */
+    u32 type;    /* see below */
+    u32 attr;    /* bit0: cacheable, bit1: writable, bit2: executable */
+};
+```
+
+| type | Meaning |
+|---|---|
+| 1 | Usable RAM |
+| 2 | Reserved (firmware) |
+| 3 | ACPI reclaimable |
+| 4 | ACPI NVS |
+| 5 | Unusable / bad memory |
+| 6 | Bootloader-owned (boot info, memory map, initrd) |
+| 7 | Kernel image (must not be overwritten) |
+| 8 | Framebuffer region |
+
+Requirements:
+
+- The map MUST cover the full physical address space up to the highest reported
+  address, without gaps that the kernel could mistakenly treat as usable.
+- `mmap_ptr` itself MUST be inside a type 6 region.
+- The UEFI loader MUST NOT include `EfiLoaderCode`/`EfiBootServicesData` regions
+  as type 1 until after `ExitBootServices`.
+
+## 4. Kernel entry state
+
+| Register | Value |
+|---|---|
+| `%rdi` | physical address of `ofs_boot_info` |
+| `%rsp` | 16 KiB stack, 16-byte aligned, writable, inside type 6 |
+| `%cr0` | `PE=1`, `PG=0`, `WP=1` |
+| `%cr4` | `PAE=1`, `PGE=1` |
+| `%eflags` | `IF=0` (interrupts disabled) |
+| long mode | identity mapping of the first 4 GiB, 2 MiB pages |
+| other GPRs | 0 |
+
+The kernel MUST replace the identity mapping with its own page tables before
+enabling interrupts.
+
+## 5. Firmware specifics
+
+### 5.1 UEFI
+
+- The loader MUST call `ExitBootServices` before jumping. If it fails, retry
+  once after re-fetching `GetMemoryMap` (the map key changes when allocations
+  happen).
+- Runtime services are not available afterwards. The kernel reads ACPI and
+  SMBIOS directly from the physical addresses in the boot info.
+- The framebuffer from `EFI_GRAPHICS_OUTPUT_PROTOCOL` MUST be left in the mode
+  the loader set. A GOP mode change after `ExitBootServices` is impossible.
+
+### 5.2 BIOS
+
+- The loader MUST provide an E820-derived memory map (types mapped to the table
+  above), set a VBE linear framebuffer if available, and fall back to VGA text
+  mode with `fb_ptr = 0`.
+- `boot_drive` carries the BIOS drive number used to load the kernel.
+- A20 MUST be enabled and verified before entering protected mode.
+
+## 6. Verification rules (kernel side)
+
+The kernel MUST, in order:
+
+1. Check `magic`, `version <= supported`, `size >= 0xC0`, and CRC-32C.
+2. Reject the boot if the memory map does not contain the kernel image region
+   or the boot info region.
+3. Reject the boot if no usable RAM region exists below 4 GiB.
+4. Continue with reduced functionality (serial-only console) if `fb_ptr == 0`.
+
+A failed check MUST print a diagnostic to serial port `0x3F8` if available, then
+halt with `hlt` in a loop. It MUST NOT triple-fault silently.
+
+## 7. Compliance tests
+
+| ID | Test |
+|---|---|
+| `[boot/2.1]` | magic, version and checksum validated; corrupted block rejected |
+| `[boot/3.2]` | memory map covers all usable RAM below 4 GiB in QEMU (`-m 2G`) |
+| `[boot/4.1]` | entry state matches (register dump on first instruction) |
+| `[boot/5.1]` | UEFI boot succeeds after `ExitBootServices` retry path is forced |
+| `[boot/5.2]` | BIOS boot works with and without VBE |
