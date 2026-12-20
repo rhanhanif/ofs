@@ -35,8 +35,15 @@
 | Physical frame allocator (bitmap, 8 GiB cap) | done |
 | Framebuffer text console (5x7 font, doubled, mirrored to serial) | done |
 | `boot/bios`: MBR stage1, stage2 (A20, unreal mode, E820, VBE, ELF, long mode) | done |
-| CI matrix for both firmwares (UEFI + SeaBIOS) | done |
+| CI matrix: UEFI, SeaBIOS and the hybrid ISO, three jobs on every push | done |
 | `make iso` hybrid El Torito image (BIOS + UEFI from one file) | done |
+
+P0 is complete against its written acceptance except for one item: the boot has
+been proven in QEMU on both firmwares and from both media paths, but **not yet
+on the physical laptop**. That check is manual and still owed. The `ofs-mkfs`
+line from the plan table moves to P2, where the filesystem format is specified;
+the P0 loaders are deliberately filesystem-free (the BIOS path addresses the
+kernel by LBA), which is why P0 could finish without it.
 
 ### P1 — Useful minimum kernel (2–4 months)
 

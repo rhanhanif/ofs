@@ -1,5 +1,7 @@
 # OFS — an operating system built from scratch
 
+[![ci](https://github.com/rhanhanif/ofs/actions/workflows/ci.yml/badge.svg)](https://github.com/rhanhanif/ofs/actions/workflows/ci.yml)
+
 > Status: **early bring-up (pre-alpha)**. A P1 kernel slice boots on **both**
 > UEFI and legacy BIOS, from a disk or from a single hybrid ISO: own GDT/TSS,
 > own IDT with exception recovery, own page tables with a direct map, a physical
