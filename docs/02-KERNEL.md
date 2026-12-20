@@ -185,6 +185,34 @@ starts it again.
 - Accounting per *resource domain* (replacement for cgroups): RAM, CPU and IO
   limits per application.
 
+#### 2.2.1 What the memory layer already does
+
+[`specs/heap.md`](../specs/heap.md) is the contract for the heap.
+
+- A bitmap frame allocator: one bit per 4 KiB frame, 1 = in use, starting fully
+  allocated so only memory the firmware calls usable is ever handed out. It can
+  also find a 2 MiB-aligned run of 512 contiguous frames, which is what the heap
+  needs and what a 4 KiB-at-a-time allocator cannot provide.
+- A kernel heap in its own address window at `0xFFFF_A000_0000_0000`, one PML4
+  slot away from the direct map, growing 2 MiB at a time from those runs. Blocks
+  carry a size header and a matching trailer, so `free` merges forwards and
+  backwards in constant time and the block before any block is reachable without
+  a scan.
+- `#[global_allocator]` over it, so `Box`, `Vec` and `String` work — which is the
+  point: the process table, the VMA tree and the driver registry stop being
+  fixed-size static arrays.
+
+The heap's self test is a deterministic pseudo-random sequence of allocations and
+frees across 96 slots, each block filled with a tag and verified before it is
+returned. It then asserts that the arena collapses back into exactly one free
+block covering the whole window, that alignments up to 4 KiB are honoured by
+splitting rather than by rounding, that a zero-sized request returns a pointer
+`dealloc` accepts, that `realloc` keeps its contents, and that the arena did not
+grow for a working set that fits in one chunk. That last assertion is not
+decoration: a split that gives up on an alignment gap too small to be a block still
+returns correct pointers, and the only visible symptom is an arena that quietly
+grows to its 256 MiB cap while being almost entirely free.
+
 ### 2.3 Scheduler
 
 - One runqueue per CPU with work stealing.

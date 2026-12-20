@@ -45,7 +45,11 @@ const PRESENT: u64 = 1 << 0;
 const WRITABLE: u64 = 1 << 1;
 const HUGE: u64 = 1 << 7;
 const NX: u64 = 1 << 63;
+/// Physical address bits of a 4 KiB page-table entry.
 const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+/// Physical address bits of a 2 MiB entry: bits 12..20 are the reserved size
+/// field of a huge page and must be zero.
+const HUGE_ADDR_MASK: u64 = 0x000F_FFFF_FFE0_0000;
 
 const PDPT_POOL: usize = 8;
 const PD_POOL: usize = 96;
@@ -135,7 +139,17 @@ unsafe fn ensure_table(slot: *mut u64, depth: Depth) -> Result<*mut PageTable, M
 }
 
 /// Maps one 2 MiB page. Overwrites any previous mapping of the same slot.
+///
+/// Both addresses must be 2 MiB aligned. The mask below has bits 12..20 clear, so
+/// a physical address that was not aligned would have them silently dropped and
+/// the entry would describe a different page than the caller asked for. Worse, if
+/// the drop left a bit set the entry carries a reserved bit, and the CPU reports a
+/// page fault on a mapping that looks present. Checking here turns both into a
+/// message naming the problem.
 fn map_huge(pml4: *mut PageTable, virt: u64, phys: u64, flags: u64) -> Result<(), MapError> {
+    if virt & (HUGE_PAGE_SIZE - 1) != 0 || phys & (HUGE_PAGE_SIZE - 1) != 0 {
+        crate::panic::panic_now("a 2 MiB page must be 2 MiB aligned at both ends");
+    }
     let pml4_index = ((virt >> 39) & 0x1FF) as usize;
     let pdpt_index = ((virt >> 30) & 0x1FF) as usize;
     let pd_index = ((virt >> 21) & 0x1FF) as usize;
@@ -144,7 +158,7 @@ fn map_huge(pml4: *mut PageTable, virt: u64, phys: u64, flags: u64) -> Result<()
     unsafe {
         let pdpt = ensure_table(table_entry(pml4, pml4_index), Depth::Pdpt)?;
         let pd = ensure_table(table_entry(pdpt, pdpt_index), Depth::Pd)?;
-        *table_entry(pd, pd_index) = (phys & ADDR_MASK) | flags | PRESENT | HUGE;
+        *table_entry(pd, pd_index) = (phys & HUGE_ADDR_MASK) | flags | PRESENT | HUGE;
     }
     Ok(())
 }
@@ -346,16 +360,43 @@ pub fn map_mmio(phys: u64, len: u64) -> u64 {
 
     // The new entries were written while the CPU was running with the old
     // translations cached. A device register read right after this must not hit a
-    // stale "not present" entry, so reload CR3 rather than trying to be clever.
-    // SAFETY: reloading CR3 with its own value flushes the TLB and changes nothing
-    // else.
-    unsafe {
-        let cr3: u64;
-        asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
-        asm!("mov cr3, {}", in(reg) cr3, options(nomem, nostack, preserves_flags));
-    }
+    // stale "not present" entry.
+    flush_tlb();
 
     added
+}
+
+/// Maps one 2 MiB page at `virt` to the physical page `phys`.
+///
+/// Both must be 2 MiB aligned; `frame::alloc_huge_zeroed` is what produces a
+/// physical page that satisfies this. The virtual address is a slot the caller
+/// owns, so nothing is overwritten. The page is writable and non-executable.
+pub fn map_2m(virt: u64, phys: u64) {
+    let pml4 = (&raw mut PML4) as *mut PageTable;
+    if map_huge(pml4, virt, phys, PRESENT | WRITABLE | HUGE | NX).is_err() {
+        out_of_tables();
+    }
+    flush_tlb();
+}
+
+/// Empties the TLB.
+///
+/// A mapping written into the tables is invisible to the CPU until the cached
+/// translation for that page is dropped. Reloading CR3 with its own value is the
+/// blunt way to do that, and correct on every x86_64 without counting pages.
+fn flush_tlb() {
+    // SAFETY: reloading CR3 with its own value only invalidates TLB entries.
+    //
+    // `nomem` is deliberately absent. Reloading CR3 has no memory *operand*, but it
+    // does publish every page-table store made before it, so it must act as a
+    // compiler barrier: with `nomem` the optimiser is free to hoist a later store
+    // into the window it was just mapped, and the result is a page fault on a page
+    // that is present in the tables.
+    unsafe {
+        let cr3: u64;
+        asm!("mov {}, cr3", out(reg) cr3, options(nostack, preserves_flags));
+        asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
+    }
 }
 
 /// Translates a physical address to the direct map.

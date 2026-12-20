@@ -19,6 +19,13 @@ const WORDS: usize = PAGE_COUNT / 64;
 /// ROMs and the VGA window live there regardless of what firmware claims.
 const LOW_RESERVED: u64 = 0x10_0000; // 1 MiB
 
+/// Frames in one 2 MiB huge page, and the bitmap words that describe them.
+pub const HUGE_PAGE_SIZE: u64 = 2 * 1024 * 1024;
+const HUGE_FRAMES: u64 = HUGE_PAGE_SIZE / PAGE_SIZE;
+const HUGE_WORDS: usize = HUGE_FRAMES as usize / 64;
+
+const _: () = assert!(HUGE_FRAMES % 64 == 0);
+
 /// One bit per frame, 1 = in use. Starts fully allocated so that only ranges the
 /// memory map explicitly calls usable ever become free.
 static mut BITMAP: [u64; WORDS] = [u64::MAX; WORDS];
@@ -122,6 +129,70 @@ pub fn alloc() -> Option<u64> {
     None
 }
 
+/// Allocates one 2 MiB-aligned run of 512 contiguous frames, returning its
+/// physical base.
+///
+/// The heap maps whole 2 MiB pages, and a 2 MiB page-table entry needs a physical
+/// base with bits 12..20 clear. Handing the heap 512 arbitrary 4 KiB frames would
+/// put them at an address the page tables cannot describe, so the run is found
+/// here, where the bitmap can see whether it is free.
+///
+/// The run is always the first fully free one, walking upward: first fit at this
+/// size, which keeps the number of fragmented 2 MiB regions from growing.
+pub fn alloc_huge() -> Option<u64> {
+    let bitmap = bitmap();
+    // 512 frames is 8 whole bitmap words, and a 2 MiB boundary is a multiple of
+    // 8 words, so candidates are exactly the word indices that are multiples of 8.
+    // SAFETY: single-threaded bring-up; `word_index + HUGE_WORDS` is bounded by
+    // WORDS, so every access is inside the bitmap.
+    unsafe {
+        let mut word_index = 0usize;
+        while word_index + HUGE_WORDS <= WORDS {
+            let mut run_is_free = true;
+            for offset in 0..HUGE_WORDS {
+                if *bitmap.add(word_index + offset) != 0 {
+                    run_is_free = false;
+                    break;
+                }
+            }
+            if run_is_free {
+                for offset in 0..HUGE_WORDS {
+                    *bitmap.add(word_index + offset) = u64::MAX;
+                }
+                FREE_PAGES -= HUGE_FRAMES;
+                return Some(((word_index * 64) as u64) * PAGE_SIZE);
+            }
+            word_index += HUGE_WORDS;
+        }
+    }
+    None
+}
+
+/// Returns a 2 MiB run allocated by `alloc_huge`.
+pub fn free_huge(phys: u64) {
+    if phys % HUGE_PAGE_SIZE != 0 {
+        crate::panic::panic_now("freeing a huge page that is not 2 MiB aligned");
+    }
+    let word_index = (phys / PAGE_SIZE / 64) as usize;
+    if word_index + HUGE_WORDS > WORDS {
+        crate::panic::panic_now("freeing a huge page outside the tracked memory");
+    }
+    let bitmap = bitmap();
+    // SAFETY: the range was bounds checked above.
+    unsafe {
+        for offset in 0..HUGE_WORDS {
+            if *bitmap.add(word_index + offset) != u64::MAX {
+                crate::panic::panic_now("freeing a huge page that was not fully allocated");
+            }
+        }
+        for offset in 0..HUGE_WORDS {
+            *bitmap.add(word_index + offset) = 0;
+        }
+        FREE_PAGES += HUGE_FRAMES;
+        ROVER = word_index / 64;
+    }
+}
+
 /// Returns a frame to the allocator. Freeing a frame twice is a bug the kernel
 /// catches instead of silently corrupting the bitmap.
 pub fn free(phys: u64) {
@@ -161,10 +232,54 @@ pub fn alloc_zeroed() -> Option<u64> {
     Some(frame)
 }
 
+/// Allocates a 2 MiB run and zeroes all of it through the direct map.
+pub fn alloc_huge_zeroed() -> Option<u64> {
+    let frame = alloc_huge()?;
+    let virt = crate::mem::paging::phys_to_virt(frame);
+    // SAFETY: the run was just removed from the free pool, so it is ours, and the
+    // direct map covers every usable frame, which the run is made of.
+    unsafe {
+        core::ptr::write_bytes(virt as *mut u8, 0, HUGE_PAGE_SIZE as usize);
+    }
+    Some(frame)
+}
+
 /// Proves the allocator and the direct map work together: allocate, write through
 /// the direct map, read back, free, and confirm the frame is reused.
 pub fn self_test() {
     console::println("[ofs-kernel] frame allocator self test");
+
+    // --- a 2 MiB run: alignment, contiguity, and the whole span writable ---
+    let huge = alloc_huge_zeroed().unwrap_or_else(|| crate::panic::panic_now("huge frame alloc failed"));
+    if huge % HUGE_PAGE_SIZE != 0 {
+        crate::panic::panic_now("the huge page frame is not 2 MiB aligned");
+    }
+    let huge_virt = crate::mem::paging::phys_to_virt(huge);
+    // SAFETY: the run is ours and the direct map covers it end to end. Writing at
+    // both ends is the check that it really is 512 contiguous frames: a run that
+    // had been assembled from non-adjacent frames would still be mapped by the
+    // direct map, but the page tables could not describe it as one page.
+    unsafe {
+        core::ptr::write_volatile(huge_virt as *mut u64, 0x0F5_0000_200000u64);
+        core::ptr::write_volatile(
+            (huge_virt + HUGE_PAGE_SIZE - 8) as *mut u64,
+            0x0F5_FFFF_200000u64,
+        );
+        if core::ptr::read_volatile(huge_virt as *const u64) != 0x0F5_0000_200000
+            || core::ptr::read_volatile((huge_virt + HUGE_PAGE_SIZE - 8) as *const u64)
+                != 0x0F5_FFFF_200000
+        {
+            crate::panic::panic_now("a huge page frame did not hold its whole span");
+        }
+    }
+    let huge_free_before = stats().1;
+    free_huge(huge);
+    if stats().1 != huge_free_before + HUGE_FRAMES {
+        crate::panic::panic_now("freeing a huge page did not return 512 frames");
+    }
+    console::print("[ofs-kernel] frame allocator: huge page at ");
+    console::print_hex(huge);
+    console::println(" (512 frames)");
 
     let first = alloc_zeroed().unwrap_or_else(|| crate::panic::panic_now("frame alloc failed"));
     let second = alloc_zeroed().unwrap_or_else(|| crate::panic::panic_now("frame alloc failed"));

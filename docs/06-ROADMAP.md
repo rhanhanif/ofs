@@ -60,9 +60,11 @@ PS/2, serial and framebuffer console.
 | Local APIC enable through the MSR, MMIO window mapped on demand | done |
 | 100 Hz periodic APIC timer calibrated against the PIT, tick counter | done |
 | Interrupt self test: fires, repeats, honours `cli`/`sti` | done |
+| Bitmap frame allocator, including 2 MiB-aligned runs | done |
+| Kernel heap: boundary tags, coalescing, `GlobalAlloc` over `Box`/`Vec` | done |
 | IO APIC programming (no device interrupts needed yet) | not started |
 | SMP: AP trampoline, per-CPU data | not started |
-| Heap, demand paging, VMA tree | not started |
+| Demand paging, VMA tree | not started |
 | Scheduler, user mode, native syscalls | not started |
 | TSC/HPET timebase, tickless idle | not started |
 

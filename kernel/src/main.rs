@@ -14,12 +14,18 @@
 //!    through the direct map, and takes them back;
 //! 6. text reaches the screen, not just the serial port;
 //! 7. the local APIC, found through ACPI, delivers a periodic timer interrupt and
-//!    the kernel returns from it with interrupts on.
+//!    the kernel returns from it with interrupts on;
+//! 8. the kernel has a heap: fresh frames are mapped into a window of its own, and
+//!    allocation, coalescing, alignment and `Box`/`Vec` all work over it.
 //!
 //! Specs: specs/boot-protocol.md, specs/address-space.md, specs/interrupts.md
 
 #![no_std]
 #![no_main]
+
+// The kernel heap exists so that `Box`, `Vec` and friends work; the allocator
+// itself is in `mem::heap`, which is where `#[global_allocator]` lives.
+extern crate alloc;
 
 use core::arch::{asm, global_asm};
 
@@ -303,7 +309,11 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     cpu::pic::init();
     interrupt_self_test(bi);
 
-    // --- 7. the screen really has text on it ------------------------------
+    // --- 7. the heap ------------------------------------------------------
+    mem::heap::init();
+    mem::heap::self_test();
+
+    // --- 8. the screen really has text on it ------------------------------
 
     // --- 6. the screen really has text on it ------------------------------
     let ink = console::self_test();
@@ -315,7 +325,7 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     }
     console::println("[ofs-kernel] console self test passed");
 
-    // --- 8. summary -------------------------------------------------------
+    // --- 9. summary -------------------------------------------------------
     let (total_frames, free_frames) = frame::stats();
     let (identity_pages, direct_pages) = mem::paging::stats();
 

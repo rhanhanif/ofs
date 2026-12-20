@@ -62,6 +62,16 @@ check_kernel() {
     check_marker "$log" "[ofs-kernel] timer self test: " || fail=1
     check_marker "$log" "[ofs-kernel] timer self test passed" || fail=1
 
+    # --- the heap: allocation, coalescing, and the arena's own invariants --
+    # specs/heap.md §5 maps each marker to the requirement it proves.
+    check_marker "$log" "[ofs-kernel] frame allocator: huge page at" || fail=1
+    check_marker "$log" "[ofs-kernel] heap: window at" || fail=1
+    check_marker "$log" "[ofs-kernel] heap self test: " || fail=1
+    check_marker "$log" "[ofs-kernel] heap self test: coalesced" || fail=1
+    check_marker "$log" "[ofs-kernel] heap self test: alignment ok" || fail=1
+    check_marker "$log" "[ofs-kernel] heap self test: realloc ok" || fail=1
+    check_marker "$log" "[ofs-kernel] heap self test passed" || fail=1
+
     check_marker "$log" "[ofs-kernel] P1 slice complete" || fail=1
 
     if grep -qF -- "[ofs-kernel] PANIC" "$log"; then
