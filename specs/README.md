@@ -19,6 +19,7 @@ document changes first.
 | Spec | Scope | Status |
 |---|---|---|
 | [`boot-protocol.md`](boot-protocol.md) | Bootloader to kernel handoff, boot info block, memory map | draft |
+| [`address-space.md`](address-space.md) | Kernel virtual layout, direct map, mapping and frame rules | draft |
 | [`syscall-ofs.md`](syscall-ofs.md) | Native syscall numbering and conventions | draft |
 | [`linux-abi.md`](linux-abi.md) | Linux syscall coverage, personality rules, vDSO | draft |
 | [`pkg-ofs.md`](pkg-ofs.md) | `.ofs` package container, manifest, signatures | draft |

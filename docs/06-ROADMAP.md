@@ -23,6 +23,20 @@
 **Acceptance:** boots in QEMU UEFI, QEMU BIOS and a real laptop; clean shutdown.
 **Demo:** identity screen with memory map and framebuffer info.
 
+**Progress**
+
+| Item | State |
+|---|---|
+| Repository, CI (headless QEMU, UEFI) | done |
+| `boot/uefi`: EFI application, ESP file access, ELF loader, boot info + CRC | done |
+| Memory map translation to OFS entries, after `ExitBootServices` | done |
+| Own GDT/TSS with IST stacks, own IDT, exception recovery, panic with dump | done |
+| Own page tables with direct map, `NX`, `CR0.WP` | done |
+| Physical frame allocator (bitmap, 8 GiB cap) | done |
+| Framebuffer text console (5x7 font, doubled, mirrored to serial) | done |
+| `boot/bios` MBR stage1 + stage2, VBE, E820 | not started |
+| `make iso` hybrid El Torito image, CI matrix for both firmwares | not started |
+
 ### P1 — Useful minimum kernel (2–4 months)
 
 Memory (paging, heap, demand paging, COW fork) · APIC, timers, SMP · scheduler ·

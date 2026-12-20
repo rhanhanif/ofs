@@ -1,11 +1,21 @@
 #!/usr/bin/env bash
-# P0 smoke test: build the bootloader and the kernel, boot them in QEMU (UEFI),
-# and assert the handoff on the serial port.
+# P0/P1 smoke test: build the bootloader and the kernel, boot them in QEMU (UEFI),
+# and assert the handoff plus the kernel's own bring-up.
 #
 # Usage: scripts/test-boot.sh [--keep]
 #
+# What is being verified, in order:
+#   1. the loader finds, loads and enters an ELF64 kernel;
+#   2. the kernel validates the boot info block and translates the memory map;
+#   3. the kernel installs its own GDT/TSS and IDT;
+#   4. the kernel builds its own page tables with a direct map;
+#   5. the frame allocator hands out and takes back real frames;
+#   6. a page fault and a breakpoint are handled and returned from;
+#   7. text physically reaches the framebuffer.
+#
 # The kernel exits QEMU through the isa-debug-exit device with code 0x10, which
-# QEMU reports as exit status 33 in a successful run.
+# QEMU reports as exit status 33 in a successful run. A panic exits with 0x1F,
+# which shows up as 63, so a crash can never be mistaken for a pass.
 
 set -euo pipefail
 
@@ -73,21 +83,46 @@ check() {
     fi
 }
 
-# Bootloader reached and did its job.
+# --- loader ---------------------------------------------------------------
 check "[ofs-boot] UEFI application started"
 check "[ofs-boot] kernel entry"
 check "[ofs-boot] boot info"
+check "[ofs-boot] usable memory"
+check "[ofs-boot] handing over to the kernel"
 
-# Handoff actually happened: this text only exists inside the kernel.
+# --- kernel: validation and CPU tables -----------------------------------
 check "[ofs-kernel] entry reached in long mode"
 check "[ofs-kernel] boot info checksum ok"
-check "[ofs-kernel] memory map entries"
-check "[ofs-kernel] P0 boot slice complete"
+check "[ofs-kernel] gdt loaded"
+check "[ofs-kernel] idt loaded"
 
-# The kernel powers the machine off through isa-debug-exit with code 0x10,
-# which QEMU turns into exit status (0x10 << 1) | 1 == 33.
+# --- kernel: address space and frames ------------------------------------
+check "[ofs-kernel] paging: own tables"
+check "[ofs-kernel] direct map probe at"
+check "[ofs-kernel] frame allocator self test passed"
+
+# --- kernel: exceptions ---------------------------------------------------
+check "exception 14 (page fault)"
+check "page fault handler recovered"
+check "resuming after breakpoint"
+check "[ofs-kernel] exception self test passed"
+
+# --- kernel: the screen --------------------------------------------------
+check "[ofs-kernel] console self test passed"
+
+# --- kernel: completed ---------------------------------------------------
+check "[ofs-kernel] P1 slice complete"
+
+# --- no panic ------------------------------------------------------------
+if grep -qF "[ofs-kernel] PANIC" "$LOG"; then
+    echo "  FAIL kernel panicked"
+    fail=1
+fi
+
+# --- exit status ---------------------------------------------------------
+# isa-debug-exit reports (code << 1) | 1: 0x10 -> 33, panic 0x1F -> 63.
 if [[ $QEMU_STATUS -ne 33 ]]; then
-    echo "  FAIL QEMU exit status $QEMU_STATUS (expected 33 from isa-debug-exit)"
+    echo "  FAIL QEMU exit status $QEMU_STATUS (expected 33 from isa-debug-exit 0x10)"
     fail=1
 fi
 
@@ -99,6 +134,6 @@ if [[ $fail -ne 0 ]]; then
 fi
 
 echo
-echo "PASS: P0 boot smoke test (UEFI -> kernel handoff)"
+echo "PASS: P1 boot test (loader handoff, cpu tables, paging, frames, exceptions, console)"
 [[ $KEEP -eq 1 ]] && echo "artifacts kept in $OUT"
 exit 0

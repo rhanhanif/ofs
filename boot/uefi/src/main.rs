@@ -454,6 +454,116 @@ fn load_kernel(image: &[u8]) -> Option<LoadedKernel> {
 }
 
 // ---------------------------------------------------------------------------
+// Memory map translation (specs/boot-protocol.md §3)
+// ---------------------------------------------------------------------------
+
+const MMAP_USABLE: u32 = 1;
+const MMAP_RESERVED: u32 = 2;
+const MMAP_ACPI_RECLAIM: u32 = 3;
+const MMAP_ACPI_NVS: u32 = 4;
+const MMAP_UNUSABLE: u32 = 5;
+const MMAP_BOOTLOADER: u32 = 6;
+const MMAP_KERNEL: u32 = 7;
+const MMAP_FRAMEBUFFER: u32 = 8;
+
+fn translate_type(firmware_type: u32) -> u32 {
+    match firmware_type {
+        1 | 2 | 3 | 4 | 7 => MMAP_USABLE,
+        9 => MMAP_ACPI_RECLAIM,
+        10 => MMAP_ACPI_NVS,
+        8 => MMAP_UNUSABLE,
+        _ => MMAP_RESERVED,
+    }
+}
+
+fn read_u64(buf: *const u8, offset: usize) -> u64 {
+    // SAFETY: callers pass a buffer of at least `offset + 8` bytes.
+    unsafe { core::ptr::read_unaligned(buf.add(offset) as *const u64) }
+}
+
+fn write_u64(buf: *mut u8, offset: usize, value: u64) {
+    // SAFETY: as above for writes.
+    unsafe { core::ptr::write_unaligned(buf.add(offset) as *mut u64, value) }
+}
+
+fn write_u32(buf: *mut u8, offset: usize, value: u32) {
+    // SAFETY: as above for writes.
+    unsafe { core::ptr::write_unaligned(buf.add(offset) as *mut u32, value) }
+}
+
+/// Rewrites the firmware descriptors in place into OFS entries and forces the
+/// regions the kernel still needs to their OFS types.
+fn translate_memory_map(map: *mut u8, count: usize, stride: usize, reserved: &[(u64, u64)]) {
+    for i in 0..count {
+        let entry = unsafe { map.add(i * stride) };
+        // Firmware descriptor: Type(0) pad, PhysicalStart(8), VirtualStart(16),
+        // NumberOfPages(24), Attribute(32).
+        let firmware_type = unsafe { core::ptr::read_unaligned(entry as *const u32) };
+        let base = read_u64(entry, 8);
+        let pages = read_u64(entry, 24);
+        let length = pages.saturating_mul(4096);
+
+        let mut ofs_type = translate_type(firmware_type);
+        let mut attr = 0u32;
+        if ofs_type == MMAP_USABLE {
+            attr = 0b111;
+        }
+
+        // Force-reserve our own regions regardless of what firmware said.
+        for &(rbase, rlen) in reserved.iter() {
+            let rend = rbase.saturating_add(rlen);
+            let eend = base.saturating_add(length);
+            if base < rend && rbase < eend {
+                match ofs_type {
+                    MMAP_USABLE => ofs_type = MMAP_BOOTLOADER,
+                    _ => {}
+                }
+                let _ = rend;
+            }
+        }
+
+        // Zero the descriptor, then write the OFS layout.
+        unsafe {
+            core::ptr::write_bytes(entry, 0, stride);
+        }
+        write_u64(entry, 0x00, base);
+        write_u64(entry, 0x08, length);
+        write_u32(entry, 0x10, ofs_type);
+        write_u32(entry, 0x14, attr);
+    }
+}
+
+/// Counts usable entries and pages after translation: a translation bug must be
+/// visible in the log, not hidden behind "the allocator found nothing".
+fn usable_summary(map: *const u8, count: usize, stride: usize) -> (usize, u64) {
+    let mut entries = 0usize;
+    let mut pages = 0u64;
+    for i in 0..count {
+        let entry = unsafe { map.add(i * stride) };
+        let kind = unsafe { core::ptr::read_unaligned(entry.add(0x10) as *const u32) };
+        if kind == MMAP_USABLE {
+            entries += 1;
+            pages += read_u64(entry, 0x08) / 4096;
+        }
+    }
+    (entries, pages)
+}
+
+/// Marks a byte range with a specific OFS type (used for the kernel and fb).
+fn force_type(map: *mut u8, count: usize, stride: usize, range: (u64, u64), kind: u32) {
+    for i in 0..count {
+        let entry = unsafe { map.add(i * stride) };
+        let base = read_u64(entry, 0);
+        let length = read_u64(entry, 8);
+        let rend = range.0.saturating_add(range.1);
+        let eend = base.saturating_add(length);
+        if base < rend && range.0 < eend {
+            write_u32(entry, 0x10, kind);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
@@ -470,7 +580,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
     let st = unsafe { &*system_table };
     let con_out = st.con_out;
 
-    con_print(con_out, "OFS — Operating System From Scratch\r\n");
+    con_print(con_out, "OFS - Operating System From Scratch\r\n");
     con_print(con_out, "boot protocol v0.1\r\n");
 
     let bs = st.boot_services;
@@ -643,7 +753,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
     }
 
     let mut map_size_real = map_alloc;
-    let mut status = get_memory_map(
+    let status = get_memory_map(
         &mut map_size_real,
         map_buf,
         &mut map_key,
@@ -659,7 +769,12 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
     print_dec(map_count as u64);
     print("\r\n");
 
-    // --- 6. Boot info block ------------------------------------------------
+    // --- 6. Boot info block and kernel stack ------------------------------
+    // Both must exist before ExitBootServices, because nothing may be allocated
+    // afterwards. The memory map is translated after ExitBootServices instead of
+    // here: a failed handover refreshes the firmware's descriptors in place, and
+    // translating early would leave the kernel with firmware records (that bug
+    // cost an evening, so it is spelled out).
     let mut boot_info_ptr: *mut u8 = core::ptr::null_mut();
     let status = allocate_pool(EFI_LOADER_DATA, BOOT_INFO_SIZE, &mut boot_info_ptr);
     if is_error(status) || boot_info_ptr.is_null() {
@@ -667,6 +782,25 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         return 1;
     }
     let info = boot_info_ptr as *mut BootInfo;
+
+    const STACK_PAGES: usize = 4; // 16 KiB
+    let mut stack_base: u64 = 0;
+    let mut status = allocate_pages(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, STACK_PAGES, &mut stack_base);
+    if is_error(status) || stack_base == 0 {
+        print("[ofs-boot] FATAL: cannot allocate the kernel stack\r\n");
+        return 1;
+    }
+    let stack_top = stack_base + (STACK_PAGES * 4096) as u64;
+    print("[ofs-boot] kernel stack top ");
+    print_hex(stack_top);
+    print("\r\n");
+    print("[ofs-boot] boot info ");
+    print_hex(boot_info_ptr as u64);
+    print("\r\n");
+
+    // --- 7. Fill the boot info block --------------------------------------
+    // Everything except the memory map description and the checksum, both of
+    // which are only final after the firmware is gone.
     // SAFETY: freshly allocated BOOT_INFO_SIZE bytes, zeroed explicitly.
     unsafe {
         core::ptr::write_bytes(boot_info_ptr, 0, BOOT_INFO_SIZE);
@@ -676,9 +810,6 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         (*info).flags = 0;
         (*info).size = BOOT_INFO_SIZE as u32;
         (*info).checksum = 0;
-        (*info).mmap_ptr = map_buf as u64;
-        (*info).mmap_count = map_count as u32;
-        (*info).mmap_entry_size = desc_size as u32;
         (*info).acpi_rsdp = acpi_rsdp;
         (*info).boot_drive = 2;
         (*info).kernel_phys_base = kernel.base;
@@ -717,32 +848,11 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             }
         }
 
-        // Checksum over the whole block with the checksum field zeroed.
-        let bytes = core::slice::from_raw_parts(boot_info_ptr, BOOT_INFO_SIZE);
-        (*info).checksum = crc32c(bytes);
     }
 
-    // --- 7. Kernel stack ---------------------------------------------------
-    const STACK_PAGES: usize = 4; // 16 KiB
-    let mut stack_base: u64 = 0;
-    let mut status = allocate_pages(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, STACK_PAGES, &mut stack_base);
-    if is_error(status) || stack_base == 0 {
-        print("[ofs-boot] FATAL: cannot allocate the kernel stack\r\n");
-        return 1;
-    }
-    let stack_top = stack_base + (STACK_PAGES * 4096) as u64;
-    print("[ofs-boot] kernel stack top ");
-    print_hex(stack_top);
-    print("\r\n");
-    print("[ofs-boot] boot info ");
-    print_hex(boot_info_ptr as u64);
-    print("\r\n");
-
-    con_print(con_out, "handing over to the kernel...\r\n");
-
-    // --- 8. ExitBootServices, then jump ------------------------------------
-    // The map key can change if anything allocates in between, so retry with a
-    // fresh map instead of failing (specs/boot-protocol.md §5.1).
+    // --- 8. ExitBootServices ----------------------------------------------
+    // The map key changes whenever anything allocates between GetMemoryMap and
+    // this call, so retry with a refreshed map instead of giving up.
     let mut attempts = 0;
     loop {
         status = exit_boot_services(image_handle, map_key);
@@ -766,11 +876,58 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             print("[ofs-boot] FATAL: cannot refresh the memory map\r\n");
             return 1;
         }
+        print("[ofs-boot] memory map refreshed after retry ");
+        print_dec(attempts as u64);
+        print("\r\n");
     }
 
-    // Firmware is gone: only CPU and our own memory from here on.
-    // SAFETY: the kernel was loaded at its link address, the stack was just
-    // allocated, and the boot info block is fully written and checksummed.
+    // --- 9. Memory map translation ----------------------------------------
+    // From here on the firmware is gone: no printing through the console
+    // protocol is possible, but writing to memory we own still is. The
+    // descriptors in `map_buf` are the ones the map key that worked described.
+    let map_count = map_size_real / desc_size;
+    let reserved = [
+        (boot_info_ptr as u64, BOOT_INFO_SIZE as u64),
+        (map_buf as u64, map_alloc as u64),
+        (stack_base, (STACK_PAGES * 4096) as u64),
+    ];
+    translate_memory_map(map_buf, map_count, desc_size, &reserved);
+    force_type(map_buf, map_count, desc_size, (kernel.base, kernel.end - kernel.base), MMAP_KERNEL);
+
+    // The framebuffer is MMIO, not RAM: label it so the kernel never mistakes it
+    // for memory it may allocate (specs/boot-protocol.md §3).
+    // SAFETY: the boot info block was filled in step 7 and is not read by the
+    // firmware, so reading it back is safe.
+    let (fb_base, fb_bytes) = unsafe { ((*info).fb_ptr, (*info).fb_pitch as u64 * (*info).fb_height as u64) };
+    if fb_base != 0 {
+        force_type(map_buf, map_count, desc_size, (fb_base, fb_bytes), MMAP_FRAMEBUFFER);
+    }
+
+    let (usable_entries, usable_pages) = usable_summary(map_buf, map_count, desc_size);
+
+    // SAFETY: the block is ours, fully initialised, and the checksum is computed
+    // last so that it covers every other field.
+    unsafe {
+        (*info).mmap_ptr = map_buf as u64;
+        (*info).mmap_count = map_count as u32;
+        (*info).mmap_entry_size = desc_size as u32;
+
+        (*info).checksum = 0;
+        let bytes = core::slice::from_raw_parts(boot_info_ptr, BOOT_INFO_SIZE);
+        (*info).checksum = crc32c(bytes);
+    }
+
+    // Serial is a raw port write, so it still works after ExitBootServices; this
+    // is the last line the loader can report.
+    print("[ofs-boot] usable memory ");
+    print_dec(usable_entries as u64);
+    print(" entries ");
+    print_dec(usable_pages * 4 / 1024);
+    print(" MiB\r\n");
+    print("[ofs-boot] handing over to the kernel\r\n");
+
+    // SAFETY: the kernel is loaded at its link address, the stack is ours, and
+    // the boot info block is complete and checksummed.
     unsafe { jump_to_kernel(kernel.entry, stack_top, boot_info_ptr as u64) }
 }
 

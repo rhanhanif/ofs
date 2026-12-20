@@ -1,0 +1,452 @@
+//! Interrupt descriptor table and CPU exception handling.
+//!
+//! Every vector from 0 to 31 gets a stub in assembly that normalises the stack
+//! (the CPU pushes an error code for some faults but not others), saves the
+//! general purpose registers, and calls into Rust. The Rust side prints a full
+//! register dump and either recovers from a deliberately probes fault or panics.
+//!
+//! Interrupts from external devices are not enabled yet: the PIC is left masked
+//! and `RFLAGS.IF` stays clear, so any arrival would be a bug we will see in P1.
+
+use core::arch::{asm, global_asm};
+
+use crate::console;
+use crate::cpu::gdt;
+
+/// Saved machine state, in the exact order the assembly stub pushes it.
+///
+/// The layout starts with the last register pushed (`r15` sits at the lowest
+/// address, which is where `%rsp` points on entry to the Rust handler).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct InterruptFrame {
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub r11: u64,
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rbp: u64,
+    pub rbx: u64,
+    pub rdx: u64,
+    pub rcx: u64,
+    pub rax: u64,
+    pub vector: u64,
+    pub error: u64,
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+}
+
+global_asm!(
+    r#"
+    .section .text
+
+    /* Stub for vectors where the CPU does not push an error code. */
+    .macro ISR_NO_ERROR num
+    .global isr\num
+isr\num:
+    push 0
+    push \num
+    jmp isr_common
+    .endm
+
+    /* Stub for vectors where the CPU pushed one. */
+    .macro ISR_ERROR num
+    .global isr\num
+isr\num:
+    cli
+    push \num
+    jmp isr_common
+    .endm
+
+    ISR_NO_ERROR 0
+    ISR_NO_ERROR 1
+    ISR_NO_ERROR 2
+    ISR_NO_ERROR 3
+    ISR_NO_ERROR 4
+    ISR_NO_ERROR 5
+    ISR_NO_ERROR 6
+    ISR_NO_ERROR 7
+    ISR_ERROR 8
+    ISR_NO_ERROR 9
+    ISR_ERROR 10
+    ISR_ERROR 11
+    ISR_ERROR 12
+    ISR_ERROR 13
+    ISR_ERROR 14
+    ISR_NO_ERROR 15
+    ISR_NO_ERROR 16
+    ISR_ERROR 17
+    ISR_NO_ERROR 18
+    ISR_NO_ERROR 19
+    ISR_NO_ERROR 20
+    ISR_ERROR 21
+    ISR_NO_ERROR 22
+    ISR_NO_ERROR 23
+    ISR_NO_ERROR 24
+    ISR_NO_ERROR 25
+    ISR_NO_ERROR 26
+    ISR_NO_ERROR 27
+    ISR_NO_ERROR 28
+    ISR_ERROR 29
+    ISR_ERROR 30
+    ISR_NO_ERROR 31
+
+    /* Catch-all for vectors 32..255 (spurious hardware lines, stray software
+       interrupts). It reports through the same path instead of triple faulting. */
+    .global isr_default
+isr_default:
+    push 0
+    push 0xFF
+    jmp isr_common
+
+isr_common:
+    cli
+    push rax
+    push rcx
+    push rdx
+    push rbx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+
+    /* The frame pointer is kept in a static because the call needs a 16-byte
+       aligned stack and every register is already saved on the frame. */
+    mov rdi, rsp
+    lea rax, [rip + OFS_DISPATCH_RSP]
+    mov [rax], rdi
+    and rsp, -16
+    call ofs_exception_dispatch
+    lea rax, [rip + OFS_DISPATCH_RSP]
+    mov rsp, [rax]
+
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rbp
+    pop rbx
+    pop rdx
+    pop rcx
+    pop rax
+    add rsp, 16
+    iretq
+
+    /* Deliberate fault probe used by the self test. Reads a canonical but
+       unmapped address; the #PF handler skips the load and returns. */
+    .global ofs_fault_probe
+ofs_fault_probe:
+    mov rax, 0x0000400000000000
+    .global ofs_fault_probe_fault
+ofs_fault_probe_fault:
+    mov rax, [rax]
+    ret
+
+    .global ofs_breakpoint_probe
+ofs_breakpoint_probe:
+    int3
+    ret
+"#
+);
+
+#[no_mangle]
+pub static mut OFS_DISPATCH_RSP: u64 = 0;
+
+extern "C" {
+    fn isr0();
+    fn isr1();
+    fn isr2();
+    fn isr3();
+    fn isr4();
+    fn isr5();
+    fn isr6();
+    fn isr7();
+    fn isr8();
+    fn isr9();
+    fn isr10();
+    fn isr11();
+    fn isr12();
+    fn isr13();
+    fn isr14();
+    fn isr15();
+    fn isr16();
+    fn isr17();
+    fn isr18();
+    fn isr19();
+    fn isr20();
+    fn isr21();
+    fn isr22();
+    fn isr23();
+    fn isr24();
+    fn isr25();
+    fn isr26();
+    fn isr27();
+    fn isr28();
+    fn isr29();
+    fn isr30();
+    fn isr31();
+    fn isr_default();
+
+    pub fn ofs_fault_probe() -> u64;
+    fn ofs_fault_probe_fault();
+    fn ofs_breakpoint_probe();
+}
+
+static EXCEPTION_STUBS: [unsafe extern "C" fn(); 32] = [
+    isr0, isr1, isr2, isr3, isr4, isr5, isr6, isr7, isr8, isr9, isr10, isr11, isr12, isr13, isr14,
+    isr15, isr16, isr17, isr18, isr19, isr20, isr21, isr22, isr23, isr24, isr25, isr26, isr27,
+    isr28, isr29, isr30, isr31,
+];
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IdtEntry {
+    offset_low: u16,
+    selector: u16,
+    ist: u8,
+    attributes: u8,
+    offset_mid: u16,
+    offset_high: u32,
+    reserved: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<IdtEntry>() == 16);
+
+#[repr(C, packed)]
+struct IdtPointer {
+    limit: u16,
+    base: u64,
+}
+
+const IDT_ENTRIES: usize = 256;
+
+static mut IDT: [IdtEntry; IDT_ENTRIES] = [IdtEntry {
+    offset_low: 0,
+    selector: 0,
+    ist: 0,
+    attributes: 0,
+    offset_mid: 0,
+    offset_high: 0,
+    reserved: 0,
+}; IDT_ENTRIES];
+
+fn set_gate(vector: usize, handler: u64, ist: u8, dpl: u8) {
+    let entry = IdtEntry {
+        offset_low: handler as u16,
+        selector: gdt::KERNEL_CODE,
+        ist: ist & 0x7,
+        // Present, interrupt gate (IF cleared on entry).
+        attributes: 0x8E | (dpl << 5),
+        offset_mid: (handler >> 16) as u16,
+        offset_high: (handler >> 32) as u32,
+        reserved: 0,
+    };
+    // SAFETY: `vector` is bounds checked inside the table's range by callers.
+    unsafe {
+        let idt = &raw mut IDT;
+        (*idt)[vector] = entry;
+    }
+}
+
+pub fn init() {
+    for (vector, stub) in EXCEPTION_STUBS.iter().enumerate() {
+        let dpl = match vector {
+            // `int3` and `into` may be issued from ring 3.
+            3 | 4 => 3,
+            _ => 0,
+        };
+        set_gate(vector, *stub as u64, gdt::ist_for(vector), dpl);
+    }
+    for vector in 32..IDT_ENTRIES {
+        set_gate(vector, isr_default as *const () as u64, 0, 0);
+    }
+
+    // SAFETY: the address of a static; it is never moved.
+    let base = (&raw const IDT) as *const _ as u64;
+    let pointer = IdtPointer {
+        limit: (core::mem::size_of::<IdtEntry>() * IDT_ENTRIES - 1) as u16,
+        base,
+    };
+    // SAFETY: `pointer` describes the static table initialised above.
+    unsafe {
+        asm!("lidt [{}]", in(reg) &raw const pointer, options(nostack, preserves_flags));
+    }
+
+    console::print("[ofs-kernel] idt loaded, 256 vectors, base ");
+    console::print_hex(base);
+    console::println("");
+}
+
+fn vector_name(vector: u64) -> &'static str {
+    match vector {
+        0 => "divide error",
+        1 => "debug",
+        2 => "nmi",
+        3 => "breakpoint",
+        4 => "overflow",
+        5 => "bound range exceeded",
+        6 => "invalid opcode",
+        7 => "device not available",
+        8 => "double fault",
+        9 => "coprocessor segment overrun",
+        10 => "invalid tss",
+        11 => "segment not present",
+        12 => "stack fault",
+        13 => "general protection fault",
+        14 => "page fault",
+        15 => "reserved",
+        16 => "x87 floating point",
+        17 => "alignment check",
+        18 => "machine check",
+        19 => "simd floating point",
+        20 => "virtualization",
+        21 => "control protection",
+        28 => "hypervisor injection",
+        29 => "vmm communication",
+        30 => "security",
+        _ => "unknown",
+    }
+}
+
+/// Faulting address of a deliberate probe that the handler should skip over.
+static mut RECOVER_RIP: u64 = 0;
+/// Number of bytes to advance past the faulting instruction.
+static mut RECOVER_LEN: u64 = 0;
+
+/// Arms the recovery path for the page-fault self test and returns the address
+/// the probe faults at.
+pub fn arm_page_fault_recovery() -> u64 {
+    let rip = ofs_fault_probe_fault as *const () as u64;
+    // SAFETY: single-threaded bring-up.
+    unsafe {
+        RECOVER_RIP = rip;
+        // `mov rax, [rax]` is three bytes.
+        RECOVER_LEN = 3;
+    }
+    rip
+}
+
+pub fn disarm_recovery() {
+    // SAFETY: single-threaded bring-up.
+    unsafe {
+        RECOVER_RIP = 0;
+        RECOVER_LEN = 0;
+    }
+}
+
+fn read_cr2() -> u64 {
+    let value: u64;
+    // SAFETY: reading a control register has no side effects.
+    unsafe {
+        asm!("mov {}, cr2", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+/// Called from `isr_common` with a pointer to the saved frame.
+#[no_mangle]
+pub extern "C" fn ofs_exception_dispatch(frame: *mut InterruptFrame) {
+    // SAFETY: the stub built this frame on the current stack and passed its
+    // address directly.
+    let f = unsafe { &mut *frame };
+
+    console::print("\n[ofs-kernel] exception ");
+    console::print_dec(f.vector);
+    console::print(" (");
+    console::print(vector_name(f.vector));
+    console::print(") error ");
+    console::print_hex(f.error);
+    console::print(" rip ");
+    console::print_hex(f.rip);
+    console::println("");
+
+    if f.vector == 14 {
+        console::print("[ofs-kernel] faulting address ");
+        console::print_hex(read_cr2());
+        console::print(" (");
+        if f.error & 1 != 0 {
+            console::print("protection violation");
+        } else {
+            console::print("page not present");
+        }
+        if f.error & 2 != 0 {
+            console::print(", write");
+        } else {
+            console::print(", read");
+        }
+        if f.error & 4 != 0 {
+            console::print(", user mode");
+        }
+        console::println(")");
+    }
+
+    // A breakpoint is a trap, not a fault: the CPU already pushed the address of
+    // the instruction after `int3`, so returning resumes the interrupted code.
+    // That is exactly what a debugger does with a software breakpoint, and it is
+    // what makes the self test able to carry on.
+    if f.vector == 3 {
+        console::println("[ofs-kernel] resuming after breakpoint");
+        return;
+    }
+
+    // SAFETY: single-threaded bring-up.
+    let (recover_rip, recover_len) = unsafe { (RECOVER_RIP, RECOVER_LEN) };
+    if recover_rip != 0 && f.rip == recover_rip {
+        console::print("[ofs-kernel] recovering: skipping ");
+        console::print_dec(recover_len);
+        console::println(" bytes past the faulting instruction");
+        f.rip = f.rip.wrapping_add(recover_len);
+        return;
+    }
+
+    crate::panic::panic_with_frame("unhandled cpu exception", f);
+}
+
+/// Runs the exception self tests. Panics if either handler does not fire.
+pub fn self_test() {
+    console::println("[ofs-kernel] exception self test");
+
+    let fault_rip = arm_page_fault_recovery();
+    console::print("[ofs-kernel] probing unmapped 0x400000000000 at ");
+    console::print_hex(fault_rip);
+    console::println("");
+    // SAFETY: the probe reads one unmapped qword; the armed handler skips it.
+    let value = unsafe { ofs_fault_probe() };
+    disarm_recovery();
+    console::print("[ofs-kernel] probe returned ");
+    console::print_hex(value);
+    console::println(", page fault handler recovered");
+
+    console::print("[ofs-kernel] probing int3 at ");
+    console::print_hex(ofs_breakpoint_probe as *const () as u64);
+    console::println("");
+    // SAFETY: `int3` triggers vector 3, whose handler returns normally.
+    unsafe {
+        ofs_breakpoint_probe();
+    }
+    console::println("[ofs-kernel] breakpoint handler returned");
+
+    // Reaching here proves both iretq paths restored the interrupted context.
+    console::println("[ofs-kernel] exception self test passed");
+}

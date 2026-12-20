@@ -56,14 +56,35 @@ struct ofs_boot_info {
 
 ## 3. Memory map entries
 
+Every entry is **48 bytes**, matching the firmware descriptor stride so the
+loader does not have to reallocate. The layout is OFS-defined, not firmware
+defined: the loader translates `EFI_MEMORY_DESCRIPTOR` (and E820) into this
+form.
+
 ```c
 struct ofs_mmap_entry {
-    u64 base;    /* physical start, 4 KiB aligned */
-    u64 length;  /* bytes, 4 KiB aligned, non-zero */
-    u32 type;    /* see below */
-    u32 attr;    /* bit0: cacheable, bit1: writable, bit2: executable */
-};
+    u64 base;          /* 0x00  physical start, 4 KiB aligned */
+    u64 length;        /* 0x08  bytes, 4 KiB aligned, non-zero */
+    u32 type;          /* 0x10  see below */
+    u32 attr;          /* 0x14  bit0: cacheable, bit1: writable, bit2: executable */
+    u8  reserved[24];  /* 0x18  must be zero */
+};                     /* size 0x30 (48) */
 ```
+
+Firmware translation performed by the loader:
+
+| Firmware | OFS `type` |
+|---|---|
+| `EfiConventionalMemory`, `EfiLoaderCode/Data`, `EfiBootServicesCode/Data` | 1 |
+| `EfiReservedMemoryType`, `EfiMemoryMappedIO`, `EfiMemoryMappedIOPortSpace`, `EfiPalCode`, `EfiPersistentMemory` | 2 |
+| `EfiACPIReclaimMemory` | 3 |
+| `EfiACPIMemoryNVS` | 4 |
+| `EfiUnusableMemory` | 5 |
+
+The loader MUST additionally mark every region it still needs after
+`ExitBootServices` as type 6: the boot info block, the memory map itself, the
+kernel stack, and any buffer the kernel will read. Regions overlapping the
+kernel image are marked type 7, and the firmware framebuffer is marked type 8.
 
 | type | Meaning |
 |---|---|
@@ -83,6 +104,34 @@ Requirements:
 - `mmap_ptr` itself MUST be inside a type 6 region.
 - The UEFI loader MUST NOT include `EfiLoaderCode`/`EfiBootServicesData` regions
   as type 1 until after `ExitBootServices`.
+- The translated map MUST contain at least one type 1 entry on any machine with
+  usable RAM. A handoff whose map has no type 1 entry is a loader bug, not an
+  empty machine, and the kernel treats it as fatal.
+
+### 3.1 When the loader may translate
+
+The firmware's descriptors are only final once `ExitBootServices` has returned
+success. `ExitBootServices` commonly fails the first time because anything that
+allocated after `GetMemoryMap` (the boot info block, the kernel stack, a console
+print) invalidates the map key; the loader then refreshes the map into the same
+buffer and retries.
+
+A translation performed before that point is therefore lost: the refresh
+overwrites the buffer with raw firmware records, and the kernel receives
+descriptors whose `base` field holds the firmware's *type* number. This is not
+hypothetical — it was observed as a kernel reporting zero usable memory.
+
+Therefore:
+
+- The loader MUST translate the descriptors **after** the last successful
+  `GetMemoryMap` whose key `ExitBootServices` accepted, that is, after the final
+  retry loop, not before it.
+- The loader SHOULD report the number of usable entries and the total usable
+  size on the serial log after translation, so a bad translation is visible
+  without a kernel.
+- Fields of the boot info block that describe the map (`mmap_ptr`,
+  `mmap_count`, `mmap_entry_size`) and the block checksum MUST be written after
+  that translation, and the checksum MUST be the last field written.
 
 ## 4. Kernel entry state
 

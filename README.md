@@ -1,6 +1,8 @@
 # OFS — an operating system built from scratch
 
-> Status: **specification phase (pre-alpha)**. No kernel code yet — see
+> Status: **early bring-up (pre-alpha)**. The bootloader and a P1 kernel slice
+> boot on UEFI: own GDT/TSS, own IDT with exception recovery, own page tables
+> with a direct map, a physical frame allocator, and a framebuffer console. See
 > [`docs/06-ROADMAP.md`](docs/06-ROADMAP.md) for the build order.
 >
 > `OFS` stands for **Operating System From Scratch**.
@@ -105,25 +107,45 @@ Win32 are multi-year programs built on that foundation.
    in the same commit.
 5. **Every patch to payload code is documented** in `docs/patches/`.
 
-## 7. Building (phase P0)
+## 7. Building and running the boot slice
 
-Requirements on a Linux host: Rust (with the `x86_64-unknown-uefi` and
-`x86_64-unknown-none` targets), QEMU with KVM/TCG, and OVMF firmware.
+Requirements on a Linux host: Rust with the `x86_64-unknown-uefi` and
+`x86_64-unknown-none` targets, QEMU, and OVMF firmware. Nothing else — no
+cross-compiler, no bootloader project, no C library.
 
 ```sh
 rustup target add x86_64-unknown-uefi x86_64-unknown-none
-make test
+make test      # build both, boot headless in QEMU, assert the serial log
+make run       # same, but keep build/p0 (serial.log, ESP) for inspection
 ```
 
-`make test` builds the bootloader (`boot/uefi`) and the kernel (`kernel`),
-stages an EFI system partition, boots OVMF headless in QEMU, and asserts the
-handoff on the serial port. What it proves today:
+`make test` builds `boot/uefi` and `kernel`, stages an EFI system partition,
+boots OVMF headless, and checks the serial log line by line. What it proves:
 
-- our own PE32+ EFI application runs and talks to firmware services,
-- the kernel ELF is loaded segment by segment from the ESP,
-- the boot info block validates (magic, version, size, CRC-32C),
-- the kernel executes in long mode, reads the memory map, the framebuffer and
-  the ACPI RSDP from that block, and powers the machine off.
+**Loader**
+
+- our own PE32+ EFI application runs, reaches firmware services, and finds the
+  kernel on the ESP through `LoadedImage` → `SimpleFileSystem`;
+- the ELF64 kernel is loaded segment by segment, with `.bss` zeroed;
+- the memory map is translated to OFS entries *after* `ExitBootServices`, the
+  boot info block is checksummed, and control passes with a fresh 16 KiB stack.
+
+**Kernel**
+
+- the boot info block validates (magic, version, size, CRC-32C);
+- the kernel installs its own GDT, TSS and three IST stacks;
+- the kernel installs its own IDT and recovers from a page fault and a
+  breakpoint, proving the `iretq` path restores the interrupted context;
+- the kernel builds its own page tables, enables `NX` and `CR0.WP`, switches
+  `CR3`, and keeps running — the firmware's identity map is no longer used;
+- a direct map at `0xFFFF_8000_0000_0000` reaches physical memory, verified by
+  reading it back;
+- the physical frame allocator hands out three frames, the writes survive
+  through the direct map, the frames are returned, and double frees panic;
+- an unhandled exception or a panic prints the vector, the full register dump
+  and a stack trace, then powers the machine off with a distinct exit code.
+
+![P1 boot slice console](docs/images/p1-console.png)
 
 If your OVMF images live elsewhere, point the test at them:
 
@@ -132,7 +154,9 @@ OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.fd \
 OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd make test
 ```
 
-What is not there yet: the firmware framebuffer is reported to the kernel but
-not drawn on, there is no interrupt controller setup, no memory allocator and
-no allocation of the kernel's own page tables (the firmware identity map is
-still in use). Those are the next P0/P1 slices.
+### Not there yet
+
+Interrupt controller setup (APIC/PIC), timers, SMP, the heap, demand paging,
+user mode, the BIOS boot path, and the `make iso` image. Those are the next P1
+slices; the kernel still runs from a temporary identity map, which
+[`specs/address-space.md`](specs/address-space.md) documents as such.

@@ -56,6 +56,30 @@ userspace servers).
 | SMP | ACPI MADT, AP trampoline, per-CPU data, spinlocks plus RCU-lite |
 | Syscalls | `SYSCALL`/`SYSRET`, per-personality tables, `swapgs`, strict pointer validation |
 
+#### 2.1.1 What the bring-up slice already does
+
+The table above is the target. Today the kernel has, in its own code:
+
+- `_start`: `cli`, stack already set by the loader, boot info pointer in `%rdi`;
+- a GDT with ring 0/ring 3 code and data, plus a TSS carrying three IST stacks
+  (double fault, NMI, machine check);
+- an IDT with a stub for every vector: faults that carry an error code and
+  faults that do not are normalised to one frame layout, all general purpose
+  registers are saved, and the Rust handler can either panic with a full dump or
+  return through `iretq`;
+- page tables built by the kernel itself: a temporary identity map for the image
+  and the loader's data, plus a direct map of RAM at `0xFFFF_8000_0000_0000`,
+  with `NX` and `CR0.WP` enabled;
+- a bitmap physical frame allocator covering up to 8 GiB, safe against double
+  free, feeding frames through the direct map;
+- a text console on the boot framebuffer, mirrored to serial, with a font stored
+  as an editable 5x7 grid.
+
+The layout and its invariants are normative in
+[`specs/address-space.md`](../specs/address-space.md). The buddy allocator, the
+heap, demand paging and the per-process VMA tree are P1 work and replace these
+pieces without changing that layout.
+
 ### 2.2 Memory management
 
 - Physical allocator: buddy plus per-CPU page cache.

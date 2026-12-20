@@ -1,0 +1,339 @@
+//! Kernel page tables.
+//!
+//! Until this point the kernel ran on the page tables the firmware left behind,
+//! which is convenient but undefined: `ExitBootServices` does not promise that
+//! they stay valid, and nothing stops the firmware from mapping only part of
+//! what we need. From P1 on the kernel owns its page tables.
+//!
+//! Address space layout chosen here (documented so the rest of the kernel can
+//! rely on it):
+//!
+//! ```text
+//! 0x0000_0000_0000_0000 .. 0x0000_0000_0040_0000   identity map (kernel image)
+//! plus identity windows for the boot info block, the memory map and the stack
+//! 0xFFFF_8000_0000_0000 .. +physical_top           direct map of all RAM (HHDM)
+//! ```
+//!
+//! The identity map is temporary: the kernel is linked at 1 MiB physical and the
+//! loader jumps to that physical address, so the first instructions after
+//! `mov cr3` must still find code and stack where they are. Moving the kernel to
+//! the higher half needs a relocation stub and is scheduled for P2; the comment
+//! stays here because the constraint is real, not incidental.
+//!
+//! All mappings are 2 MiB pages. That is coarse, but it keeps the table walk
+//! short (three levels instead of four) and 2 MiB granularity is enough for a
+//! kernel image, a direct map and MMIO.
+
+use core::arch::asm;
+
+use crate::bootinfo::{BootInfo, MMAP_USABLE};
+use crate::console;
+
+/// Base of the direct physical map ("higher half direct map").
+pub const HHDM_BASE: u64 = 0xFFFF_8000_0000_0000;
+
+const PAGE_SIZE: u64 = 4096;
+const HUGE_PAGE_SIZE: u64 = 2 * 1024 * 1024;
+const ENTRIES: usize = 512;
+
+/// Upper bound for the direct map. Old hardware has at most a few GiB, and a
+/// cap keeps the static table pool small; anything beyond it is not mapped.
+const HHDM_MAX: u64 = 64 * 1024 * 1024 * 1024;
+const MIN_HHDM: u64 = 4 * 1024 * 1024 * 1024;
+
+const PRESENT: u64 = 1 << 0;
+const WRITABLE: u64 = 1 << 1;
+const HUGE: u64 = 1 << 7;
+const NX: u64 = 1 << 63;
+const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+
+const PDPT_POOL: usize = 8;
+const PD_POOL: usize = 96;
+
+extern "C" {
+    static _kernel_end: u8;
+}
+
+#[repr(C, align(4096))]
+struct PageTable {
+    entries: [u64; ENTRIES],
+}
+
+const ZERO_TABLE: PageTable = PageTable {
+    entries: [0; ENTRIES],
+};
+
+static mut PML4: PageTable = ZERO_TABLE;
+static mut PDPTS: [PageTable; PDPT_POOL] = [ZERO_TABLE; PDPT_POOL];
+static mut PDS: [PageTable; PD_POOL] = [ZERO_TABLE; PD_POOL];
+static mut PDPT_USED: usize = 0;
+static mut PD_USED: usize = 0;
+static mut IDENTITY_ENTRIES: u64 = 0;
+static mut HHDM_ENTRIES: u64 = 0;
+
+#[derive(Debug)]
+enum MapError {
+    OutOfTables,
+}
+
+fn align_down(value: u64, align: u64) -> u64 {
+    value & !(align - 1)
+}
+
+fn align_up(value: u64, align: u64) -> u64 {
+    align_down(value.saturating_add(align - 1), align)
+}
+
+fn table_entry(table: *mut PageTable, index: usize) -> *mut u64 {
+    // `PageTable` is a single `repr(C)` array, so the table address is also the
+    // address of its first entry.
+    // SAFETY: callers keep `index < 512`.
+    unsafe { (table as *mut u64).add(index) }
+}
+
+#[derive(Clone, Copy)]
+enum Depth {
+    Pdpt,
+    Pd,
+}
+
+/// Returns the child table referenced by `slot`, allocating one from the matching
+/// static pool when the slot is empty.
+///
+/// SAFETY: `slot` must point at a page-table entry we own.
+unsafe fn ensure_table(slot: *mut u64, depth: Depth) -> Result<*mut PageTable, MapError> {
+    let existing = *slot;
+    if existing & PRESENT != 0 {
+        return Ok((existing & ADDR_MASK) as *mut PageTable);
+    }
+
+    let base: *mut PageTable = unsafe {
+        match depth {
+            Depth::Pdpt => {
+                if PDPT_USED >= PDPT_POOL {
+                    return Err(MapError::OutOfTables);
+                }
+                let pool = (&raw mut PDPTS) as *mut PageTable;
+                let table = pool.add(PDPT_USED);
+                PDPT_USED += 1;
+                table
+            }
+            Depth::Pd => {
+                if PD_USED >= PD_POOL {
+                    return Err(MapError::OutOfTables);
+                }
+                let pool = (&raw mut PDS) as *mut PageTable;
+                let table = pool.add(PD_USED);
+                PD_USED += 1;
+                table
+            }
+        }
+    };
+
+    *slot = base as u64 | PRESENT | WRITABLE;
+    Ok(base)
+}
+
+/// Maps one 2 MiB page. Overwrites any previous mapping of the same slot.
+fn map_huge(pml4: *mut PageTable, virt: u64, phys: u64, flags: u64) -> Result<(), MapError> {
+    let pml4_index = ((virt >> 39) & 0x1FF) as usize;
+    let pdpt_index = ((virt >> 30) & 0x1FF) as usize;
+    let pd_index = ((virt >> 21) & 0x1FF) as usize;
+
+    // SAFETY: indices are masked to 9 bits, so they stay inside every table.
+    unsafe {
+        let pdpt = ensure_table(table_entry(pml4, pml4_index), Depth::Pdpt)?;
+        let pd = ensure_table(table_entry(pdpt, pdpt_index), Depth::Pd)?;
+        *table_entry(pd, pd_index) = (phys & ADDR_MASK) | flags | PRESENT | HUGE;
+    }
+    Ok(())
+}
+
+/// Maps `[start, end)` at the same virtual address, 2 MiB at a time.
+fn identity_map(pml4: *mut PageTable, start: u64, end: u64) -> Result<u64, MapError> {
+    let start = align_down(start, HUGE_PAGE_SIZE);
+    let mut addr = start;
+    let mut count = 0;
+    while addr < end {
+        map_huge(pml4, addr, addr, PRESENT | WRITABLE | HUGE | NX_TEXT)?;
+        addr += HUGE_PAGE_SIZE;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Maps `[start, end)` physical memory at `HHDM_BASE + phys`.
+fn map_direct(pml4: *mut PageTable, start: u64, end: u64) -> Result<u64, MapError> {
+    let start = align_down(start, HUGE_PAGE_SIZE);
+    let mut addr = start;
+    let mut count = 0;
+    while addr < end {
+        map_huge(
+            pml4,
+            HHDM_BASE + addr,
+            addr,
+            PRESENT | WRITABLE | HUGE | NX,
+        )?;
+        addr += HUGE_PAGE_SIZE;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Executable pages need the NX bit clear on x86_64; `NX_TEXT` is "no NX".
+const NX_TEXT: u64 = 0;
+
+fn enable_nx() {
+    const EFER: u32 = 0xC000_0080;
+    const EFER_NXE: u32 = 1 << 11;
+    // SAFETY: MSR 0xC0000080 is the extended feature register on every x86_64.
+    unsafe {
+        let mut efer: u32;
+        asm!("rdmsr", in("ecx") EFER, out("eax") efer, out("edx") _, options(nostack));
+        if efer & EFER_NXE == 0 {
+            efer |= EFER_NXE;
+            asm!("wrmsr", in("ecx") EFER, in("eax") efer, in("edx") 0u32, options(nostack));
+        }
+    }
+}
+
+fn enable_write_protect() {
+    // SAFETY: toggling CR0.WP only changes permission enforcement.
+    unsafe {
+        let cr0: u64;
+        asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
+        asm!("mov cr0, {}", in(reg) cr0 | (1 << 16), options(nomem, nostack, preserves_flags));
+    }
+}
+
+pub fn kernel_end() -> u64 {
+    // SAFETY: `_kernel_end` is a linker-script symbol; its address is the end of
+    // the loaded image.
+    (&raw const _kernel_end) as u64
+}
+
+/// Physical top of everything the kernel may touch, from the memory map.
+fn physical_top(bi: &BootInfo) -> u64 {
+    let mut top = 0u64;
+    for entry in bi.iter_mmap() {
+        let end = entry.base.saturating_add(entry.length);
+        top = top.max(end);
+    }
+    top
+}
+
+/// Builds and installs the kernel page tables. `stack_pointer` is the current
+/// stack top, needed because the boot info does not describe the loader stack.
+pub fn init(bi: &BootInfo, stack_pointer: u64) {
+    let pml4 = (&raw mut PML4) as *mut PageTable;
+
+    enable_nx();
+    enable_write_protect();
+
+    // --- identity map -----------------------------------------------------
+    // Kernel image, plus the boot info block, the memory map and the stack the
+    // loader is still using. Everything else is reachable through the direct
+    // map, so most of low memory stays unmapped and NULL dereferences fault.
+    let image_end = bi.kernel_phys_end.max(kernel_end());
+    let mut identity = 0u64;
+    identity += identity_map(pml4, 0, image_end).unwrap_or_else(|_| out_of_tables());
+
+    let boot_info_start = align_down(bi as *const BootInfo as u64, PAGE_SIZE);
+    identity += identity_map(
+        pml4,
+        boot_info_start,
+        boot_info_start + core::mem::size_of::<BootInfo>() as u64,
+    )
+    .unwrap_or_else(|_| out_of_tables());
+
+    let map_start = align_down(bi.mmap_ptr, PAGE_SIZE);
+    let map_len = (bi.mmap_count as u64).saturating_mul(bi.mmap_entry_size as u64);
+    identity += identity_map(pml4, map_start, map_start + map_len).unwrap_or_else(|_| out_of_tables());
+
+    // The loader stack: map the window around the current stack pointer with a
+    // one-slot margin on both sides, since the 16 KiB stack may straddle a
+    // 2 MiB boundary.
+    let stack_slot = align_down(stack_pointer, HUGE_PAGE_SIZE);
+    identity += identity_map(
+        pml4,
+        stack_slot.saturating_sub(HUGE_PAGE_SIZE),
+        stack_slot + 2 * HUGE_PAGE_SIZE,
+    )
+    .unwrap_or_else(|_| out_of_tables());
+
+    // --- direct map -------------------------------------------------------
+    let top = physical_top(bi)
+        .max(bi.fb_ptr.saturating_add(bi.framebuffer_size()))
+        .max(MIN_HHDM)
+        .min(HHDM_MAX);
+    let mut direct = map_direct(pml4, 0, top).unwrap_or_else(|_| out_of_tables());
+
+    // A framebuffer above the cap would otherwise be unreachable; map just that
+    // window so the console still works.
+    let fb_end = bi.fb_ptr.saturating_add(bi.framebuffer_size());
+    if bi.fb_ptr != 0 && fb_end > HHDM_MAX {
+        direct += map_direct(pml4, align_down(bi.fb_ptr, HUGE_PAGE_SIZE), fb_end)
+            .unwrap_or_else(|_| out_of_tables());
+    }
+
+    // SAFETY: single-threaded bring-up.
+    unsafe {
+        IDENTITY_ENTRIES = identity;
+        HHDM_ENTRIES = direct;
+    }
+
+    // --- switch -----------------------------------------------------------
+    // SAFETY: the new tables map the running code, the current stack and this
+    // very function; every address used after the write is mapped.
+    unsafe {
+        asm!("mov cr3, {}", in(reg) pml4 as u64, options(nostack, preserves_flags));
+    }
+
+    console::print("[ofs-kernel] paging: own tables at ");
+    console::print_hex(pml4 as u64);
+    console::print(", identity 2m pages ");
+    console::print_dec(identity);
+    console::print(", direct ");
+    console::print_hex(HHDM_BASE);
+    console::print("..");
+    console::print_hex(HHDM_BASE + align_up(top, HUGE_PAGE_SIZE));
+    console::print(" (");
+    console::print_dec(direct);
+    console::println(" pages)");
+
+    // A frame allocated from the map must be readable through the direct map;
+    // the frame allocator test in `mem::frame` relies on it, so verify here that
+    // the lowest usable page is mapped.
+    for entry in bi.iter_mmap() {
+        if entry.kind == MMAP_USABLE && entry.length >= HUGE_PAGE_SIZE {
+            let probe = HHDM_BASE + entry.base;
+            // SAFETY: usable RAM, mapped by the direct map just installed.
+            let value = unsafe { core::ptr::read_volatile(probe as *const u64) };
+            console::print("[ofs-kernel] direct map probe at ");
+            console::print_hex(probe);
+            console::print(" reads ");
+            console::print_hex(value);
+            console::println("");
+            break;
+        }
+    }
+}
+
+fn out_of_tables() -> u64 {
+    crate::panic::panic_now("out of static page tables")
+}
+
+/// Translates a physical address to the direct map.
+pub const fn phys_to_virt(phys: u64) -> u64 {
+    HHDM_BASE + phys
+}
+
+/// Translates a direct-map address back to physical memory.
+pub const fn virt_to_phys(virt: u64) -> u64 {
+    virt - HHDM_BASE
+}
+
+pub fn stats() -> (u64, u64) {
+    // SAFETY: plain reads of counters written once during init.
+    unsafe { (IDENTITY_ENTRIES, HHDM_ENTRIES) }
+}
