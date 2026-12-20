@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# P0 smoke test for the legacy BIOS path: build the BIOS image and boot it in
-# QEMU with SeaBIOS, then assert the same handoff the UEFI test asserts.
+# P0 smoke test for the legacy BIOS path (hard disk image): build the BIOS
+# stages, the image and the kernel, boot it under SeaBIOS, and assert the
+# handoff plus the kernel's bring-up.
 #
 # Usage: scripts/test-boot-bios.sh [--keep]
 #
@@ -19,6 +20,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT/scripts/lib/boot-markers.sh"
+
 OUT="$ROOT/build/bios"
 LOG="$OUT/serial.log"
 IMG="$OUT/ofs-bios.img"
@@ -61,65 +64,34 @@ if [[ ! -s "$LOG" ]]; then
 fi
 
 fail=0
-check() {
-    if grep -qF "$1" "$LOG"; then
-        echo "  ok   $1"
-    else
-        echo "  FAIL $1"
-        fail=1
-    fi
-}
 
 # --- stage 1 --------------------------------------------------------------
-check "[ofs-bios] stage 1 (mbr) entered"
-check "[ofs-bios] stage 2 loaded, jumping"
+check_marker "$LOG" "[ofs-bios] stage 1 (mbr) entered" || fail=1
+check_marker "$LOG" "[ofs-bios] stage 2 loaded, jumping" || fail=1
 
 # --- stage 2: machine setup ----------------------------------------------
-check "[ofs-bios] stage 2 entered"
-check "[ofs-bios] a20 verified"
-check "[ofs-bios] a20 + unreal mode ready"
-check "[ofs-bios] e820 entries"
+check_marker "$LOG" "[ofs-bios] stage 2 entered" || fail=1
+check_marker "$LOG" "[ofs-bios] a20 verified" || fail=1
+check_marker "$LOG" "[ofs-bios] a20 + unreal mode ready" || fail=1
+check_marker "$LOG" "[ofs-bios] e820 entries" || fail=1
 
 # --- stage 2: firmware services ------------------------------------------
-check "[ofs-bios] vbe modes"
-check "[ofs-bios] vbe 1024x768x32"
+check_marker "$LOG" "[ofs-bios] vbe modes" || fail=1
+check_marker "$LOG" "[ofs-bios] vbe 1024x768x32" || fail=1
 
 # --- stage 2: kernel load and handoff ------------------------------------
-check "[ofs-bios] kernel loaded"
-check "[ofs-bios] memory map entries"
-check "[ofs-bios] boot info built"
-check "rsdp 0x"
-check "[ofs-bios] page tables ready"
-check "[ofs-bios] entering long mode"
+check_marker "$LOG" "[ofs-bios] kernel loaded" || fail=1
+check_marker "$LOG" "[ofs-bios] memory map entries" || fail=1
+check_marker "$LOG" "[ofs-bios] boot info built" || fail=1
+check_marker "$LOG" " rsdp 0x" || fail=1
+check_marker "$LOG" "[ofs-bios] page tables ready" || fail=1
+check_marker "$LOG" "[ofs-bios] entering long mode" || fail=1
 
 # --- kernel: identical bring-up to the UEFI path -------------------------
-check "[ofs-kernel] entry reached in long mode"
-check "[ofs-kernel] boot info checksum ok"
-check "[ofs-kernel] gdt loaded"
-check "[ofs-kernel] idt loaded"
-check "[ofs-kernel] paging: own tables"
-check "[ofs-kernel] direct map probe at"
-check "[ofs-kernel] frame allocator self test passed"
-check "page fault handler recovered"
-check "resuming after breakpoint"
-check "[ofs-kernel] console self test passed"
-check "[ofs-kernel] P1 slice complete"
-
-if grep -qF "[ofs-kernel] PANIC" "$LOG"; then
-    echo "  FAIL kernel panicked"
-    fail=1
-fi
-
-# --- exit status ---------------------------------------------------------
-if [[ $QEMU_STATUS -ne 33 ]]; then
-    echo "  FAIL QEMU exit status $QEMU_STATUS (expected 33 from isa-debug-exit 0x10)"
-    fail=1
-fi
+check_kernel "$LOG" "$QEMU_STATUS" || fail=1
 
 if [[ $fail -ne 0 ]]; then
-    echo
-    echo "--- serial log ---"
-    cat "$LOG"
+    report_fail "$LOG"
     exit 1
 fi
 

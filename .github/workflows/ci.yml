@@ -12,15 +12,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        firmware: [uefi, bios]
+        firmware: [uefi, bios, iso]
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install QEMU, OVMF and NASM
+      - name: Install QEMU, OVMF, NASM, xorriso and mtools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf nasm
-          # Ubuntu ships the unified 4 MiB OVMF images here.
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 ovmf nasm xorriso mtools
+          # Ubuntu ships the unified 4 MiB OVMF images here; the scripts default
+          # to the Arch/edk2 paths, so point them at Ubuntu's layout.
           ls -l /usr/share/OVMF/
 
       - name: Install Rust toolchain
@@ -39,10 +41,17 @@ jobs:
         if: matrix.firmware == 'bios'
         run: ./scripts/test-boot-bios.sh
 
+      - name: Boot smoke test (hybrid ISO, both firmwares)
+        if: matrix.firmware == 'iso'
+        env:
+          OVMF_CODE: /usr/share/OVMF/OVMF_CODE_4M.fd
+          OVMF_VARS: /usr/share/OVMF/OVMF_VARS_4M.fd
+        run: ./scripts/test-iso.sh
+
       - name: Upload serial log
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: serial-log-${{ matrix.firmware }}
-          path: build/*/serial.log
+          path: build/*/serial*.log
           if-no-files-found: ignore

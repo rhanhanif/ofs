@@ -62,7 +62,37 @@ LBA 2048 ..           partition 1 (unused by the boot path)
 
 Both loaders are verified by the same kernel: `scripts/test-boot.sh` boots the
 UEFI path and `scripts/test-boot-bios.sh` boots the BIOS path, and the two logs
-must contain the same `[ofs-kernel]` lines.
+must contain the same `[ofs-kernel]` lines, asserted from one shared list in
+`scripts/lib/boot-markers.sh`.
+
+### 1.3 Hybrid ISO
+
+`scripts/build-iso.sh` writes `build/ofs.iso`, a single file with two El Torito
+entries:
+
+- **BIOS**: `boot/bios/stage1-cd.asm`, loaded at `0x7C00`. Without an MBR there
+  is no fixed LBA layout to rely on, so it reads the ISO 9660 Boot Record Volume
+  Descriptor at sector 17, follows it to the boot catalog, and learns where its
+  own boot image starts. Stage 2 follows at the next sector. The boot image
+  itself is 2048-byte aligned: stage 1 in sector 0, stage 2 in sectors 1–2, the
+  kernel from sector 3.
+- **UEFI**: a FAT image holding `\EFI\BOOT\BOOTX64.EFI` and
+  `\EFI\OFS\KERNEL.ELF` — the same tree the disk path stages.
+
+The ISO is for optical media. Written to a USB stick it boots under UEFI (the
+firmware parses the El Torito EFI entry through the ISO 9660 filesystem) but not
+under BIOS: a legacy BIOS boots a stick through the MBR, and the ISO has no boot
+code there. A BIOS USB stick is `build/bios/ofs-bios.img` from
+`scripts/build-bios-image.sh`, which is an MBR with a fixed LBA layout. Making
+one image serve both would need an isohybrid MBR that loads the El Torito entry
+with 512-byte reads and tells the stages about it, which is a separate loader
+and not written yet.
+
+`stage2.asm` is the *same file* for both paths, assembled with `-DCDBOOT`. That
+flips `SECTOR_SHIFT` (9 → 11), `SECTOR_BYTES` (512 → 2048) and
+`BOUNCE_SECTORS` (8 → 2), and makes the kernel's starting LBA come from the boot
+catalog instead of a build-time constant. One ELF loader, one memory-map
+translator, one boot info builder; the sector size is a build flag.
 
 Acceptance: boots in QEMU with SeaBIOS **and** on a real old laptop.
 The QEMU half is automated; the laptop half is manual and still open.

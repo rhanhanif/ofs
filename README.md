@@ -1,9 +1,10 @@
 # OFS — an operating system built from scratch
 
 > Status: **early bring-up (pre-alpha)**. A P1 kernel slice boots on **both**
-> UEFI and legacy BIOS: own GDT/TSS, own IDT with exception recovery, own page
-> tables with a direct map, a physical frame allocator, and a framebuffer
-> console. See [`docs/06-ROADMAP.md`](docs/06-ROADMAP.md) for the build order.
+> UEFI and legacy BIOS, from a disk or from a single hybrid ISO: own GDT/TSS,
+> own IDT with exception recovery, own page tables with a direct map, a physical
+> frame allocator, and a framebuffer console. See
+> [`docs/06-ROADMAP.md`](docs/06-ROADMAP.md) for the build order.
 >
 > `OFS` stands for **Operating System From Scratch**.
 >
@@ -110,23 +111,29 @@ Win32 are multi-year programs built on that foundation.
 ## 7. Building and running the boot slice
 
 Requirements on a Linux host: Rust with the `x86_64-unknown-uefi` and
-`x86_64-unknown-none` targets, NASM, QEMU, and OVMF firmware. Nothing else — no
-cross-compiler, no bootloader project, no C library.
+`x86_64-unknown-none` targets, NASM, QEMU, OVMF firmware, `xorriso` and
+`mtools`. Nothing else — no cross-compiler, no bootloader project, no C library.
 
 ```sh
 rustup target add x86_64-unknown-uefi x86_64-unknown-none
-make test        # build all three, boot both firmwares headless, assert both logs
-make test-uefi   # UEFI only
-make test-bios   # legacy BIOS only
+make test        # build everything, boot all three paths headless, assert the logs
+make test-uefi   # UEFI from a disk
+make test-bios   # legacy BIOS from a disk
+make test-iso    # one ISO, booted under both firmwares
 make bios        # build/bios/ofs-bios.img, write it to a USB stick with dd
+make iso         # build/ofs.iso, bootable under UEFI and on a legacy BIOS
 make run         # UEFI path, keeping build/p0 (serial.log, ESP) for inspection
 ```
 
-`make test-uefi` builds `boot/uefi` and `kernel`, stages an EFI system
-partition, boots OVMF headless, and checks the serial log line by line.
-`make test-bios` builds `boot/bios` and `kernel`, writes
-`build/bios/ofs-bios.img`, boots it under SeaBIOS, and checks the same kernel
-lines plus the BIOS loader's own. What they prove:
+There are three boot paths and one kernel. `make test-uefi` builds `boot/uefi`
+and `kernel`, stages an EFI system partition, boots OVMF headless, and checks
+the serial log line by line. `make test-bios` builds `boot/bios` and `kernel`,
+writes `build/bios/ofs-bios.img`, boots it under SeaBIOS, and checks the same
+kernel lines plus the BIOS loader's own. `make test-iso` builds
+`build/ofs.iso` and boots that single file twice: once under SeaBIOS through the
+El Torito BIOS entry, once under OVMF through the El Torito EFI entry. All three
+use the same kernel assertions, from `scripts/lib/boot-markers.sh`, so no path
+can pass with a weaker check than another. What they prove:
 
 **UEFI loader**
 
@@ -149,6 +156,30 @@ lines plus the BIOS loader's own. What they prove:
   long mode;
 - the kernel cannot tell which firmware booted it except for the details it
   reports.
+
+**Hybrid ISO**
+
+- the same `build/ofs.iso` boots from an optical drive on both firmwares, with
+  no other media and no MBR;
+- the BIOS entry is a 512-byte stage 1 that cannot rely on a fixed LBA layout:
+  it reads the ISO 9660 boot record at sector 17, follows it to the El Torito
+  boot catalog, and learns where its own boot image starts, then loads stage 2
+  from the sectors that follow it;
+- that stage 1 is a *different build* of stage 2 away: `stage2.asm` is assembled
+  twice, with `-DCDBOOT` switching the sector size from 512 to 2048 bytes
+  (`%define SECTOR_SHIFT/SECTOR_BYTES/BOUNCE_SECTORS`), so the ELF loader has one
+  implementation and not a CD fork of it;
+- the UEFI entry is a FAT12/16 image inside the ISO holding
+  `\EFI\BOOT\BOOTX64.EFI` and `\EFI\OFS\KERNEL.ELF`, which is exactly what
+  the firmware already looks for on an ESP;
+- both entries reach the same kernel and produce the same kernel log.
+
+The ISO is an **optical** image. Written to a USB stick it boots under UEFI,
+because the firmware reads the El Torito EFI entry through the ISO 9660
+filesystem, but not under BIOS: a legacy BIOS boots a stick through its MBR, and
+this image has no boot code there — its stage 1 is the El Torito entry, which
+the firmware loads itself. For a BIOS USB stick, write `build/bios/ofs-bios.img`
+(`make bios`) instead; that path is an ordinary MBR with a fixed LBA layout.
 
 **Kernel**
 
@@ -177,6 +208,6 @@ OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd make test
 ### Not there yet
 
 Interrupt controller setup (APIC/PIC), timers, SMP, the heap, demand paging,
-user mode, the `make iso` image, and the UEFI secure-boot/Ed25519 path. Those
-are the next slices; the kernel still runs from a temporary identity map, which
+user mode, and the UEFI secure-boot/Ed25519 path. Those are the next slices;
+the kernel still runs from a temporary identity map, which
 [`specs/address-space.md`](specs/address-space.md) documents as such.

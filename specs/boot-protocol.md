@@ -183,6 +183,38 @@ enabling interrupts.
 - The boot info block MUST be byte-for-byte the same shape as in the UEFI path,
   including the CRC-32C, so that the kernel has one code path.
 
+### 5.3 Optical media (El Torito)
+
+A BIOS boot from CD cannot use the disk layout: `int 13h` reads 2048-byte
+sectors on optical media, and there is no MBR in which to place a fixed
+layout. The distribution image therefore carries two El Torito entries and one
+kernel.
+
+- The BIOS boot image MUST discover its own start LBA from the firmware, not
+  from a constant: read the ISO 9660 Boot Record Volume Descriptor (sector 17,
+  `"CD001"` at offset 1, boot record indicator at offset 6), take the catalog
+  LBA from offset `0x47`, and read the boot image start LBA from the default
+  entry at offset `0x28`. A hard-coded LBA works only for one exact image.
+- Everything the BIOS path reads from the boot image MUST be addressed relative
+  to that start LBA, and every sector arithmetic step MUST use the medium's
+  sector size. A loader that mixes 512-byte and 2048-byte arithmetic reads the
+  wrong sector; a loader that keeps a fixed 8-sector bounce read overruns a
+  4 KiB buffer by 12 KiB.
+- The boot image MUST place stage 2 contiguously after stage 1 so that stage 1
+  can read it with one call, and the kernel after that. Stage 1's load size is
+  the size of stage 1 only.
+- The UEFI El Torito entry MUST be a FAT image containing
+  `\EFI\BOOT\BOOTX64.EFI`, identified as the platform's default boot entry, so
+  the firmware reaches the same loader it reaches on an ESP.
+- Both entries MUST load the same kernel binary and MUST produce the same boot
+  info block.
+- The two El Torito entries are what gives the image its two boot paths. The
+  image MUST NOT be presented as bootable from a USB stick under BIOS unless an
+  isohybrid MBR is installed: a legacy BIOS boots removable media through the
+  MBR, not through El Torito, and the sectors are 512 bytes there, while the
+  optical path counts in 2048-byte sectors. A distribution that ships only this
+  image MUST document that a BIOS USB stick comes from the disk image instead.
+
 ## 6. Verification rules (kernel side)
 
 The kernel MUST, in order:

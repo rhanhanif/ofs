@@ -27,7 +27,7 @@
 
 | Item | State |
 |---|---|
-| Repository, CI (headless QEMU, UEFI) | done |
+| Repository, CI (headless QEMU: UEFI, BIOS, hybrid ISO) | done |
 | `boot/uefi`: EFI application, ESP file access, ELF loader, boot info + CRC | done |
 | Memory map translation to OFS entries, after `ExitBootServices` | done |
 | Own GDT/TSS with IST stacks, own IDT, exception recovery, panic with dump | done |
@@ -36,7 +36,7 @@
 | Framebuffer text console (5x7 font, doubled, mirrored to serial) | done |
 | `boot/bios`: MBR stage1, stage2 (A20, unreal mode, E820, VBE, ELF, long mode) | done |
 | CI matrix for both firmwares (UEFI + SeaBIOS) | done |
-| `make iso` hybrid El Torito image | not started |
+| `make iso` hybrid El Torito image (BIOS + UEFI from one file) | done |
 
 ### P1 — Useful minimum kernel (2–4 months)
 

@@ -20,6 +20,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT/scripts/lib/boot-markers.sh"
 OUT="$ROOT/build/p0"
 LOG="$OUT/serial.log"
 ESP="$OUT/esp"
@@ -74,62 +75,23 @@ if [[ ! -s "$LOG" ]]; then
 fi
 
 fail=0
-check() {
-    if grep -qF "$1" "$LOG"; then
-        echo "  ok   $1"
-    else
-        echo "  FAIL $1"
-        fail=1
-    fi
-}
 
 # --- loader ---------------------------------------------------------------
-check "[ofs-boot] UEFI application started"
-check "[ofs-boot] kernel entry"
-check "[ofs-boot] boot info"
-check "[ofs-boot] usable memory"
-check "[ofs-boot] handing over to the kernel"
+check_marker "$LOG" "[ofs-boot] UEFI application started" || fail=1
+check_marker "$LOG" "[ofs-boot] kernel entry" || fail=1
+check_marker "$LOG" "[ofs-boot] boot info" || fail=1
+check_marker "$LOG" "[ofs-boot] usable memory" || fail=1
+check_marker "$LOG" "[ofs-boot] handing over to the kernel" || fail=1
 
-# --- kernel: validation and CPU tables -----------------------------------
-check "[ofs-kernel] entry reached in long mode"
-check "[ofs-kernel] boot info checksum ok"
-check "[ofs-kernel] gdt loaded"
-check "[ofs-kernel] idt loaded"
+# --- kernel: the same markers every boot path must produce ---------------
+check_kernel "$LOG" "$QEMU_STATUS" || fail=1
 
-# --- kernel: address space and frames ------------------------------------
-check "[ofs-kernel] paging: own tables"
-check "[ofs-kernel] direct map probe at"
-check "[ofs-kernel] frame allocator self test passed"
-
-# --- kernel: exceptions ---------------------------------------------------
-check "exception 14 (page fault)"
-check "page fault handler recovered"
-check "resuming after breakpoint"
-check "[ofs-kernel] exception self test passed"
-
-# --- kernel: the screen --------------------------------------------------
-check "[ofs-kernel] console self test passed"
-
-# --- kernel: completed ---------------------------------------------------
-check "[ofs-kernel] P1 slice complete"
-
-# --- no panic ------------------------------------------------------------
-if grep -qF "[ofs-kernel] PANIC" "$LOG"; then
-    echo "  FAIL kernel panicked"
-    fail=1
-fi
-
-# --- exit status ---------------------------------------------------------
-# isa-debug-exit reports (code << 1) | 1: 0x10 -> 33, panic 0x1F -> 63.
-if [[ $QEMU_STATUS -ne 33 ]]; then
-    echo "  FAIL QEMU exit status $QEMU_STATUS (expected 33 from isa-debug-exit 0x10)"
-    fail=1
-fi
+# --- UEFI-specific detail the kernel also reports ------------------------
+# The GOP path reports its own line; the BIOS path reports a VBE mode instead.
+check_marker "$LOG" "[ofs-kernel] exception self test passed" || fail=1
 
 if [[ $fail -ne 0 ]]; then
-    echo
-    echo "--- serial log ---"
-    cat "$LOG"
+    report_fail "$LOG"
     exit 1
 fi
 

@@ -6,18 +6,19 @@
 CARGO ?= cargo
 NASM  ?= nasm
 
-.PHONY: all uefi bios kernel bios-image iso test test-uefi test-bios run clean help
+.PHONY: all uefi bios kernel bios-image iso test test-uefi test-bios test-iso run clean help
 
 all: test
 
 help:
 	@echo "make uefi        build the UEFI bootloader"
-	@echo "make bios        assemble the legacy BIOS stages and write build/bios/ofs-bios.img"
+	@echo "make bios        build/bios/ofs-bios.img (dd to a USB stick, BIOS boot)"
 	@echo "make kernel      build the kernel"
-	@echo "make iso         write build/ofs.iso (boots under UEFI and, from USB, on BIOS)"
-	@echo "make test        build everything and run both smoke tests (UEFI + BIOS)"
+	@echo "make iso         write build/ofs.iso (optical media: UEFI and BIOS)"
+	@echo "make test        build everything and run all three smoke tests"
+	@echo "make test-iso    boot build/ofs.iso under both firmwares and check the logs"
 	@echo "make test-uefi   boot the UEFI path headless and check the serial log"
-	@echo "make test-bios   boot the BIOS path headless and check the serial log"
+	@echo "make test-bios   boot the BIOS disk image headless and check the serial log"
 	@echo "make run         same as test-uefi, keeps artifacts in build/p0"
 	@echo "make clean       remove build output and cargo artifacts"
 
@@ -35,13 +36,16 @@ bios-image: kernel
 iso: uefi kernel
 	./scripts/build-iso.sh
 
-test: test-uefi test-bios
+test: test-uefi test-bios test-iso
 
 test-uefi: uefi kernel
 	./scripts/test-boot.sh
 
 test-bios: kernel
 	./scripts/test-boot-bios.sh
+
+test-iso: uefi kernel
+	./scripts/test-iso.sh
 
 run: uefi kernel
 	./scripts/test-boot.sh --keep

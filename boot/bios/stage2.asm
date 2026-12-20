@@ -40,6 +40,20 @@
 BITS 16
 ORG 0x8000
 
+; Two builds share this file. On a disk, int 13h reads 512-byte sectors and the
+; kernel sits at a fixed LBA chosen by scripts/build-bios-image.sh. On an El
+; Torito CD the sectors are 2048 bytes and the kernel follows this stage inside
+; the boot image, so stage 1 passes that image's start LBA in EDI.
+%ifdef CDBOOT
+  %define SECTOR_SHIFT  11
+  %define SECTOR_BYTES  2048
+  %define BOUNCE_SECTORS 2
+%else
+  %define SECTOR_SHIFT  9
+  %define SECTOR_BYTES  512
+  %define BOUNCE_SECTORS 8
+%endif
+
 KERNEL_LBA      equ 34
 E820_BUF        equ 0x1000
 E820_MAX        equ 128
@@ -77,6 +91,16 @@ entry:
     ; Stage 1 passes the boot drive in DL; keep it before any int that may
     ; clobber the register.
     mov [boot_drive], dl
+
+%ifdef CDBOOT
+    ; Boot image sector 0 is stage 1, sectors 1-2 are this stage, and the kernel
+    ; starts at sector 3 of the same file. EDI holds the image start LBA.
+    mov eax, edi
+    add eax, 3
+    mov [kernel_lba0], eax
+%else
+    mov dword [kernel_lba0], KERNEL_LBA
+%endif
 
     call serial_init
     mov si, msg_entry
@@ -530,9 +554,9 @@ elf_load:
     pusha
 
     ; Header plus program headers: 4 KiB covers 8 phdrs with room to spare.
-    mov eax, KERNEL_LBA
+    mov eax, [kernel_lba0]
     mov ecx, ELF_HDR
-    mov edx, 8
+    mov edx, BOUNCE_SECTORS
     call read_lba
 
     ; The header sits at 0x20000, which a 16-bit displacement cannot reach, so
@@ -651,21 +675,21 @@ load_range:
     jz .done
 
     mov ebx, eax
-    and ebx, 0x1FF                    ; offset inside the current sector
+    and ebx, SECTOR_BYTES - 1         ; offset inside the current sector
     jnz .single
     cmp ecx, 4096
     jb .single
 
-    ; Whole 4 KiB: one 8-sector read into the bounce buffer.
+    ; Whole 4 KiB: one full-buffer read into the bounce buffer.
     mov edx, eax
-    shr edx, 9
-    add edx, KERNEL_LBA
+    shr edx, SECTOR_SHIFT
+    add edx, [kernel_lba0]
     push eax
     push ecx
     push edi
     mov eax, edx
     mov ecx, BOUNCE
-    mov edx, 8
+    mov edx, BOUNCE_SECTORS
     call read_lba
     pop edi
     pop ecx
@@ -688,8 +712,8 @@ load_range:
 
 .single:
     mov edx, eax
-    shr edx, 9
-    add edx, KERNEL_LBA
+    shr edx, SECTOR_SHIFT
+    add edx, [kernel_lba0]
     push eax
     push ecx
     push edi
@@ -701,10 +725,10 @@ load_range:
     pop ecx
     pop eax
 
-    ; n = min(512 - offset, remaining)
+    ; n = min(bytes left in this sector, remaining)
     mov ebx, eax
-    and ebx, 0x1FF
-    mov esi, 512
+    and ebx, SECTOR_BYTES - 1
+    mov esi, SECTOR_BYTES
     sub esi, ebx
     cmp esi, ecx
     jbe .have_count
@@ -811,9 +835,9 @@ read_lba:
     cmp word [dap_count], 0
     je .done
     mov ax, [dap_count]
-    cmp ax, 8                         ; never read past the 4 KiB bounce buffer
+    cmp ax, BOUNCE_SECTORS            ; never read past the 4 KiB bounce buffer
     jbe .chunk
-    mov ax, 8
+    mov ax, BOUNCE_SECTORS
 .chunk:
     mov [dap_chunk], ax
     mov [dap + 2], ax
@@ -844,7 +868,7 @@ read_lba:
 
     movzx eax, word [dap_chunk]
     add [dap_lba], eax
-    shl eax, 9                        ; bytes
+    shl eax, SECTOR_SHIFT             ; bytes
     add [dap_dest], eax
     mov ax, [dap_chunk]
     sub [dap_count], ax
@@ -1481,6 +1505,7 @@ vbe_try_mode:   dw 0
 vbe_test_ok:    dw 0
 vbe_want_w:     dw 0
 vbe_want_h:     dw 0
+kernel_lba0:    dd 0
 kernel_entry:   dd 0x100000
 kernel_base:    dd 0
 kernel_end:     dd 0
