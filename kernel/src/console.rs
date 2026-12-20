@@ -268,6 +268,24 @@ pub fn println(s: &str) {
     print("\n");
 }
 
+/// Writes raw bytes, mirroring them to the serial port.
+///
+/// Anything that is not printable ASCII becomes `.` rather than reaching the
+/// framebuffer. The console has no escape-sequence parser, but a control byte it
+/// does understand (`\r`, backspace) would let a program erase what the kernel
+/// printed, so a caller that is not the kernel itself does not get to send them.
+pub fn print_bytes(bytes: &[u8]) {
+    for &byte in bytes {
+        if byte.is_ascii_graphic() || byte == b' ' || byte == b'\n' || byte == b'\t' {
+            let single = [byte];
+            // SAFETY: a printable ASCII byte is a one-byte UTF-8 sequence.
+            print(unsafe { core::str::from_utf8_unchecked(&single) });
+        } else {
+            print(".");
+        }
+    }
+}
+
 pub fn print_hex(value: u64) {
     print("0x");
     let mut buf = [0u8; 16];

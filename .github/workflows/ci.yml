@@ -16,11 +16,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Install QEMU, OVMF, NASM, xorriso and mtools
+      - name: Install QEMU, OVMF, NASM, binutils, xorriso and mtools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            qemu-system-x86 ovmf nasm xorriso mtools
+            qemu-system-x86 ovmf nasm binutils xorriso mtools
           # Ubuntu ships the unified 4 MiB OVMF images here; the scripts default
           # to the Arch/edk2 paths, so point them at Ubuntu's layout.
           ls -l /usr/share/OVMF/

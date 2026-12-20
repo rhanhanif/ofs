@@ -213,6 +213,60 @@ decoration: a split that gives up on an alignment gap too small to be a block st
 returns correct pointers, and the only visible symptom is an arena that quietly
 grows to its 256 MiB cap while being almost entirely free.
 
+#### 2.2.2 What user mode already does
+
+[`specs/user-mode.md`](../specs/user-mode.md) is the contract for the ring 3
+transition.
+
+The kernel now runs a program at privilege level 3 and takes control back from it
+two ways: a syscall that ends the task, and a fault the task causes. Everything
+above the kernel will be a user process, so this is the point where the kernel
+starts having to distrust its caller — the first syscall argument is the first
+pointer that came from outside.
+
+- **The window.** Code at `0x0040_0000`, data at `0x0060_0000`, stack at
+  `0x0080_0000..0x00A0_0000`, each its own 2 MiB mapping. Code and data cannot
+  share a page because one page cannot be both writable and read-only; the loader
+  rejects an image that asks for it. `0x0000_8000_0000_0000` is the user limit and
+  the bound every syscall pointer is checked against.
+- **The loader** validates magic, class, encoding, machine, `e_phentsize` and the
+  program header table's bounds before it maps anything; then it checks that every
+  `PT_LOAD` segment lands inside the window, copies `p_filesz` bytes, and zeroes
+  the rest, so a `.bss` starts at zero. Permissions come from the segment: code is
+  executable and read-only, data writable and NX. It gives its frames back when the
+  task ends, so a second run reuses the same memory rather than leaking it.
+- **Entering** is an `iretq` that provides the user selectors, the task's own
+  stack, and `RFLAGS.IF` set. **Leaving** is `sysretq`, which does not validate
+  anything: the kernel sets `STAR` so the CPU derives the right selector pair, and
+  it checks the return RIP itself, because a bad one faults at ring 0 with the
+  program's address in `%rcx` — a user bug turned into a kernel panic.
+- **The syscall path.** `syscall` does not switch stacks, so the entry stub saves
+  the user's `%rsp` and switches to a static stack of its own before pushing
+  anything; `SFMASK` clears `IF` so no interrupt can arrive while the kernel is
+  still on the user's stack. The stub then saves the registers the compiled
+  handler is free to clobber and restores them on the way out, so a syscall changes
+  only `%rax` plus the `%rcx`/`%r11` the instruction itself consumes.
+- **Errors are returns, not faults.** An unknown syscall number returns `-ENOSYS`;
+  a pointer outside the window, past the limit or inside an unmapped page returns
+  `-EFAULT`. A wild pointer that reached the kernel as a dereference would be a
+  page fault at ring 0, and ring 0 faults still panic — the test program proves
+  the difference by passing one on purpose.
+- **`STAR` is the trap worth remembering.** `SYSRET` derives `CS` and `SS` from
+  `STAR[63:48]` by adding 16 and 8 and does not check the result. Writing the user
+  data selector there makes `CS` the TSS descriptor; the task then runs with a
+  non-code segment, everything that does not touch a segment appears to work, and
+  the fault surfaces much later at an address nobody can place. The kernel asserts
+  the GDT layout at compile time and stores the base, not the selector.
+
+The self test runs two images. The first checks the kernel's claims from the other
+side of the boundary — the syscall path, `getpid`, a zero `.bss` on a poisoned
+page, a writable data segment, `-ENOSYS`, `-EFAULT`, register preservation and that
+interrupts are still enabled — and exits with its own status for each failure, so a
+break names itself. The second executes `cli`, which is privileged, and must be
+stopped by the CPU with a general protection fault; if the privilege level were not
+really 3 the instruction would succeed and the kernel would see nothing. Each
+assertion was verified by breaking the thing it asserts.
+
 ### 2.3 Scheduler
 
 - One runqueue per CPU with work stealing.

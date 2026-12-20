@@ -386,6 +386,24 @@ fn vector_name(vector: u64) -> &'static str {
     }
 }
 
+/// Reports a fault that came from ring 3 and ends the task.
+fn user_fault(frame: &InterruptFrame) -> ! {
+    console::print("[ofs-kernel] user: ring 3 fault caught: vector ");
+    console::print_dec(frame.vector);
+    console::print(" (");
+    console::print(vector_name(frame.vector));
+    console::print(") rip ");
+    console::print_hex(frame.rip);
+    console::print(" cs ");
+    console::print_hex(frame.cs);
+    if frame.vector == 14 {
+        console::print(" address ");
+        console::print_hex(read_cr2());
+    }
+    console::println("");
+    crate::user::fault(frame.vector)
+}
+
 /// Faulting address of a deliberate probe that the handler should skip over.
 static mut RECOVER_RIP: u64 = 0;
 /// Number of bytes to advance past the faulting instruction.
@@ -436,6 +454,14 @@ pub extern "C" fn ofs_exception_dispatch(frame: *mut InterruptFrame) {
     {
         irq::ofs_irq_dispatch(f.vector);
         return;
+    }
+
+    // A fault taken while ring 3 was running is the task's problem, not the
+    // kernel's. It is reported and the task ends; the kernel keeps running. A
+    // fault with CPL 0 falls through to the panic below, because in ring 0 it is
+    // a kernel bug and continuing after one is worse than stopping.
+    if f.cs & 3 == 3 {
+        user_fault(f);
     }
 
     console::print("\n[ofs-kernel] exception ");

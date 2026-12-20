@@ -6,8 +6,9 @@
 > UEFI and legacy BIOS, from a disk or from a single hybrid ISO: own GDT/TSS,
 > own IDT with exception recovery, own page tables with a direct map, a physical
 > frame allocator, a framebuffer console, interrupts — the local APIC found
-> through ACPI, with a 100 Hz timer the kernel returns from — and a kernel heap, so
-> `Box` and `Vec` work. See
+> through ACPI, with a 100 Hz timer the kernel returns from — a kernel heap, so
+> `Box` and `Vec` work, and a program that runs at privilege level 3 and comes back
+> through a syscall or a fault. See
 > [`docs/06-ROADMAP.md`](docs/06-ROADMAP.md) for the build order.
 >
 > `OFS` stands for **Operating System From Scratch**.
@@ -211,7 +212,15 @@ the firmware loads itself. For a BIOS USB stick, write `build/bios/ofs-bios.img`
 - a kernel heap in an address window of its own, grown 2 MiB at a time from
   aligned runs of frames, with a boundary-tag layout whose self test proves that
   allocation, coalescing, alignment, `realloc` and `Box`/`Vec` all work, and that
-  the arena does not grow for a working set that fits.
+  the arena does not grow for a working set that fits;
+- and a real ELF64 image is loaded into a user window and entered at privilege
+  level 3 through `iretq`, where it makes syscalls (`log_write`, `proc_getpid`,
+  `proc_exit`), gets `-ENOSYS` for a number the kernel does not have and `-EFAULT`
+  for a pointer that is not mapped, keeps its registers across the call, and
+  returns to the kernel. A second image executes `cli` — privileged — and the CPU
+  stops it with a general protection fault that ends the task and leaves the
+  kernel running. That last one is the assertion no bookkeeping can fake: if the
+  privilege level were not really 3, the instruction would simply succeed.
 
 ![P1 boot slice console](docs/images/p1-console.png)
 
@@ -224,7 +233,8 @@ OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd make test
 
 ### Not there yet
 
-The IO APIC (nothing needs device interrupts yet), SMP, demand paging, user mode,
-and the UEFI secure-boot/Ed25519 path. Those are the next slices; the
-kernel still runs from a temporary identity map, which
+The IO APIC (nothing needs device interrupts yet), SMP, demand paging, scheduling,
+per-process address spaces (`fork`/`exec`), and the UEFI secure-boot/Ed25519 path.
+Those are the next slices. User mode exists but has exactly one fixed window and one
+task at a time; the kernel still runs from a temporary identity map, which
 [`specs/address-space.md`](specs/address-space.md) documents as such.

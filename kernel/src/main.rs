@@ -16,9 +16,13 @@
 //! 7. the local APIC, found through ACPI, delivers a periodic timer interrupt and
 //!    the kernel returns from it with interrupts on;
 //! 8. the kernel has a heap: fresh frames are mapped into a window of its own, and
-//!    allocation, coalescing, alignment and `Box`/`Vec` all work over it.
+//!    allocation, coalescing, alignment and `Box`/`Vec` all work over it;
+//! 9. a program runs at privilege level 3, returns through a syscall it makes
+//!    itself, and a second program that executes a privileged instruction is
+//!    stopped by the CPU rather than by the kernel's good intentions.
 //!
-//! Specs: specs/boot-protocol.md, specs/address-space.md, specs/interrupts.md
+//! Specs: specs/boot-protocol.md, specs/address-space.md, specs/interrupts.md,
+//! specs/heap.md, specs/user-mode.md
 
 #![no_std]
 #![no_main]
@@ -37,7 +41,9 @@ mod font;
 mod mem;
 mod panic;
 mod serial;
+mod syscall;
 mod time;
+mod user;
 
 use bootinfo::{BootInfo, BOOT_VERSION, BOOT_INFO_SIZE};
 use mem::frame;
@@ -313,9 +319,10 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     mem::heap::init();
     mem::heap::self_test();
 
-    // --- 8. the screen really has text on it ------------------------------
+    // --- 8. user mode -----------------------------------------------------
+    user::self_test();
 
-    // --- 6. the screen really has text on it ------------------------------
+    // --- 9. the screen really has text on it ------------------------------
     let ink = console::self_test();
     console::print("[ofs-kernel] console self test: ");
     console::print_dec(ink);
@@ -325,7 +332,7 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     }
     console::println("[ofs-kernel] console self test passed");
 
-    // --- 9. summary -------------------------------------------------------
+    // --- 10. summary ------------------------------------------------------
     let (total_frames, free_frames) = frame::stats();
     let (identity_pages, direct_pages) = mem::paging::stats();
 

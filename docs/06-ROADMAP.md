@@ -65,7 +65,11 @@ PS/2, serial and framebuffer console.
 | IO APIC programming (no device interrupts needed yet) | not started |
 | SMP: AP trampoline, per-CPU data | not started |
 | Demand paging, VMA tree | not started |
-| Scheduler, user mode, native syscalls | not started |
+| ELF64 loader, fixed user window, `iretq` into ring 3 | done |
+| `syscall`/`sysretq` path, `proc_exit`/`proc_getpid`/`log_write` | done |
+| Ring 3 fault termination without a kernel panic | done |
+| Scheduler, per-process address spaces, `fork`/`exec` | not started |
+| Native syscall table beyond the three above | not started |
 | TSC/HPET timebase, tickless idle | not started |
 
 **Acceptance:** `fork`/`exec`/`wait`/`pipe` suite passes; shell provides `ls`,

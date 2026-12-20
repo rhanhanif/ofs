@@ -43,6 +43,10 @@ const MIN_HHDM: u64 = 4 * 1024 * 1024 * 1024;
 
 const PRESENT: u64 = 1 << 0;
 const WRITABLE: u64 = 1 << 1;
+/// Reachable from ring 3. Only meaningful together with `PRESENT`, and only on a
+/// leaf entry does clearing it deny access: the CPU requires the bit at every
+/// level, so a leaf without it stays kernel-only however the parents are set.
+const USER: u64 = 1 << 2;
 const HUGE: u64 = 1 << 7;
 const NX: u64 = 1 << 63;
 /// Physical address bits of a 4 KiB page-table entry.
@@ -134,7 +138,10 @@ unsafe fn ensure_table(slot: *mut u64, depth: Depth) -> Result<*mut PageTable, M
         }
     };
 
-    *slot = base as u64 | PRESENT | WRITABLE;
+    // USER on the intermediate levels is a gate, not a permission: the CPU
+    // requires it at every level for a ring 3 access, but a leaf without it is
+    // still kernel-only. Setting it here is what lets `map_user_2m` work at all.
+    *slot = base as u64 | PRESENT | WRITABLE | USER;
     Ok(base)
 }
 
@@ -379,6 +386,111 @@ pub fn map_2m(virt: u64, phys: u64) {
     flush_tlb();
 }
 
+/// Maps one 2 MiB page that ring 3 may use.
+///
+/// The leaf carries `USER`; the intermediate tables always do. Executable and
+/// writable are separate flags because the CPU has no "writable and executable"
+/// user page in this kernel's design: code is executable and read-only, data is
+/// writable and NX.
+pub fn map_user_2m(virt: u64, phys: u64, writable: bool, executable: bool) {
+    let pml4 = (&raw mut PML4) as *mut PageTable;
+    let mut flags = PRESENT | USER | HUGE;
+    if writable {
+        flags |= WRITABLE;
+    }
+    if !executable {
+        flags |= NX;
+    }
+    if map_huge(pml4, virt, phys, flags).is_err() {
+        out_of_tables();
+    }
+    flush_tlb();
+}
+
+/// Clears one user 2 MiB mapping and returns the physical frame it pointed at.
+///
+/// The intermediate tables are left in place: they are static, cheap, and the
+/// next load will want them again. Only the leaf is cleared.
+pub fn unmap_user_2m(virt: u64) -> Option<u64> {
+    let pml4 = (&raw mut PML4) as *mut PageTable;
+    let pml4_index = ((virt >> 39) & 0x1FF) as usize;
+    let pdpt_index = ((virt >> 30) & 0x1FF) as usize;
+    let pd_index = ((virt >> 21) & 0x1FF) as usize;
+
+    // SAFETY: as in `map_huge`, every index is masked to 9 bits. A missing
+    // intermediate table means nothing was mapped, so there is nothing to clear.
+    let cleared = unsafe {
+        let pml4e = *table_entry(pml4, pml4_index);
+        if pml4e & PRESENT == 0 {
+            None
+        } else {
+            let pdpt = (pml4e & ADDR_MASK) as *mut PageTable;
+            let pdpte = *table_entry(pdpt, pdpt_index);
+            if pdpte & PRESENT == 0 {
+                None
+            } else {
+                let pd = (pdpte & ADDR_MASK) as *mut PageTable;
+                let entry = table_entry(pd, pd_index);
+                let leaf = *entry;
+                if leaf & PRESENT == 0 {
+                    None
+                } else {
+                    *entry = 0;
+                    Some(leaf & HUGE_ADDR_MASK)
+                }
+            }
+        }
+    };
+    if cleared.is_some() {
+        flush_tlb();
+    }
+    cleared
+}
+
+/// True when every 2 MiB page covering `[start, end)` is mapped and reachable
+/// from ring 3.
+///
+/// A pointer can be inside the user window and still point at nothing. Without
+/// this check the kernel would dereference it at ring 0, take a page fault there,
+/// and panic — turning a program's bad pointer into a dead machine.
+pub fn user_pages_present(start: u64, end: u64) -> bool {
+    if end <= start {
+        return true;
+    }
+    let pml4 = (&raw mut PML4) as *mut PageTable;
+    let mut addr = align_down(start, HUGE_PAGE_SIZE);
+    while addr < end {
+        let pml4_index = ((addr >> 39) & 0x1FF) as usize;
+        let pdpt_index = ((addr >> 30) & 0x1FF) as usize;
+        let pd_index = ((addr >> 21) & 0x1FF) as usize;
+
+        // SAFETY: every index is masked to 9 bits, so each read stays inside its
+        // table. A not-present entry short-circuits before the next level is read.
+        let mapped = unsafe {
+            let pml4e = *table_entry(pml4, pml4_index);
+            if pml4e & (PRESENT | USER) != (PRESENT | USER) {
+                false
+            } else {
+                let pdpt = (pml4e & ADDR_MASK) as *mut PageTable;
+                let pdpte = *table_entry(pdpt, pdpt_index);
+                if pdpte & (PRESENT | USER) != (PRESENT | USER) {
+                    false
+                } else {
+                    let pd = (pdpte & ADDR_MASK) as *mut PageTable;
+                    let pde = *table_entry(pd, pd_index);
+                    pde & (PRESENT | USER | HUGE) == (PRESENT | USER | HUGE)
+                }
+            }
+        };
+
+        if !mapped {
+            return false;
+        }
+        addr += HUGE_PAGE_SIZE;
+    }
+    true
+}
+
 /// Empties the TLB.
 ///
 /// A mapping written into the tables is invisible to the CPU until the cached
@@ -397,6 +509,11 @@ fn flush_tlb() {
         asm!("mov {}, cr3", out(reg) cr3, options(nostack, preserves_flags));
         asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
     }
+}
+
+/// Base address of the 2 MiB page containing `address`.
+pub const fn page_base(address: u64) -> u64 {
+    address & !(HUGE_PAGE_SIZE - 1)
 }
 
 /// Translates a physical address to the direct map.

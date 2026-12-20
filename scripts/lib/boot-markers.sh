@@ -72,6 +72,22 @@ check_kernel() {
     check_marker "$log" "[ofs-kernel] heap self test: realloc ok" || fail=1
     check_marker "$log" "[ofs-kernel] heap self test passed" || fail=1
 
+    # --- user mode: ring 3, syscalls, and a fault the kernel survives ------
+    # specs/user-mode.md §6 maps each marker to the requirement it proves.
+    check_marker "$log" "[ofs-kernel] user: msrs configured" || fail=1
+    check_marker "$log" "[ofs-kernel] user: window " || fail=1
+    check_marker "$log" "[ofs-kernel] user: entering ring 3 at" || fail=1
+    check_marker "$log" "[ofs-user] hello from ring 3" || fail=1
+    check_marker "$log" "[ofs-user] unmapped pointer returned EFAULT" || fail=1
+    check_marker "$log" "[ofs-kernel] user: exit status 0" || fail=1
+    check_marker "$log" "[ofs-user] attempting a privileged instruction" || fail=1
+    check_marker "$log" "ring 3 fault caught: vector 13" || fail=1
+    check_marker "$log" "[ofs-kernel] user: task terminated by vector 13" || fail=1
+    check_marker "$log" "[ofs-kernel] user: kernel still running" || fail=1
+    check_marker "$log" "[ofs-kernel] user: all " || fail=1
+    check_marker "$log" " free frames still free" || fail=1
+    check_marker "$log" "[ofs-kernel] user self test passed" || fail=1
+
     check_marker "$log" "[ofs-kernel] P1 slice complete" || fail=1
 
     if grep -qF -- "[ofs-kernel] PANIC" "$log"; then
