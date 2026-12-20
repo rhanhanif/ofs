@@ -26,6 +26,20 @@ pub const WINDOW: [u64; WINDOW_SLOTS] = [user::CODE_BASE, user::DATA_BASE, user:
 /// The page-table frames an address space owns.
 const TABLE_SLOTS: usize = 3;
 
+/// One mapped window slot: the frame that backs it and the permissions it was
+/// given.
+///
+/// The permissions are recorded rather than recomputed because a copy has to
+/// reproduce them. Deriving "code is executable" from the slot index would work
+/// for today's three fixed windows and break the moment anything else is mapped
+/// in one.
+#[derive(Clone, Copy)]
+pub struct WindowFrame {
+    pub phys: u64,
+    pub writable: bool,
+    pub executable: bool,
+}
+
 /// One process's view of memory.
 pub struct AddressSpace {
     /// Physical address of the top-level table, which is also what `%cr3` holds.
@@ -33,8 +47,8 @@ pub struct AddressSpace {
     /// Physical addresses of the tables this space allocated, so they can be
     /// returned.
     tables: [u64; TABLE_SLOTS],
-    /// Physical frame behind each window slot, `None` if the slot is unused.
-    pub window: [Option<u64>; WINDOW_SLOTS],
+    /// The frame behind each window slot, `None` if the slot is unused.
+    pub window: [Option<WindowFrame>; WINDOW_SLOTS],
 }
 
 impl AddressSpace {
@@ -113,7 +127,52 @@ impl AddressSpace {
             paging::pd_index(WINDOW[slot]),
             paging::huge_entry(phys, flags),
         );
-        self.window[slot] = Some(phys);
+        self.window[slot] = Some(WindowFrame {
+            phys,
+            writable,
+            executable,
+        });
+    }
+
+    /// Copies this address space, frame by frame, for `fork`.
+    ///
+    /// The copy is eager: every mapped window page gets a new frame and its
+    /// contents are reproduced byte for byte. That is more work than a
+    /// copy-on-write map and it is what makes the isolation claim true at the
+    /// moment of the copy instead of at the first fault
+    /// (`specs/process-lifecycle.md` L2, L3). COW is a later slice with its own
+    /// spec, because it needs a fault handler that can tell a COW fault from a
+    /// program's bad pointer.
+    ///
+    /// On failure everything already allocated is freed before returning `None`,
+    /// so a fork that cannot be completed leaves no frame behind (L7).
+    pub fn clone_space(&self) -> Option<Self> {
+        let mut copy = Self::new()?;
+
+        for slot in 0..WINDOW_SLOTS {
+            let Some(source) = self.window[slot] else {
+                continue;
+            };
+            let Some(frame) = frame::alloc_huge() else {
+                copy.destroy();
+                return None;
+            };
+
+            // SAFETY: `source.phys` belongs to the address space being copied and
+            // `frame` was just taken from the allocator, so neither is in use by
+            // anything else, and the direct map covers both for the whole 2 MiB.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    paging::phys_to_virt(source.phys) as *const u8,
+                    paging::phys_to_virt(frame) as *mut u8,
+                    frame::HUGE_PAGE_SIZE as usize,
+                );
+            }
+
+            copy.map_window(slot, frame, source.writable, source.executable);
+        }
+
+        Some(copy)
     }
 
     /// Loads this address space, flushing the TLB.
@@ -130,7 +189,7 @@ impl AddressSpace {
     /// Returns every frame this space owns.
     pub fn destroy(self) {
         for frame in self.window.into_iter().flatten() {
-            frame::free_huge(frame);
+            frame::free_huge(frame.phys);
         }
         for table in self.tables {
             frame::free(table);

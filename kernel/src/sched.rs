@@ -11,14 +11,21 @@
 //! exactly one way back into a process, so there is exactly one layout to get
 //! right.
 //!
-//! Requirements: `specs/scheduler.md`.
+//! The one exception is a process that blocked inside a syscall. It has no
+//! interrupt frame — it has a *kernel* stack with a call in progress — so it is
+//! resumed by popping the callee-saved registers that `ofs_switch` saved and
+//! returning into the function that blocked. That is still one layout per kind,
+//! and the two kinds never mix: a process is entered through the frame it will
+//! return from.
+//!
+//! Requirements: `specs/scheduler.md`, `specs/process-lifecycle.md`.
 
 use core::arch::global_asm;
 
 use crate::console;
 use crate::cpu::gdt;
 use crate::cpu::idt::InterruptFrame;
-use crate::mem::address_space::AddressSpace;
+use crate::mem::address_space::{AddressSpace, WINDOW_SLOTS};
 use crate::mem::frame;
 use crate::mem::paging;
 use crate::panic;
@@ -32,23 +39,60 @@ pub const MAX_PROCESSES: usize = 8;
 /// How much kernel stack each process gets from the shared arena.
 const KERNEL_STACK_SIZE: u64 = 256 * 1024;
 
+/// `-ENOMEM` (`specs/syscall-ofs.md` §6), as the value `%rax` has to carry.
+const ENOMEM: u64 = -5i64 as u64;
+
+/// How a process is entered. A process that was preempted or has never run has an
+/// interrupt frame; a process that blocked inside a syscall has a kernel
+/// continuation instead (`specs/process-lifecycle.md` L16).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Resume {
+    Frame,
+    Kernel,
+}
+
+impl Resume {
+    /// The value the assembly switch reads: non-zero means "kernel continuation".
+    fn code(self) -> u64 {
+        match self {
+            Resume::Frame => 0,
+            Resume::Kernel => 1,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Free,
     Ready,
     Running,
-    /// Ended, and its frames have been returned.
+    /// Blocked in `proc_wait`, waiting for a child to end.
+    Waiting,
+    /// Ended, and the scheduler has not finished leaving its stack yet.
     Dead,
+    /// Ended, frames returned, pid and status waiting to be collected.
+    Zombie,
 }
 
 struct Process {
     state: State,
     pid: u64,
+    /// The process that forked this one, or 0 when the kernel created it. A
+    /// process with no parent is freed the moment it ends; one with a parent
+    /// stays collectable until the parent waits (`specs/process-lifecycle.md` L11).
+    parent: u64,
+    /// What `proc_exit` was called with, or the faulting vector.
+    exit_value: u64,
+    exit_faulted: bool,
+    /// What this process is blocked on while it is in `Waiting`.
+    wait_pid: u64,
+    /// How to resume it, and where.
+    resume: Resume,
     /// `None` once the process has been reaped.
     space: Option<AddressSpace>,
     /// Top of this process's kernel stack, which is what `TSS.rsp0` gets.
     kernel_top: u64,
-    /// Saved interrupt frame while the process is not running.
+    /// Saved interrupt frame, or saved kernel continuation, while not running.
     rsp: u64,
 }
 
@@ -56,6 +100,11 @@ impl Process {
     const EMPTY: Self = Self {
         state: State::Free,
         pid: 0,
+        parent: 0,
+        exit_value: 0,
+        exit_faulted: false,
+        wait_pid: 0,
+        resume: Resume::Frame,
         space: None,
         kernel_top: 0,
         rsp: 0,
@@ -91,6 +140,12 @@ static mut NEXT_PID: u64 = 1;
 static mut ARENA: u64 = 0;
 static mut PREEMPTIONS: u64 = 0;
 static mut SWITCHES: u64 = 0;
+/// How many times a process gave up the CPU inside a syscall. A `proc_wait` that
+/// never blocked would leave this at zero, so it is the counter that proves the
+/// parent actually waited instead of spinning (`specs/process-lifecycle.md` L10).
+static mut BLOCKS: u64 = 0;
+/// Forks that produced a child.
+static mut FORKS: u64 = 0;
 
 static mut OUTCOMES: [Outcome; MAX_PROCESSES] = [
     Outcome { pid: 0, value: 0, faulted: false },
@@ -152,6 +207,54 @@ ofs_sched_leave:
     mov rsp, qword ptr [rip + SCHED_KERNEL_RSP]
     ret
 
+    /*
+     * Saves the current kernel continuation into `*%rdi`, then enters another
+     * process. `%rsi` is the stack to enter and `%rdx` says how: zero means an
+     * interrupt frame, which is handed to `ofs_isr_return`, and anything else
+     * means a kernel continuation, which is popped here.
+     *
+     * The call returns only when this process is resumed: someone else's
+     * `ofs_resume_kernel` pops this image and `ret`s to the instruction after
+     * this call. On the first pass that instruction never runs, because control
+     * has already left for the next process.
+     *
+     * The image below the return address is the six callee-saved registers,
+     * pushed and popped in one order in this file and nowhere else.
+     */
+    .global ofs_switch
+ofs_switch:
+    push rbp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov qword ptr [rdi], rsp
+    mov rsp, rsi
+    test rdx, rdx
+    jz 2f
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+2:
+    jmp ofs_isr_return
+
+    /* Enters a kernel continuation saved by `ofs_switch`. Never returns. */
+    .global ofs_resume_kernel
+ofs_resume_kernel:
+    mov rsp, rdi
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
     .bss
     .align 8
 SCHED_KERNEL_RSP:
@@ -175,6 +278,10 @@ extern "C" {
     fn ofs_resume_frame(frame: u64) -> !;
     fn ofs_sched_start(frame: u64) -> !;
     fn ofs_sched_leave() -> !;
+    /// Saves the current kernel continuation and enters another process. Returns
+    /// only when this process is resumed.
+    fn ofs_switch(save: *mut u64, next: u64, kind: u64);
+    fn ofs_resume_kernel(rsp: u64) -> !;
 }
 
 fn processes() -> *mut Process {
@@ -199,6 +306,8 @@ pub fn init() {
         OUTCOME_COUNT = 0;
         PREEMPTIONS = 0;
         SWITCHES = 0;
+        BLOCKS = 0;
+        FORKS = 0;
         CURRENT = 0;
         RUNNING = false;
     }
@@ -294,6 +403,11 @@ pub fn create(image: &[u8], poison: bool) -> Option<u64> {
         let process = &mut *process(index);
         process.state = State::Ready;
         process.pid = pid;
+        process.parent = 0;
+        process.exit_value = 0;
+        process.exit_faulted = false;
+        process.wait_pid = 0;
+        process.resume = Resume::Frame;
         process.kernel_top = top;
         process.rsp = rsp;
         process.space = Some(space);
@@ -357,21 +471,56 @@ fn next_ready(from: usize) -> Option<usize> {
     None
 }
 
-/// Returns a dead process's frames. The caller must already have loaded a
-/// different address space: freeing the tables that `%cr3` still points at is a
-/// use-after-free the CPU performs for you.
-fn reap(index: usize) {
+/// Returns a dead process's frames and decides what is left of the slot.
+///
+/// The caller must already have loaded a different address space: freeing the
+/// tables that `%cr3` still points at is a use-after-free the CPU performs for
+/// you.
+///
+/// A process the kernel created has nobody to report to, so its slot is freed at
+/// once. A process with a parent stays a zombie: its frames are returned here
+/// (S19 holds at the moment it ends) and only its pid and status remain, which is
+/// exactly what the parent is waiting for (`specs/process-lifecycle.md` L11).
+fn finish(index: usize) {
     // SAFETY: single-threaded; `index` is in range.
     unsafe {
-        let process = &mut *process(index);
-        if process.state != State::Dead {
-            return;
+        let dying_pid;
+        {
+            let process = &mut *process(index);
+            if let Some(space) = process.space.take() {
+                space.destroy();
+            }
+            dying_pid = process.pid;
+            if process.parent == 0 {
+                process.state = State::Free;
+                process.pid = 0;
+            } else {
+                process.state = State::Zombie;
+                console::print("[ofs-kernel] sched: pid ");
+                console::print_dec(process.pid);
+                console::print(" is collectable by pid ");
+                console::print_dec(process.parent);
+                console::println("");
+            }
         }
-        if let Some(space) = process.space.take() {
-            space.destroy();
+
+        // A child of the process that just ended can never be collected by the
+        // only process that would have collected it. A collectable child is
+        // freed now; a live one is handed to the kernel, which frees it when it
+        // ends (`specs/process-lifecycle.md` L14).
+        for other in 0..MAX_PROCESSES {
+            let child = &mut *process(other);
+            if child.pid == 0 || child.parent != dying_pid {
+                continue;
+            }
+            if child.state == State::Zombie {
+                child.state = State::Free;
+                child.pid = 0;
+                child.parent = 0;
+            } else if child.state != State::Free {
+                child.parent = 0;
+            }
         }
-        process.state = State::Free;
-        process.pid = 0;
     }
 }
 
@@ -389,10 +538,54 @@ fn record(pid: u64, value: u64, faulted: bool) {
     }
 }
 
+/// Wakes a parent blocked in `proc_wait`, if that is who this process was.
+fn wake_parent(parent: u64, child_pid: u64) {
+    if parent == 0 {
+        return;
+    }
+    // SAFETY: single-threaded; every index is in range.
+    unsafe {
+        for index in 0..MAX_PROCESSES {
+            let process = &mut *process(index);
+            if process.pid != parent
+                || process.state != State::Waiting
+                || (process.wait_pid != 0 && process.wait_pid != child_pid)
+            {
+                continue;
+            }
+            process.state = State::Ready;
+            return;
+        }
+    }
+}
+
+/// True when some process is blocked and could still be woken.
+fn any_waiting() -> bool {
+    // SAFETY: single-threaded; every index is in range.
+    unsafe {
+        (0..MAX_PROCESSES).any(|index| (*process(index)).state == State::Waiting)
+    }
+}
+
+/// Resumes whatever `index` was doing when it last gave up the CPU. Never
+/// returns. `prepare` must already have run.
+///
+/// SAFETY: `index` is in range, is not Running, and its saved `rsp` points at a
+/// frame or continuation this module built.
+unsafe fn resume_saved(index: usize) -> ! {
+    let process = &*process(index);
+    match process.resume {
+        Resume::Frame => ofs_resume_frame(process.rsp),
+        Resume::Kernel => ofs_resume_kernel(process.rsp),
+    }
+}
+
 /// Called from the timer interrupt with the frame it interrupted.
 ///
 /// Returns a stack to resume on: the same one when there is nothing to switch to,
-/// and another process's when there is.
+/// and another process's when there is. A process that blocked inside a syscall
+/// has no frame to hand back, so it is entered here instead and this never
+/// returns.
 pub fn on_tick(frame: u64) -> Option<u64> {
     // SAFETY: called from the timer handler, single CPU, interrupts off.
     unsafe {
@@ -404,12 +597,19 @@ pub fn on_tick(frame: u64) -> Option<u64> {
 
         let running = &mut *process(current);
         running.state = State::Ready;
+        running.resume = Resume::Frame;
         running.rsp = frame;
 
         PREEMPTIONS += 1;
         SWITCHES += 1;
         prepare(next);
-        Some((*process(next)).rsp)
+        match (*process(next)).resume {
+            Resume::Frame => Some((*process(next)).rsp),
+            // The blocked syscall resumes on its own kernel stack; the interrupt
+            // frame this handler is standing on belongs to the process that was
+            // interrupted and stays saved on that process's stack.
+            Resume::Kernel => resume_saved(next),
+        }
     }
 }
 
@@ -419,14 +619,19 @@ pub fn on_tick(frame: u64) -> Option<u64> {
 /// killed, which the caller needs to tell a pass from a failure.
 pub fn exit_current(value: u64, faulted: bool) -> ! {
     // SAFETY: single-threaded; `CURRENT` names a running process.
-    let (pid, dying) = unsafe {
+    let (pid, parent, dying) = unsafe {
         let current = CURRENT;
         let process = &mut *process(current);
         process.state = State::Dead;
-        let pid = process.pid;
-        (pid, current)
+        process.exit_value = value;
+        process.exit_faulted = faulted;
+        (process.pid, process.parent, current)
     };
     record(pid, value, faulted);
+
+    // A parent blocked in `proc_wait` has to be woken before the next process is
+    // chosen, or the scheduler would see nothing ready and call it a deadlock.
+    wake_parent(parent, pid);
 
     // SAFETY: as above.
     let next = next_ready(dying);
@@ -435,29 +640,239 @@ pub fn exit_current(value: u64, faulted: bool) -> ! {
         Some(index) => {
             // Load the next address space first, then free the one we are leaving.
             prepare(index);
-            reap(dying);
-            // SAFETY: the frame belongs to a process that is ready, and this call
-            // does not return.
+            finish(dying);
+            // SAFETY: the process at `index` is the one just made running, and this
+            // call does not return.
             unsafe {
                 SWITCHES += 1;
-                ofs_resume_frame((*process(index)).rsp)
+                resume_saved(index)
             }
         }
         None => {
-            // Nothing left. Return to the kernel through its own address space, so
-            // the dying process's tables can be freed safely. Interrupts are still
-            // off here, which is what `reap` needs; they are switched back on
-            // before leaving, because the kernel code that called `run` was running
-            // with them on and did not agree to give them up.
+            // Every other process has ended too. A blocked one left here could
+            // never be woken, so it is a deadlock and saying so is better than
+            // returning to a kernel that thinks it is done.
+            if any_waiting() {
+                panic::panic_now("deadlock: every remaining process is blocked");
+            }
+            // Return to the kernel through its own address space, so the dying
+            // process's tables can be freed safely. Interrupts are still off here,
+            // which is what `finish` needs; they are switched back on before
+            // leaving, because the kernel code that called `run` was running with
+            // them on and did not agree to give them up.
             unsafe {
                 RUNNING = false;
                 CURRENT = 0;
                 paging::load_cr3(paging::kernel_pml4());
-                reap(dying);
+                finish(dying);
                 crate::time::enable_interrupts();
                 ofs_sched_leave()
             }
         }
+    }
+}
+
+/// One collected child: what the parent's `proc_wait` reports.
+pub struct Child {
+    pub pid: u64,
+    pub value: u64,
+    pub faulted: bool,
+}
+
+/// Takes a collectable child out of the table.
+///
+/// `target == 0` means any child. Collecting is what ends a zombie: the slot goes
+/// back to the pool, and with it the pid, which must not be reused before this
+/// moment (`specs/process-lifecycle.md` L12). The frames are already gone — they
+/// were returned when the child ended (L11).
+pub fn collect_child(target: u64, parent: u64) -> Option<Child> {
+    // SAFETY: single-threaded; every index is in range.
+    unsafe {
+        for index in 0..MAX_PROCESSES {
+            let process = &mut *process(index);
+            if process.state != State::Zombie
+                || process.parent != parent
+                || (target != 0 && process.pid != target)
+            {
+                continue;
+            }
+            let child = Child {
+                pid: process.pid,
+                value: process.exit_value,
+                faulted: process.exit_faulted,
+            };
+            process.state = State::Free;
+            process.pid = 0;
+            process.parent = 0;
+            return Some(child);
+        }
+    }
+    None
+}
+
+/// True when `parent` has a child it can still wait for.
+///
+/// Called after [`collect_child`] has taken anything collectable, so anything
+/// found here is still alive. No child at all is `-ECHILD`, not a wait that can
+/// never finish (`specs/process-lifecycle.md` L13).
+pub fn has_child(target: u64, parent: u64) -> bool {
+    // SAFETY: single-threaded; every index is in range.
+    unsafe {
+        (0..MAX_PROCESSES).any(|index| {
+            let process = &*process(index);
+            process.parent == parent
+                && process.pid != 0
+                && process.state != State::Free
+                && (target == 0 || process.pid == target)
+        })
+    }
+}
+
+/// Gives up the CPU inside a syscall and returns when another process wakes this
+/// one (`specs/process-lifecycle.md` L10, L16).
+///
+/// This is the second kind of switch, and it exists because there is no interrupt
+/// frame to save: the process is one Rust call deep on its own kernel stack, and
+/// that is the state that has to come back. `ofs_switch` saves the callee-saved
+/// registers and the stack pointer and enters the next process; the return from
+/// this call happens when some other process's switch resumes the image saved
+/// here.
+pub fn block_on(wait_pid: u64) {
+    // SAFETY: single-threaded, interrupts off (this is a syscall), and every index
+    // is in range.
+    unsafe {
+        let current = CURRENT;
+        let (pid, next) = {
+            let process = &mut *process(current);
+            process.state = State::Waiting;
+            process.wait_pid = wait_pid;
+            let next = match next_ready(current) {
+                Some(next) => next,
+                // Nobody could ever wake this process again. Spinning would be
+                // worse: it would hide the bug behind a hang.
+                None => panic::panic_now("deadlock: nothing can run while a process waits"),
+            };
+            (process.pid, next)
+        };
+        console::print("[ofs-kernel] sched: pid ");
+        console::print_dec(pid);
+        if wait_pid == 0 {
+            console::println(" blocked in proc_wait for any child");
+        } else {
+            console::print(" blocked in proc_wait for pid ");
+            console::print_dec(wait_pid);
+            console::println("");
+        }
+
+        BLOCKS += 1;
+        prepare(next);
+
+        let current_process = &mut *process(current);
+        current_process.resume = Resume::Kernel;
+        // The call returns here when this process is resumed; see the doc comment.
+        //
+        // The last argument is the *next* process's kind, not this one's: the next
+        // process may be an ordinary ready process with an interrupt frame, and
+        // resuming a frame as if it were a continuation pops the frame as
+        // registers and returns to whatever the stack happens to hold.
+        ofs_switch(
+            &mut current_process.rsp,
+            (*process(next)).rsp,
+            (*process(next)).resume.code(),
+        );
+    }
+}
+
+/// `proc_fork`: copies the running process and returns the child's pid in the
+/// parent. The child does not return from here at all — it is entered through the
+/// frame built below, with 0 in `%rax` (`specs/process-lifecycle.md` L1–L7).
+pub fn fork_current(args: &syscall::SyscallArgs) -> u64 {
+    // SAFETY: single-threaded, interrupts off (called from the syscall path).
+    unsafe {
+        let current = CURRENT;
+        let parent_pid = match (*process(current)).pid {
+            0 => panic::panic_now("fork from a process that is not running"),
+            pid => pid,
+        };
+
+        let Some(index) = (0..MAX_PROCESSES).find(|index| (*process(*index)).state == State::Free)
+        else {
+            return ENOMEM;
+        };
+
+        // The copy first: it is the only step that can fail part-way, and it
+        // cleans up after itself.
+        let Some(parent_space) = (*process(current)).space.as_ref() else {
+            return ENOMEM;
+        };
+        let Some(space) = parent_space.clone_space() else {
+            return ENOMEM;
+        };
+
+        // L3, stated as an assertion because a shared window is a fork that is
+        // wrong only until the first write.
+        for slot in 0..WINDOW_SLOTS {
+            let (Some(before), Some(after)) =
+                (parent_space.window[slot], space.window[slot])
+            else {
+                continue;
+            };
+            if before.phys == after.phys {
+                space.destroy();
+                panic::panic_now("fork mapped the parent's frame into the child");
+            }
+        }
+
+        let pid = NEXT_PID;
+        NEXT_PID += 1;
+
+        let top = kernel_top(index);
+        let rsp = top - core::mem::size_of::<InterruptFrame>() as u64;
+        let frame = InterruptFrame::forked(args, 0, gdt::USER_CODE, gdt::USER_DATA);
+        core::ptr::write(rsp as *mut InterruptFrame, frame);
+
+        let child = &mut *process(index);
+        child.state = State::Ready;
+        child.pid = pid;
+        child.parent = parent_pid;
+        child.exit_value = 0;
+        child.exit_faulted = false;
+        child.wait_pid = 0;
+        child.resume = Resume::Frame;
+        child.kernel_top = top;
+        child.rsp = rsp;
+        child.space = Some(space);
+        FORKS += 1;
+
+        console::print("[ofs-kernel] sched: pid ");
+        console::print_dec(parent_pid);
+        console::print(" forked: pid ");
+        console::print_dec(pid);
+        console::print(" in slot ");
+        console::print_dec(index as u64);
+        let child_space = (*process(index)).space.as_ref().unwrap();
+        for slot in 0..WINDOW_SLOTS {
+            let (Some(before), Some(after)) =
+                (parent_space.window[slot], child_space.window[slot])
+            else {
+                continue;
+            };
+            console::print(", ");
+            console::print(if slot == 0 {
+                "code"
+            } else if slot == 1 {
+                "data"
+            } else {
+                "stack"
+            });
+            console::print(" ");
+            console::print_hex(before.phys);
+            console::print(" -> ");
+            console::print_hex(after.phys);
+        }
+        console::println("");
+
+        pid
     }
 }
 
@@ -622,4 +1037,100 @@ pub fn self_test() {
     console::print_dec(free_after);
     console::println(" free");
     console::println("[ofs-kernel] sched self test passed");
+}
+
+/// The self test for `fork` and `wait` (`specs/process-lifecycle.md` §6).
+///
+/// One process runs `user/fork.asm`, which forks, checks what each side can see,
+/// waits, and exits 0. Everything a program cannot check is asserted here: that
+/// no frame is shared, that the parent really blocked instead of spinning, and
+/// that the fork left no frame behind.
+pub fn fork_self_test() {
+    console::println("[ofs-kernel] sched: fork and wait self test");
+
+    // The first test's outcomes are still in the array; this one reports on its
+    // own two processes, and a reader of the log wants them counted separately.
+    // SAFETY: single-threaded, and the previous test has finished.
+    unsafe {
+        OUTCOME_COUNT = 0;
+        BLOCKS = 0;
+        FORKS = 0;
+    }
+
+    let free_before = frame::stats().1;
+    if create(user::FORK_IMAGE, false).is_none() {
+        crate::panic::panic_now("cannot create the fork test process");
+    }
+
+    run();
+
+    let outcomes = outcomes();
+    let blocks = unsafe { BLOCKS };
+    let forks = unsafe { FORKS };
+
+    console::print("[ofs-kernel] sched: ");
+    console::print_dec(forks);
+    console::print(" fork(s), ");
+    console::print_dec(blocks);
+    console::println(" block(s)");
+
+    if forks != 1 {
+        crate::panic::panic_now("the fork test did not fork exactly once");
+    }
+    if outcomes.len() != 2 {
+        crate::panic::panic_now("the fork test did not report two outcomes");
+    }
+
+    let mut parent = None;
+    let mut child = None;
+    for outcome in outcomes {
+        console::print("[ofs-kernel] sched: pid ");
+        console::print_dec(outcome.pid);
+        console::print(" exited with status ");
+        console::print_dec(outcome.value);
+        if outcome.faulted {
+            console::print(" (faulted)");
+        }
+        console::println("");
+
+        if outcome.faulted {
+            crate::panic::panic_now("a fork test process was killed by a fault");
+        }
+        match outcome.value {
+            0 => parent = Some(outcome.pid),
+            0x42 => child = Some(outcome.pid),
+            _ => crate::panic::panic_now("a fork test process reported a failed check"),
+        }
+    }
+
+    let (Some(parent), Some(child)) = (parent, child) else {
+        crate::panic::panic_now("the fork test did not report a parent and a child");
+    };
+    if parent == child {
+        crate::panic::panic_now("the child reported the parent's pid");
+    }
+
+    // L10: the child spins for several ticks, so the parent cannot have reached
+    // its wait after the child had already ended. Zero blocks here means the wait
+    // returned without ever giving up the CPU.
+    if blocks == 0 {
+        crate::panic::panic_now("the parent collected its child without ever blocking");
+    }
+
+    // L7, L11 and scheduler.md S19: the child's window and tables are back before
+    // its status is collected, so the count is already even.
+    let free_after = frame::stats().1;
+    if free_after != free_before {
+        console::print("[ofs-kernel] sched: frame count went from ");
+        console::print_dec(free_before);
+        console::print(" to ");
+        console::print_dec(free_after);
+        console::println("");
+        crate::panic::panic_now("the fork test leaked frames");
+    }
+
+    console::print("[ofs-kernel] sched: frames returned, ");
+    console::print_dec(free_after);
+    console::println(" free");
+    console::println("[ofs-kernel] sched: fork and wait self test passed");
 }

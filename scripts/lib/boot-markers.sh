@@ -110,6 +110,23 @@ check_kernel() {
     check_marker "$log" "[ofs-kernel] sched: frames returned," || fail=1
     check_marker "$log" "[ofs-kernel] sched self test passed" || fail=1
 
+    # --- fork, wait, and blocking inside a syscall -------------------------
+    # specs/process-lifecycle.md §6 maps each marker to the requirement it proves.
+    # L2/L3/L5: the child's three window frames are copies, not the parent's.
+    check_marker "$log" "[ofs-kernel] sched: pid 5 forked: pid 6 in slot 1, code " || fail=1
+    # L4/L6: the child sees what the parent wrote before the fork, and its own
+    # write afterwards does not reach the parent.
+    check_marker "$log" "[ofs-user pid 6] child says the copy is a copy" || fail=1
+    # L10: the parent gave up the CPU instead of spinning.
+    check_marker "$log" "[ofs-kernel] sched: pid 5 blocked in proc_wait for pid 6" || fail=1
+    # L11/L12: the child ended first and stayed collectable.
+    check_marker "$log" "[ofs-kernel] sched: pid 6 is collectable by pid 5" || fail=1
+    # L8/L9: the parent got the pid and the status back.
+    check_marker "$log" "[ofs-user pid 5] wait returned the child's pid and status" || fail=1
+    check_marker "$log" "[ofs-kernel] sched: pid 6 exited with status 66" || fail=1
+    check_marker "$log" "[ofs-kernel] sched: 1 fork(s), 1 block(s)" || fail=1
+    check_marker "$log" "[ofs-kernel] sched: fork and wait self test passed" || fail=1
+
     check_marker "$log" "[ofs-kernel] P1 slice complete" || fail=1
 
     if grep -qF -- "[ofs-kernel] PANIC" "$log"; then

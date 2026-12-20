@@ -70,8 +70,9 @@ PS/2, serial and framebuffer console.
 | Ring 3 fault termination without a kernel panic | done |
 | Preemptive round-robin, one address space + kernel stack per process | done |
 | Kernel in the top 2 GiB, boot stub relocation, no identity map | done |
-| `fork`/`exec`/`wait`, threads | not started |
-| Native syscall table beyond the three above | not started |
+| `fork` (eager copy), `wait`, zombie retention, blocking inside a syscall | done |
+| `exec`, threads | not started |
+| Native syscall table beyond the five above | not started |
 | TSC/HPET timebase, tickless idle | not started |
 
 **Acceptance:** `fork`/`exec`/`wait`/`pipe` suite passes; shell provides `ls`,

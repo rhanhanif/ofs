@@ -221,16 +221,22 @@ the firmware loads itself. For a BIOS USB stick, write `build/bios/ofs-bios.img`
   the arena does not grow for a working set that fits;
 - and real ELF64 images are loaded into per-process user windows and entered at
   privilege level 3 through `iretq`, where they make syscalls (`log_write`,
-  `proc_getpid`, `proc_exit`), get `-ENOSYS` for a number the kernel does not have
-  and `-EFAULT` for a pointer that is not mapped, keep their registers across the
-  call, and return to the kernel;
+  `proc_getpid`, `proc_exit`, `proc_fork`, `proc_wait`), get `-ENOSYS` for a number
+  the kernel does not have and `-EFAULT` for a pointer that is not mapped, keep
+  their registers across the call, and return to the kernel;
 - and three of those processes run **at the same virtual addresses at the same
   time**, each preempted by the timer without asking for it, each reading back its
   own pid from its own data page after the others have written theirs. That is the
   assertion no bookkeeping can fake: with a shared window the read returns another
   process's pid. A fourth process executes `cli` — privileged — and the CPU stops
   it with a general protection fault that ends that process and leaves the other
-  three running to completion.
+  three running to completion;
+- and one of those processes **forks itself**: the child finds the marker its
+  parent wrote before the call, overwrites it, and the parent cannot see the
+  overwrite, because the child's window is a copy and not a shared map. The parent
+  then waits, which costs it the CPU — the first block in the kernel — and is
+  resumed with its child's pid and status once the child has ended. A second wait
+  gets `-ECHILD` rather than a hang.
 
 ![P1 boot slice console](docs/images/p1-console.png)
 
@@ -243,8 +249,11 @@ OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd make test
 
 ### Not there yet
 
-The IO APIC (nothing needs device interrupts yet), SMP, demand paging, `fork`/`exec`,
-threads, blocking waits, priorities, and the UEFI secure-boot/Ed25519 path. Those are
-the next slices. The scheduler is round-robin over a fixed table on one CPU, and a
-process is still a static image the kernel starts. The kernel now runs entirely in
-the top 2 GiB, which [`specs/higher-half.md`](specs/higher-half.md) documents.
+The IO APIC (nothing needs device interrupts yet), SMP, demand paging, `exec`,
+threads, priorities, and the UEFI secure-boot/Ed25519 path. Those are the next
+slices. `fork` copies rather than sharing, so it costs 6 MiB per call; copy-on-write
+is a slice of its own. The scheduler is round-robin over a fixed table on one CPU.
+The kernel now runs entirely in the top 2 GiB, which
+[`specs/higher-half.md`](specs/higher-half.md) documents, and a process can now wait
+for another one, which [`specs/process-lifecycle.md`](specs/process-lifecycle.md)
+documents.

@@ -143,6 +143,7 @@ conventions (`errno`, `NTSTATUS`, Java exceptions).
 | 15 | `EINTR` | interrupted |
 | 16 | `ENOSYS` | not implemented |
 | 17 | `EBUSY` | busy |
+| 18 | `ECHILD` | no such child process |
 
 ## 7. Requirements
 
@@ -151,9 +152,30 @@ conventions (`errno`, `NTSTATUS`, Java exceptions).
    pointers passed to `user_copy_*` explicitly marked as must-fault.
 2. Syscalls MUST be restartable: `EINTR` is only returned for calls documented
    as interruptible.
-3. No syscall may block indefinitely without a timeout variant.
+3. No syscall may block indefinitely without a timeout variant. The one exception
+   is `proc_wait`, whose block is bounded by the life of the process it waits for,
+   not by the cooperation of another party: a child that never ends is a bug in
+   the child, and a `wait` with a timeout would answer "still running" with an
+   error code that no caller can act on. A future `wait4` may add one.
 4. Any new syscall MUST have a negative test proving that missing capabilities
    produce `EPERM`.
+
+### 7.1 `proc_fork` and `proc_wait`
+
+Both are implemented in [`process-lifecycle.md`](process-lifecycle.md), which is
+normative for their memory, blocking and status rules. In ABI terms:
+
+- `proc_fork` returns the child's pid in the parent and `0` in the child, or a
+  negative error. It does not return an error in the child, because the child only
+  exists if the call succeeded.
+- `proc_wait(pid, status, flags)` blocks until the named child (or any child when
+  `pid == 0`) has ended, then returns its pid and writes its status to `status`
+  when that pointer is not null. `flags` must be `0`; a negative `pid` is
+  reserved and rejected. A pid that is neither a live nor a collectable child of
+  the caller yields `ECHILD`.
+- A syscall that blocks is resumed at its own return path, with its own kernel
+  stack and its own user stack pointer; nothing about the block is visible to the
+  caller except that time passed.
 
 ## 8. Compliance tests
 
@@ -163,4 +185,5 @@ conventions (`errno`, `NTSTATUS`, Java exceptions).
 | `[syscall/4.1]` | every listed number exists and rejects invalid handles with `EBADF` |
 | `[syscall/5.2]` | handle rights enforced (`EPERM` on write to read-only handle) |
 | `[syscall/7.1]` | unmapped pointer yields `EFAULT`, process survives |
+| `[syscall/7.3]` | `proc_wait` blocks on a live child, is resumed when it ends, and returns `ECHILD` for a pid that is not its child |
 | `[syscall/7.4]` | negative tests for all capability-gated calls |

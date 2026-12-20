@@ -91,6 +91,51 @@ impl InterruptFrame {
             ss: (data | 3) as u64,
         }
     }
+
+    /// The frame a forked child resumes through.
+    ///
+    /// The child is not entered by a special path either: it gets a frame that
+    /// looks exactly like the parent's syscall return and `iretq`s into ring 3 at
+    /// the instruction after the `syscall`, with the parent's registers and stack
+    /// and one difference in `%rax` (`specs/process-lifecycle.md` L4, L5).
+    ///
+    /// The registers come from the syscall frame, which is the only place the
+    /// parent's callee-saved registers can still be read: by the time the Rust
+    /// dispatcher runs, the compiler has used those registers for its own
+    /// purposes, and the user's values survive only because the stub saved them
+    /// first.
+    pub fn forked(args: &crate::syscall::SyscallArgs, rax: u64, code: u16, data: u16) -> Self {
+        Self {
+            r15: args.r15,
+            r14: args.r14,
+            r13: args.r13,
+            r12: args.r12,
+            // `syscall` put the saved RFLAGS in r11 and the return address in rcx,
+            // so those two are what the program's registers held when it made the
+            // call. Restoring them keeps the child indistinguishable from the
+            // parent at that point.
+            r11: args.user_rflags,
+            r10: args.a4,
+            r9: args.a6,
+            r8: args.a5,
+            rdi: args.a1,
+            rsi: args.a2,
+            rbp: args.rbp,
+            rbx: args.rbx,
+            rdx: args.a3,
+            rcx: args.user_rip,
+            rax,
+            vector: 0,
+            error: 0,
+            rip: args.user_rip,
+            cs: (code | 3) as u64,
+            // The flags the parent had when it called `syscall`, including IF, so
+            // the timer can preempt the child exactly as it preempts the parent.
+            rflags: args.user_rflags,
+            rsp: args.user_rsp,
+            ss: (data | 3) as u64,
+        }
+    }
 }
 
 global_asm!(

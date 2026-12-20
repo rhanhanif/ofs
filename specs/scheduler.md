@@ -10,10 +10,11 @@ single fixed window of [`user-mode.md`](user-mode.md) with one address space per
 process, and the single run-to-completion task with a preemptive round-robin
 scheduler.
 
-Out of scope: threads, `fork`/`exec`, priorities, blocking waits, `wait4`,
+Out of scope: threads, `exec`, priorities, blocking waits, `wait4`,
 per-process resource limits, and SMP. A process here is still one static ELF image
 started by the kernel, but there can be several at once and they no longer trust
-each other.
+each other. `fork`, `wait` and the blocking they need are
+[`process-lifecycle.md`](process-lifecycle.md).
 
 ## 2. Why this exists
 
@@ -207,8 +208,10 @@ without the run that shows them failing.
 
 ## 7. Deliberate limitations
 
-- No `fork`, no `exec`, no `wait`: a process is created by the kernel from a static
-  image. `proc_wait` and `proc_fork` keep their numbers and return `-ENOSYS`.
+- No `fork`, no `exec`: a process is created by the kernel from a static image.
+  `proc_fork` and `proc_wait` are implemented in
+  [`process-lifecycle.md`](process-lifecycle.md); `proc_exec` keeps its number and
+  returns `-ENOSYS`.
 - The kernel stack arena is one 2 MiB frame divided into fixed slots, so a process
   slot's stack is reused rather than returned. S19 is about the window and page
   tables; the arena is freed when the last process is gone.

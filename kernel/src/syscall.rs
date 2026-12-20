@@ -30,15 +30,30 @@ const RFLAGS_IF: u64 = 1 << 9;
 // --- Syscall numbers (specs/syscall-ofs.md §4) -----------------------------
 
 const SYS_PROC_EXIT: u64 = 0x0001;
+const SYS_PROC_FORK: u64 = 0x0002;
+const SYS_PROC_WAIT: u64 = 0x0004;
 const SYS_PROC_GETPID: u64 = 0x0005;
 const SYS_LOG_WRITE: u64 = 0x0900;
 
 // --- Error codes (specs/syscall-ofs.md §6) ---------------------------------
 
 const EFAULT: i64 = -7;
+const EINVAL: i64 = -11;
 const ENOSYS: i64 = -16;
+const ECHILD: i64 = -18;
 
 /// The registers a syscall sees, in the order the assembly stub stores them.
+///
+/// Every general purpose register is here, not just the arguments. `fork` has to
+/// build the child a register set identical to the parent's, and the only place
+/// the parent's callee-saved registers can be read is the frame the stub built
+/// before any compiled code could use them for its own purposes
+/// (`specs/process-lifecycle.md` L4).
+///
+/// `user_rsp` is the last field and is what makes two processes blocked in
+/// syscalls at the same time possible: with the stack pointer in a single global,
+/// the second entry would overwrite the first and the first would return to the
+/// wrong stack (L17).
 #[repr(C)]
 pub struct SyscallArgs {
     pub number: u64,
@@ -52,6 +67,14 @@ pub struct SyscallArgs {
     pub user_rip: u64,
     /// User RFLAGS, as `syscall` saved it.
     pub user_rflags: u64,
+    pub rbx: u64,
+    pub rbp: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    /// The user stack pointer the syscall was made on.
+    pub user_rsp: u64,
 }
 
 global_asm!(
@@ -70,11 +93,11 @@ ofs_syscall_entry:
     mov qword ptr [rip + SYSCALL_USER_RSP], rsp
     mov rsp, qword ptr [rip + SYSCALL_KERNEL_RSP]
 
-    /* SyscallArgs: 9 qwords. The syscall is entered with the user's %rsp, which is
-       16-byte aligned only if the program kept it so, and `call` needs 16-byte
-       alignment. Aligning the kernel stack itself costs one `and`. */
+    /* SyscallArgs: 16 qwords, 128 bytes. The syscall is entered with the user's
+       %rsp, which is 16-byte aligned only if the program kept it so, and `call`
+       needs 16-byte alignment. Aligning the kernel stack itself costs one `and`. */
     and rsp, -16
-    sub rsp, 80
+    sub rsp, 128
     mov [rsp + 0], rax
     mov [rsp + 8], rdi
     mov [rsp + 16], rsi
@@ -84,6 +107,17 @@ ofs_syscall_entry:
     mov [rsp + 48], r9
     mov [rsp + 56], rcx
     mov [rsp + 64], r11
+    mov [rsp + 72], rbx
+    mov [rsp + 80], rbp
+    mov [rsp + 88], r12
+    mov [rsp + 96], r13
+    mov [rsp + 104], r14
+    mov [rsp + 112], r15
+
+    /* The user stack pointer goes in the frame too, not just the global: this
+       frame belongs to this process, and the global does not. */
+    mov rax, qword ptr [rip + SYSCALL_USER_RSP]
+    mov [rsp + 120], rax
 
     mov rdi, rsp
     call ofs_syscall_dispatch
@@ -100,8 +134,16 @@ ofs_syscall_entry:
        clobbered both, so they come back from the frame too. */
     mov rcx, [rsp + 56]
     mov r11, [rsp + 64]
-    add rsp, 80
-    mov rsp, qword ptr [rip + SYSCALL_USER_RSP]
+    /* Callee-saved registers are the program's, and `fork` reads them from this
+       frame to build the child. */
+    mov rbx, [rsp + 72]
+    mov rbp, [rsp + 80]
+    mov r12, [rsp + 88]
+    mov r13, [rsp + 96]
+    mov r14, [rsp + 104]
+    mov r15, [rsp + 112]
+    /* The user stack pointer of *this* call, not of the last syscall anywhere. */
+    mov rsp, [rsp + 120]
     sysretq
 
     /*
@@ -283,6 +325,68 @@ fn log_write(level: u32, message: u64, length: u64) -> u64 {
     length
 }
 
+/// Checks that `address` may be written as four bytes by the caller.
+///
+/// The write is done by the kernel at ring 0, so the check has to be the strict
+/// one: present, reachable from ring 3, and writable. A read-only user page is a
+/// kernel fault, which is a panic, which is a machine that stops because a program
+/// passed the address of its own code as an `int *`.
+fn check_status_pointer(address: u64) -> Result<(), i64> {
+    if address >= user::LIMIT {
+        return Err(EFAULT);
+    }
+    let Some(end) = address.checked_add(core::mem::size_of::<u32>() as u64) else {
+        return Err(EFAULT);
+    };
+    if end > user::LIMIT || !crate::mem::paging::user_pages_writable(address, end) {
+        return Err(EFAULT);
+    }
+    Ok(())
+}
+
+/// `proc_wait(pid, status, flags)`.
+///
+/// `pid == 0` waits for any child. Returns the pid of the child that ended, or a
+/// negative error. Blocking happens inside this function: the first time round,
+/// the child is still alive, so the caller gives up the CPU and is resumed here
+/// when the child ends (`specs/process-lifecycle.md` L8–L13).
+fn proc_wait(pid: u64, status: u64, flags: u64) -> u64 {
+    // A negative pid is reserved for the `wait4`-style group selectors that do
+    // not exist yet; rejecting it beats pretending to understand it.
+    if flags != 0 || (pid as i64) < 0 {
+        return EINVAL as u64;
+    }
+    if status != 0 {
+        if let Err(error) = check_status_pointer(status) {
+            return error as u64;
+        }
+    }
+
+    let me = sched::current_pid();
+    loop {
+        if let Some(child) = sched::collect_child(pid, me) {
+            if status != 0 {
+                let encoded = if child.faulted {
+                    // The high bit is clear for a process that chose to end, so
+                    // "the program said 0x42" and "the CPU stopped it at vector
+                    // 13" cannot be confused (`specs/process-lifecycle.md` §5).
+                    0x8000_0000 | (child.value as u32 & 0x7FFF_FFFF)
+                } else {
+                    child.value as u32
+                };
+                // SAFETY: the range was checked above and nothing has changed the
+                // caller's tables since — it has not run.
+                unsafe { core::ptr::write_unaligned(status as *mut u32, encoded) };
+            }
+            return child.pid;
+        }
+        if !sched::has_child(pid, me) {
+            return ECHILD as u64;
+        }
+        sched::block_on(pid);
+    }
+}
+
 /// Called from the assembly stub with the saved registers.
 ///
 /// A syscall number the kernel does not have returns `-ENOSYS`; it is not an
@@ -307,6 +411,8 @@ pub extern "C" fn ofs_syscall_dispatch(args: *const SyscallArgs) -> u64 {
 
     match args.number {
         SYS_PROC_EXIT => sched::exit_current(args.a1, false),
+        SYS_PROC_FORK => sched::fork_current(args),
+        SYS_PROC_WAIT => proc_wait(args.a1, args.a2, args.a3),
         SYS_PROC_GETPID => sched::current_pid(),
         SYS_LOG_WRITE => log_write(args.a1 as u32, args.a2, args.a3),
         _ => ENOSYS as u64,

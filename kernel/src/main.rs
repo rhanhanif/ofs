@@ -580,6 +580,9 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     // --- 8. processes and the scheduler -----------------------------------
     sched::self_test();
 
+    // --- 8b. fork, wait, and blocking inside a syscall ---------------------
+    sched::fork_self_test();
+
     // --- 9. the screen really has text on it ------------------------------
     let ink = console::self_test();
     console::print("[ofs-kernel] console self test: ");
@@ -592,11 +595,11 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
 
     // --- 10. summary ------------------------------------------------------
     let (total_frames, free_frames) = frame::stats();
-    let (identity_pages, direct_pages) = mem::paging::stats();
+    let (kernel_pages, direct_pages) = mem::paging::stats();
 
     console::print("\n  page tables ");
-    console::print_dec(identity_pages);
-    console::print(" identity + ");
+    console::print_dec(kernel_pages);
+    console::print(" kernel + ");
     console::print_dec(direct_pages);
     console::print(" direct 2 MiB pages, ");
     console::print_dec(total_frames - free_frames);

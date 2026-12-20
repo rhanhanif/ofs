@@ -409,6 +409,21 @@ pub fn map_2m(virt: u64, phys: u64) {
 /// this check the kernel would dereference it at ring 0, take a page fault there,
 /// and panic — turning a program's bad pointer into a dead machine.
 pub fn user_pages_present(start: u64, end: u64) -> bool {
+    walk_user_pages(start, end, false)
+}
+
+/// True when every page covering `[start, end)` is mapped, reachable from ring 3,
+/// **and** writable.
+///
+/// A write to a present but read-only user page is the same trap as a write to an
+/// unmapped one: `CR0.WP` makes the ring 0 store fault, and a kernel fault is a
+/// panic. A syscall that writes into a caller's buffer therefore has to ask the
+/// strict question, not the lenient one.
+pub fn user_pages_writable(start: u64, end: u64) -> bool {
+    walk_user_pages(start, end, true)
+}
+
+fn walk_user_pages(start: u64, end: u64, require_writable: bool) -> bool {
     if end <= start {
         return true;
     }
@@ -438,7 +453,14 @@ pub fn user_pages_present(start: u64, end: u64) -> bool {
                 } else {
                     let pd = table_at(pdpte);
                     let pde = *table_entry(pd, pd_index);
-                    pde & (PRESENT | USER | HUGE) == (PRESENT | USER | HUGE)
+                    let leaf = PRESENT | USER | HUGE;
+                    if pde & leaf != leaf {
+                        false
+                    } else if require_writable {
+                        pde & WRITABLE != 0
+                    } else {
+                        true
+                    }
                 }
             }
         };
@@ -563,6 +585,10 @@ pub const fn kernel_to_phys(virt: u64) -> u64 {
 }
 
 /// Kernel-image pages mapped, and direct-map pages mapped.
+///
+/// Neither number counts an identity mapping: there is none. The first is the 2 MiB
+/// pages the image occupies in the top half, and a boot that prints anything else
+/// has mapped something it was not asked to.
 pub fn stats() -> (u64, u64) {
     // SAFETY: plain reads of counters written once during init.
     unsafe { (KERNEL_ENTRIES, HHDM_ENTRIES) }

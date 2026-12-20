@@ -366,6 +366,61 @@ writing a pool's virtual address into a table entry faults in ring 0 on the next
 skipping the stack switch, or dropping the stub's identity window, triple faults
 before a single serial byte.
 
+#### 2.2.5 Fork, wait, and the first block
+
+[`specs/process-lifecycle.md`](../specs/process-lifecycle.md) is the contract. Up
+to here every process came from a static image the kernel loaded, and a process
+could only leave the CPU by ending. `fork` breaks both: it copies a *running*
+program, whose state is in registers and on the stack rather than in a file, and
+it needs a caller that waits, which is the first thing in the kernel that gives up
+the CPU without ending.
+
+- **The copy is eager.** Every mapped window frame is replaced by a fresh frame
+  and 2 MiB are copied into it. Sharing the parent's frames would be cheaper and
+  would be a fork that is wrong exactly until the first write; copy-on-write is a
+  slice of its own, because a COW fault has to be told apart from a program's bad
+  pointer. Permissions travel with the frame — `AddressSpace` records them per slot
+  instead of deriving "slot 0 is code" — so a copy cannot quietly make the data
+  page executable.
+- **The child is entered through the same frame as everyone else.** `fork` builds
+  an `InterruptFrame` from the syscall frame: same `%rip` (after the `syscall`),
+  same `%rsp`, same callee-saved registers, same flags, zero in `%rax`. The child
+  then `iretq`s into ring 3 through the ordinary return path. There is no second
+  entry mechanism, which is what keeps "one layout to get right" true.
+- **Blocking needed a second kind of switch.** A waiting parent has no interrupt
+  frame — it is a Rust call deep on its own kernel stack — so `ofs_switch` saves
+  the callee-saved registers and the stack pointer and enters the next process,
+  which may be either kind. Resuming the parent pops that image and returns from
+  the call that blocked. Mixing the two up is not a wrong answer but a wrong
+  *shape*: a frame resumed as a continuation pops the frame as registers and
+  returns to whatever happened to be on the stack, which is a page fault at
+  address zero, in ring 0, in the middle of a switch.
+- **The user stack pointer had to move into the frame.** It used to live in a
+  global that the stub wrote on entry and read on exit. With one process that was
+  fine; with a blocked parent and a running child, the child's last syscall
+  overwrites the value the parent needs. `SyscallArgs` grew from 9 to 16 qwords and
+  now carries every general purpose register and the user `%rsp`, which is also
+  what makes `fork` able to reproduce the parent's registers at all.
+- **A process that ends before its parent waits is a zombie.** Its frames are
+  returned the moment it ends, so the "everything came back" claim holds at that
+  moment, and only its pid and status survive. The pid cannot be reused until it is
+  collected: a pid that named one child and later names another is a `wait` that
+  reports someone else's exit.
+
+The self test runs one program that forks. The child finds the marker its parent
+wrote before the fork, overwrites it, and exits `0x42`; the parent checks it cannot
+see that write, waits, gets the pid and the status back, and requires `-ECHILD`
+from a second wait. The kernel asserts what the program cannot: the child's three
+window frames are distinct, the parent blocked at least once instead of spinning,
+and the frame count is back where it started.
+
+One thing the test nearly missed is worth recording. The parent originally checked
+that its `%rsp` was the same before and after its wait, and that check passed even
+with the kernel keeping one user stack pointer for all processes — because the
+child's stack page is a copy at the *same address*, so the wrong value is still a
+valid stack in the parent. The child now moves 2 KiB down the stack after the fork,
+and only then does the parent have something that can disagree.
+
 ### 2.3 Scheduler
 
 What ships in P1 is above: round-robin, one CPU, no priorities. What P2 adds:

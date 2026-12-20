@@ -33,3 +33,5 @@ pub const LIMIT: u64 = 0x0000_8000_0000_0000;
 pub const INIT_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/init.elf"));
 /// The image that does something ring 3 may not do.
 pub const ROGUE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rogue.elf"));
+/// The image that forks, waits for its child, and checks what it can see.
+pub const FORK_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fork.elf"));
