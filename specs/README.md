@@ -20,7 +20,8 @@ document changes first.
 |---|---|---|
 | [`boot-protocol.md`](boot-protocol.md) | Bootloader to kernel handoff, boot info block, memory map | draft |
 | [`address-space.md`](address-space.md) | Kernel virtual layout, direct map, mapping and frame rules | draft |
-| [`interrupts.md`](interrupts.md) | PIC/APIC setup, ACPI MADT discovery, timer and tick rules | draft |
+| [`interrupts.md`](interrupts.md) | PIC/APIC setup, ACPI MADT discovery, IO APIC routing, timer and tick rules | draft |
+| [`keyboard.md`](keyboard.md) | PS/2 8042 controller, scancode sets, the keyboard ring buffer | draft |
 | [`heap.md`](heap.md) | Kernel heap window, block format, alignment and coalescing rules | draft |
 | [`user-mode.md`](user-mode.md) | Ring 3 entry and exit, ELF64 loading, the syscall entry path | draft |
 | [`scheduler.md`](scheduler.md) | Per-process address spaces, kernel stacks, preemptive round-robin | draft |

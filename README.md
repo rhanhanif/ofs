@@ -213,6 +213,22 @@ the firmware loads itself. For a BIOS USB stick, write `build/bios/ofs-bios.img`
   lies above the direct map's guaranteed floor;
 - a 100 Hz periodic timer, calibrated against the PIT rather than assumed, drives
   a tick counter through a real interrupt gate;
+- an IO APIC found through the MADT and programmed entry by entry, with each ISA
+  IRQ mapped to the **global system interrupt** the firmware says it reaches — IRQ
+  0 is GSI 2 on this board, IRQ 1 is GSI 1 — rather than to its own number, and
+  every entry written masked and unmasked only once a handler exists;
+- and a keyboard: the first device that ever interrupted the kernel about
+  something the kernel did not start. A byte arrives on IRQ 1, the 8042
+  controller's own configuration byte decides whether the scancodes are
+  translated, both scancode sets are decoded, a release is counted and produces
+  nothing, an `E0` prefix and the `E0 2A` some firmware emits on reset are eaten
+  without swallowing the key that follows, and the characters land in a 64-byte
+  ring that holds 63 of them before it starts dropping and counting. The test
+  types `ofs1` through the real path — `0xD2` puts bytes in the controller's own
+  output buffer, so the interrupt, the IO APIC, the handler and the ring are all
+  exercised — fills the ring to prove the 64th character is dropped rather than
+  written over the first, and holds a byte under `cli` to prove it arrives when
+  interrupts come back;
 - and the tick handler is not a fiction: the self test proves the interrupt
   fires, keeps firing, stops when interrupts are masked, and resumes;
 - a kernel heap in an address window of its own, grown 2 MiB at a time from
@@ -267,15 +283,20 @@ OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd make test
 
 ### Not there yet
 
-The IO APIC (nothing needs device interrupts yet), SMP, demand paging, threads,
-priorities, and the UEFI secure-boot/Ed25519 path. Those are the next
-slices. The filesystem has one directory and no `unlink`, so a body a program
-writes is never returned: the 64 KiB ceiling and the sixteen-inode table are what
-bound it. `fork` copies rather than sharing, so it costs 6 MiB per call; copy-on-write
-is a slice of its own. The scheduler is round-robin over a fixed table on one CPU.
+SMP, demand paging, threads, priorities, and the UEFI secure-boot/Ed25519 path.
+Those are the next slices. Nothing reads the keyboard yet: the ring has a reader,
+but no call lets a process drain it, and there is no shell to want one. The driver
+keeps no modifier state, so `Shift`+`a` is `a`; the layout is compiled in; `E0`
+keys produce nothing, and key repeat is not synthesized. The filesystem has one
+directory and no `unlink`, so a body a program writes is never returned: the 64
+KiB ceiling and the sixteen-inode table are what bound it. `fork` copies rather
+than sharing, so it costs 6 MiB per call; copy-on-write is a slice of its own. The
+scheduler is round-robin over a fixed table on one CPU.
 The kernel now runs entirely in the top 2 GiB, which
 [`specs/higher-half.md`](specs/higher-half.md) documents, a process can wait for
 another one, which [`specs/process-lifecycle.md`](specs/process-lifecycle.md)
 documents, a process can replace itself, which
-[`specs/exec.md`](specs/exec.md) documents, and there are files to open, read and
-write, which [`specs/ramfs.md`](specs/ramfs.md) documents.
+[`specs/exec.md`](specs/exec.md) documents, there are files to open, read and
+write, which [`specs/ramfs.md`](specs/ramfs.md) documents, and a key pressed on
+the keyboard reaches a buffer the kernel can read, which
+[`specs/keyboard.md`](specs/keyboard.md) documents.

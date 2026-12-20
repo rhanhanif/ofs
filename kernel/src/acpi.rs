@@ -24,6 +24,15 @@ const MADT_SIGNATURE: [u8; 4] = *b"APIC";
 /// following it would read past the mapped frame.
 const MAX_TABLE_BYTES: usize = 1024 * 1024;
 
+/// One interrupt source override: an ISA IRQ that is not wired to its own GSI.
+#[derive(Clone, Copy)]
+pub struct IrqOverride {
+    /// The global system interrupt this line actually reaches.
+    pub gsi: u16,
+    /// The MADT's flag word for polarity and trigger mode.
+    pub flags: u16,
+}
+
 /// What the kernel needs from the MADT.
 #[derive(Clone, Copy)]
 pub struct ApicInfo {
@@ -35,8 +44,27 @@ pub struct ApicInfo {
     pub ioapic_count: u8,
     /// First IO APIC's MMIO base, or 0 when there is none.
     pub ioapic_base: u64,
+    /// Global system interrupt number of that IO APIC's entry 0.
+    pub ioapic_gsi_base: u32,
     /// MADT flags bit 0: the platform also has the legacy 8259 pair.
     pub pcat_compat: bool,
+    /// Overrides for ISA IRQs 0..15, indexed by IRQ. A line with no override
+    /// reaches its own number.
+    pub overrides: [Option<IrqOverride>; 16],
+}
+
+impl ApicInfo {
+    /// The GSI an ISA IRQ reaches, and the flags that came with it.
+    ///
+    /// Zero flags mean either "there is no override" or "the override conforms to
+    /// the bus", and both read as ISA's convention downstream, so the two are
+    /// deliberately not distinguished here.
+    pub fn route_for(&self, irq: u8) -> (u32, u16) {
+        match self.overrides.get(irq as usize).copied().flatten() {
+            Some(entry) => (entry.gsi as u32, entry.flags),
+            None => (irq as u32, 0),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -75,6 +103,12 @@ fn read_u64(phys: u64) -> u64 {
 fn read_u32(phys: u64) -> u32 {
     // SAFETY: as `read_u64`.
     unsafe { core::ptr::read_unaligned(paging::phys_to_virt(phys) as *const u32) }
+}
+
+fn read_u16(phys: u64) -> u16 {
+    // SAFETY: as `read_u64`. ACPI structures are packed, so a 2-byte field can sit
+    // at an odd offset inside the table.
+    unsafe { core::ptr::read_unaligned(paging::phys_to_virt(phys) as *const u16) }
 }
 
 fn read_u8(phys: u64) -> u8 {
@@ -194,7 +228,9 @@ pub fn apic_info(rsdp: u64) -> Result<ApicInfo, AcpiError> {
         cpu_count: 0,
         ioapic_count: 0,
         ioapic_base: 0,
+        ioapic_gsi_base: 0,
         pcat_compat: flags & 1 != 0,
+        overrides: [None; 16],
     };
 
     // The interrupt controller structure list starts at offset 44. Every entry
@@ -219,8 +255,22 @@ pub fn apic_info(rsdp: u64) -> Result<ApicInfo, AcpiError> {
             1 if entry_length >= 12 => {
                 if info.ioapic_count == 0 {
                     info.ioapic_base = read_u32(madt + offset as u64 + 4) as u64;
+                    info.ioapic_gsi_base = read_u32(madt + offset as u64 + 8);
                 }
                 info.ioapic_count = info.ioapic_count.saturating_add(1);
+            }
+            // Interrupt source override: bus, source IRQ, global system interrupt,
+            // flags. The bus byte is 0 for ISA, which is the only bus whose
+            // numbering this kernel has an opinion about.
+            2 if entry_length >= 10 => {
+                let bus = read_u8(madt + offset as u64 + 2);
+                let source = read_u8(madt + offset as u64 + 3) as usize;
+                if bus == 0 && source < info.overrides.len() {
+                    info.overrides[source] = Some(IrqOverride {
+                        gsi: read_u32(madt + offset as u64 + 4) as u16,
+                        flags: read_u16(madt + offset as u64 + 8),
+                    });
+                }
             }
             _ => {}
         }
@@ -245,4 +295,20 @@ pub fn report(info: &ApicInfo) {
         " no-legacy-pic"
     });
     console::println("");
+
+    // R23: the overrides, printed because a line that is not where its number says
+    // is the kind of thing that is discovered late and blamed on the device.
+    let mut irq = 0;
+    while irq < info.overrides.len() {
+        if let Some(entry) = info.overrides[irq] {
+            console::print("[ofs-kernel] acpi: irq ");
+            console::print_dec(irq as u64);
+            console::print(" -> gsi ");
+            console::print_dec(entry.gsi as u64);
+            console::print(" flags ");
+            console::print_hex(entry.flags as u64);
+            console::println("");
+        }
+        irq += 1;
+    }
 }

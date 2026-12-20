@@ -62,7 +62,8 @@ PS/2, serial and framebuffer console.
 | Interrupt self test: fires, repeats, honours `cli`/`sti` | done |
 | Bitmap frame allocator, including 2 MiB-aligned runs | done |
 | Kernel heap: boundary tags, coalescing, `GlobalAlloc` over `Box`/`Vec` | done |
-| IO APIC programming (no device interrupts needed yet) | not started |
+| IO APIC programming, MADT interrupt source overrides | done |
+| PS/2 keyboard: 8042, both scancode sets, 64-byte ring | done |
 | SMP: AP trampoline, per-CPU data | not started |
 | Demand paging, VMA tree | not started |
 | ELF64 loader, per-process user window, `iretq` into ring 3 | done |

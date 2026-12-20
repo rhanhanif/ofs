@@ -158,7 +158,7 @@ version:
 ```
 0x00..0x1F   CPU exceptions
 0x20..0x2F   the 8259s live here and are always masked
-0x40..0x4F   APIC interrupt slots (16); 0x40 is the timer
+0x40..0x4F   APIC interrupt slots (16); 0x40 is the timer, 0x41 the keyboard
 0xFF         catch-all, reported rather than silently ignored
 ```
 
@@ -177,6 +177,87 @@ becomes the periodic reload value for 100 Hz. The result is checked against a
 plausible lower bound, and the self test then proves four separate things: the
 interrupt fires, it keeps firing, `cli` really stops the counter, and `sti`
 starts it again.
+
+#### 2.1.3 The IO APIC, and the first device that asked for something
+
+[`specs/interrupts.md`](../specs/interrupts.md) R20–R27 and
+[`specs/keyboard.md`](../specs/keyboard.md) are the contracts.
+
+The local APIC delivers the timer because the timer is *inside* the processor.
+Everything else — every wire, every key, every disk — arrives through the IO
+APIC, and the difference is where the kernel stops being self-sufficient: up to
+this slice every interrupt was one the kernel caused.
+
+The IO APIC is one register window and a table of redirection entries, reached
+two accesses at a time (write the register index to `0x00`, then the value
+appears at `0x10`). Each entry says which vector a line raises, whether the line
+is edge or level, high or low, and which processor should take it. Four decisions
+came out of that:
+
+- **The line number is not the vector, and the IRQ number is not the line.** The
+  MADT's interrupt source overrides say which global system interrupt a legacy
+  ISA IRQ actually reaches, and the kernel prints them because a line that is not
+  where its number says is discovered late and blamed on the device. On this
+  machine IRQ 0 reaches GSI 2 — the timer's own number belongs to the local APIC,
+  so nothing was ever listening there — IRQ 1 reaches GSI 1, and IRQs 5, 9, 10 and
+  11 are level-triggered, which is what firmware says about PCI's legacy lines.
+  Programming the entry for the wrong GSI is a break with a recorded result: the
+  keyboard routed to GSI 0 interrupts zero times.
+- **The entry is written masked, and unmasked later**, after a handler exists.
+  The API makes that hard to get wrong: `route` writes the entry with the mask
+  set and returns, `unmask` is a separate call. A line that is live with nothing
+  to serve it is a machine interrupting about something nobody can answer.
+- **A masked line does not lose its edge.** The byte a key produces while
+  interrupts are off waits in the controller and is delivered when they come
+  back, which the self test demonstrates by injecting one under `cli` and
+  requiring it to arrive afterwards, in order.
+- **The 8259 pair stays masked for good.** Two paths to the same line would
+  deliver one press twice, and the boot test asserts that no interrupt ever
+  arrives on a vector with no handler, which is what a second path would look
+  like.
+
+The keyboard behind it is the 8042 controller: a status port that says whether it
+is ready, a data port that must be read once per byte, and an output buffer that
+holds exactly one of them. The driver reads the controller's configuration byte
+rather than assuming what firmware left, and decodes **both** scancode sets,
+because translation is a bit firmware sets or does not: this machine's QEMU
+leaves it translating (set 1) and the code path for the other is written, tables
+included. Refusing one would work on half the machines that exist.
+
+The handler is four dozen instructions and no printing: read the status, take the
+byte, translate it into at most one character, push it into a 64-byte ring. The
+ring is the interesting part, because it is the first object in the kernel with
+two users at once — the handler writes it and any reader reads it, with interrupts
+enabled:
+
+- **one index each.** The handler owns `HEAD`, the reader owns `TAIL`, and neither
+  touches the other's. That ownership is why no lock is needed, and why the count
+  is not kept in a third variable: a counter both sides increment is a counter
+  both sides can lose an update to the first time one is interrupted inside it.
+- **one slot is sacrificed** so that "empty" and "full" are distinguishable from
+  the two indices alone: 64 bytes, 63 characters, and the 64th is dropped and
+  counted rather than overwriting a character the reader has not seen.
+- **the publish is a release store** and the read is an acquire load, so a reader
+  that sees the new index sees the byte behind it.
+
+Two things went wrong, and the second is the kind that only a boot test finds.
+
+The first was mine: the driver read the configuration bit named
+`CONFIG_TRANSLATION_OFF` and then decided the scancode set from it inverted, so
+the first run of a translated controller refused to start — a panic whose message
+was true about the bit and wrong about the meaning. The bit means *translation
+disabled*; the code now says so in the constant's name and reports the set it
+chose.
+
+The second was the wait. The self test injected nine bytes and then waited for
+the buffer with `while pending() < 4 && ticks < deadline {}` — an empty body over
+two reads of plain `static mut` state. The compiler read that state once, the loop
+became a comparison rather than a wait, and the test compared counters before the
+machine had delivered a single byte: `0 characters`, twice, on a keyboard that
+worked. The fix was two changes and one of them is the real one — the ring's state
+became atomics, which the compiler may not fold, and the loop now `hlt`s until the
+next tick, which is what stops a 200 ms wait from burning a core. Either alone
+passes; the atomics are the correctness argument.
 
 ### 2.2 Memory management
 

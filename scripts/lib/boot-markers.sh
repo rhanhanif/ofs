@@ -67,6 +67,40 @@ check_kernel() {
     check_marker "$log" "[ofs-kernel] timer self test: " || fail=1
     check_marker "$log" "[ofs-kernel] timer self test passed" || fail=1
 
+    # --- the IO APIC, and a key from the controller into a buffer ----------
+    # R23: the MADT's own mapping, printed rather than assumed. IRQ 0 is GSI 2 on
+    # a PC-compatible machine, which is why the key's line and the timer's number
+    # are not the same number.
+    check_marker "$log" "[ofs-kernel] acpi: irq 0 -> gsi 2 " || fail=1
+    # specs/interrupts.md R20-R27 and specs/keyboard.md K1-K15 map each marker to
+    # the requirement it proves. The CI machine translates scancodes (set 1), so
+    # the byte count is the set-1 one; the character count is not set-dependent.
+    check_marker "$log" "[ofs-kernel] ioapic: id " || fail=1
+    check_marker "$log" " redirection entries, gsi base " || fail=1
+    check_marker "$log" "[ofs-kernel] kbd: controller ready, scancode set 1 (translated)" || fail=1
+    # R23/R24: IRQ 1 reaches GSI 1 and vector 0x41 -- looked up, not assumed.
+    check_marker "$log" "[ofs-kernel] kbd: irq 1 -> gsi 1 on vector " || fail=1
+    # R25/R26: unmasked only after the handler existed.
+    check_marker "$log" "[ofs-kernel] kbd: irq 1 unmasked" || fail=1
+    # K5-K7/K12/K13: nine bytes, four characters, one release.
+    check_marker "$log" "[ofs-kernel] kbd: 9 bytes injected, 4 characters, 1 release" || fail=1
+    # K9/K11/K13: in order, and the buffer can be read.
+    check_marker "$log" "[ofs-kernel] kbd: the buffer holds \"ofs1\"" || fail=1
+    # K14: the test leaves nothing behind.
+    check_marker "$log" "[ofs-kernel] kbd: the buffer is empty again" || fail=1
+    # K8/K16: a byte held while masked is served when they come back.
+    check_marker "$log" "[ofs-kernel] kbd: a byte held while masked arrived when they came back" || fail=1
+    # K9/K10/K15: capacity is 63, and the 64th is dropped, not an overwrite.
+    check_marker "$log" "[ofs-kernel] kbd: 63 characters fit, the 1 after them was dropped rather than overwriting" || fail=1
+    check_marker "$log" "[ofs-kernel] kbd: 1 byte(s) dropped since boot, and one of them on purpose" || fail=1
+    check_marker "$log" "[ofs-kernel] kbd self test passed" || fail=1
+    # R25/R26: nothing is enabled that nobody serves. A vector arriving with no
+    # handler is reported, so its absence is an assertion of its own.
+    if grep -qF -- "[ofs-kernel] irq: unhandled vector" "$log"; then
+        echo "  FAIL an interrupt arrived on a vector with no handler"
+        fail=1
+    fi
+
     # --- the heap: allocation, coalescing, and the arena's own invariants --
     # specs/heap.md §5 maps each marker to the requirement it proves.
     check_marker "$log" "[ofs-kernel] frame allocator: huge page at" || fail=1

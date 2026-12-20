@@ -295,6 +295,15 @@ pub fn start_timer(vector: u8) {
     console::println("");
 }
 
+/// The boot processor's local APIC id, as the APIC reports it.
+///
+/// Used as the destination of an IO APIC redirection entry. From the APIC, not from
+/// CPUID: the two agree on every machine that matters and the APIC is the one the
+/// entry is addressed to.
+pub fn local_id() -> u8 {
+    (read(REG_ID) >> 24) as u8
+}
+
 /// Acknowledges the current interrupt. Must be called exactly once per delivered
 /// interrupt, before returning, or the APIC will not deliver the next one.
 pub fn end_of_interrupt() {

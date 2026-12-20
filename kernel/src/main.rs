@@ -39,6 +39,7 @@ mod console;
 mod cpu;
 mod font;
 mod fs;
+mod kbd;
 mod mem;
 mod panic;
 mod sched;
@@ -400,6 +401,14 @@ fn interrupt_self_test(bi: &BootInfo) {
             // --- the local APIC -------------------------------------------
             cpu::apic::init(info.lapic_base);
 
+            // --- the IO APIC, and the keyboard on line 1 -----------------
+            // Before the timer's handler and long before `sti`: a line is masked
+            // until something can serve it, and the only thing that changes that
+            // is a handler existing (`specs/interrupts.md` R25).
+            cpu::ioapic::init(info.ioapic_base, info.ioapic_gsi_base);
+            let (gsi, flags) = info.route_for(kbd::KEYBOARD_IRQ);
+            kbd::init(gsi, cpu::ioapic::Trigger::from_madt(flags));
+
             // --- the timer, and its handler ------------------------------
             time::register_handler();
             cpu::apic::start_timer(cpu::irq::TIMER_VECTOR);
@@ -410,6 +419,10 @@ fn interrupt_self_test(bi: &BootInfo) {
             time::enable_interrupts();
 
             time::self_test();
+
+            // --- a key, from the controller to the buffer ------------------
+            // After `sti`: what is being tested is the interrupt path.
+            kbd::self_test();
         }
         Err(error) => {
             // No fallback yet. The PIT/PIC path would have to be written for a

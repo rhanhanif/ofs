@@ -8,8 +8,12 @@ interrupt path is written against, and what the boot test asserts.
 Covers the path from "interrupts are off and the 8259s are in an unknown state"
 to "a periodic timer interrupt increments a counter the scheduler can use".
 
-Out of scope for now: the IO APIC (no device interrupts yet), SMP bring-up (only
-the boot processor is started), MSI/MSI-X, and the PIT as a running timebase.
+Also covers the IO APIC: which line reaches which vector, and the rule that a line
+is not unmasked until something can serve it.
+
+Out of scope for now: SMP bring-up (only the boot processor is started), MSI/MSI-X,
+the PIT as a running timebase, and interrupt affinity — every line is delivered to
+the boot processor because it is the only one running.
 
 ## 2. Why this exists
 
@@ -72,7 +76,48 @@ be zero, so that no interrupt is held off by priority.
 R12. Interrupts MUST NOT be enabled globally (`RFLAGS.IF`) until the APIC, the
 timer and the IDT entries they will use are all in place.
 
-### 3.4 Timer
+### 3.4 The IO APIC
+
+R20. The IO APIC MUST be located through the MADT's IO APIC entry, and its MMIO
+window MUST be mapped before the first access, by the same rule as the local APIC
+(R9). Nothing may assume the default `0xFEC0_0000`.
+
+R21. Access MUST go through the indirect register pair: write a register index to
+offset `0x00`, then read or write the value at offset `0x10`. The registers this
+code may name are the identification register (`0x00`), the version register
+(`0x01`) and the redirection entries (`0x10 + 2n`, low and high).
+
+R22. The number of redirection entries MUST come from the version register's
+`MAX_REDIRECTION_ENTRY` field (bits 16..23), not be assumed to be 16 or 24. A line
+number at or past that count MUST be refused rather than written to a register
+that does not exist.
+
+R23. Every ISA IRQ MUST be routed to the global system interrupt the MADT names in
+an interrupt source override (entry type 2), and to the identity GSI when there is
+no override for it. The override's flags MUST be honoured for polarity and trigger
+mode when they are `MPS INTI` conforming or explicitly set; flags that mean
+"conforming to the bus" (`0`) MUST be read as ISA's convention, edge and
+active-high.
+
+R24. A redirection entry MUST name the vector `IRQ_BASE + n`, fixed delivery,
+physical destination mode, and the destination MUST be the boot processor's local
+APIC id as read from the APIC, not from a constant.
+
+R25. A line MUST be unmasked only after a handler is registered for its vector.
+The order is the requirement: an unmasked line that arrives with no handler is a
+machine interrupting about something nobody can serve.
+
+R26. The 8259 pair MUST remain masked (R3) once the IO APIC is in use, so that a
+line cannot arrive twice by two paths.
+
+R27. A machine whose MADT describes no IO APIC MUST fail with a message naming
+what is missing when a device interrupt is requested, rather than programming
+registers at address zero. In this slice the keyboard is brought up during boot,
+so a machine without one fails at boot with
+`the MADT describes no IO APIC, and device interrupts need one`; the message is
+the point, and where it is printed is not.
+
+### 3.5 Timer
 
 R13. The local APIC timer MUST be calibrated against the PIT, because the PIT
 frequency is a documented constant (1.193182 MHz) and the APIC bus frequency is
@@ -106,7 +151,8 @@ vector layout (IDT, 256 entries)
 
 0x00..0x1F   CPU exceptions            (already present)
 0x20..0x2F   reserved for the 8259s    (never used, PICs are masked)
-0x40..0x4F   hardware IRQs from the APIC (16 slots, one used: the timer)
+0x40..0x4F   hardware IRQs from the APIC (16 slots, two used: the timer and
+             the keyboard)
 0xFF         catch-all for everything else
 ```
 
@@ -127,6 +173,17 @@ The APIC timer vector is `0x40`. The calibration:
 The APIC timer divide configuration is set to 16 before calibrating and is not
 changed afterwards, so the calibrated count stays valid.
 
+The IO APIC is programmed after the 8259s are masked and before `sti`: the
+redirection entries are written with the mask bit set, then a handler is
+registered, then the entry is rewritten with the mask bit clear. On a
+PC-compatible platform the MADT carries an override for IRQ0 (the timer is GSI 2)
+and none for IRQ1, so the keyboard is GSI 1 — which is also why the GSI must be
+looked up rather than assumed: the same table that says "identity" for one line
+says "not identity" for the next.
+
+The identity register read back after programming MUST match the id the MADT gave
+for that IO APIC; a mismatch means the window mapped is not the one described.
+
 ## 5. Verification
 
 `scripts/test-boot*.sh` assert, on every boot path:
@@ -143,6 +200,10 @@ changed afterwards, so the calibrated count stays valid.
 | `timer self test: N ticks` | the interrupt actually fires and returns |
 | `timer: rate` | R18 |
 | `timer self test passed` | R17, R19 |
+| `ioapic: id ` | R20, R21, R27 |
+| `kbd: irq 1 -> gsi 1 on vector ` | R22, R23, R24 |
+| `kbd: irq 1 unmasked` | R25, R26 |
+| `kbd self test passed` | `keyboard.md` K8–K10, through this path |
 
 A machine that cannot satisfy these MUST stop with a message naming the missing
 capability, and the boot test MUST fail: a kernel that boots with interrupts
