@@ -167,6 +167,21 @@ enabling interrupts.
   mode with `fb_ptr = 0`.
 - `boot_drive` carries the BIOS drive number used to load the kernel.
 - A20 MUST be enabled and verified before entering protected mode.
+- The kernel MUST be loadable with all `p_paddr` values below 4 GiB. The BIOS
+  loader reaches physical memory through unreal mode over the first 4 GiB, so a
+  segment above that is a hard error, not a silent truncation.
+- The BIOS loader MUST leave the firmware descriptor table installed when it
+  returns to real mode. Firmware services (`int 10h`, `int 13h`) are called
+  after the unreal-mode setup and expect their own `GDTR`; a loader that
+  replaces it and does not restore it gets `int 10h` results that look valid but
+  describe the wrong mode.
+- The BIOS loader MUST NOT call `int 10h` teletype output after setting a VBE
+  graphics mode: VBE modes do not support it. Serial output stays valid.
+- Any buffer written by a disk read MUST NOT overlap the real-mode stack. A
+  4 KiB bounce buffer plus a stack at `0x7C00` is a bug that presents as a hang
+  in the middle of loading, after several successful reads.
+- The boot info block MUST be byte-for-byte the same shape as in the UEFI path,
+  including the CRC-32C, so that the kernel has one code path.
 
 ## 6. Verification rules (kernel side)
 

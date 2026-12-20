@@ -1,9 +1,9 @@
 # OFS — an operating system built from scratch
 
-> Status: **early bring-up (pre-alpha)**. The bootloader and a P1 kernel slice
-> boot on UEFI: own GDT/TSS, own IDT with exception recovery, own page tables
-> with a direct map, a physical frame allocator, and a framebuffer console. See
-> [`docs/06-ROADMAP.md`](docs/06-ROADMAP.md) for the build order.
+> Status: **early bring-up (pre-alpha)**. A P1 kernel slice boots on **both**
+> UEFI and legacy BIOS: own GDT/TSS, own IDT with exception recovery, own page
+> tables with a direct map, a physical frame allocator, and a framebuffer
+> console. See [`docs/06-ROADMAP.md`](docs/06-ROADMAP.md) for the build order.
 >
 > `OFS` stands for **Operating System From Scratch**.
 >
@@ -110,25 +110,45 @@ Win32 are multi-year programs built on that foundation.
 ## 7. Building and running the boot slice
 
 Requirements on a Linux host: Rust with the `x86_64-unknown-uefi` and
-`x86_64-unknown-none` targets, QEMU, and OVMF firmware. Nothing else — no
+`x86_64-unknown-none` targets, NASM, QEMU, and OVMF firmware. Nothing else — no
 cross-compiler, no bootloader project, no C library.
 
 ```sh
 rustup target add x86_64-unknown-uefi x86_64-unknown-none
-make test      # build both, boot headless in QEMU, assert the serial log
-make run       # same, but keep build/p0 (serial.log, ESP) for inspection
+make test        # build all three, boot both firmwares headless, assert both logs
+make test-uefi   # UEFI only
+make test-bios   # legacy BIOS only
+make bios        # build/bios/ofs-bios.img, write it to a USB stick with dd
+make run         # UEFI path, keeping build/p0 (serial.log, ESP) for inspection
 ```
 
-`make test` builds `boot/uefi` and `kernel`, stages an EFI system partition,
-boots OVMF headless, and checks the serial log line by line. What it proves:
+`make test-uefi` builds `boot/uefi` and `kernel`, stages an EFI system
+partition, boots OVMF headless, and checks the serial log line by line.
+`make test-bios` builds `boot/bios` and `kernel`, writes
+`build/bios/ofs-bios.img`, boots it under SeaBIOS, and checks the same kernel
+lines plus the BIOS loader's own. What they prove:
 
-**Loader**
+**UEFI loader**
 
 - our own PE32+ EFI application runs, reaches firmware services, and finds the
   kernel on the ESP through `LoadedImage` → `SimpleFileSystem`;
 - the ELF64 kernel is loaded segment by segment, with `.bss` zeroed;
 - the memory map is translated to OFS entries *after* `ExitBootServices`, the
   boot info block is checksummed, and control passes with a fresh 16 KiB stack.
+
+**BIOS loader**
+
+- an MBR written in assembly reads stage 2 by LBA, verifies its header, and
+  hands over the boot drive;
+- stage 2 opens and verifies A20, enters unreal mode, reads the E820 map,
+  selects a VBE linear-framebuffer mode, finds the ACPI RSDP, and loads the same
+  ELF64 kernel through a bounce buffer with `int 13h`;
+- stage 2 translates the map, splits it at 1 MiB and at the end of the kernel
+  image, marks the framebuffer, builds the identical boot info block (same
+  CRC-32C), builds 4-level page tables with a 4 GiB identity map, and enters
+  long mode;
+- the kernel cannot tell which firmware booted it except for the details it
+  reports.
 
 **Kernel**
 
@@ -157,6 +177,6 @@ OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd make test
 ### Not there yet
 
 Interrupt controller setup (APIC/PIC), timers, SMP, the heap, demand paging,
-user mode, the BIOS boot path, and the `make iso` image. Those are the next P1
-slices; the kernel still runs from a temporary identity map, which
+user mode, the `make iso` image, and the UEFI secure-boot/Ed25519 path. Those
+are the next slices; the kernel still runs from a temporary identity map, which
 [`specs/address-space.md`](specs/address-space.md) documents as such.

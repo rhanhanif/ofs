@@ -7,15 +7,19 @@ on:
 
 jobs:
   boot-smoke-test:
-    name: P0 boot smoke test (UEFI -> kernel)
+    name: P0 boot smoke test (${{ matrix.firmware }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        firmware: [uefi, bios]
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install QEMU and OVMF
+      - name: Install QEMU, OVMF and NASM
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf nasm
           # Ubuntu ships the unified 4 MiB OVMF images here.
           ls -l /usr/share/OVMF/
 
@@ -24,16 +28,21 @@ jobs:
         with:
           targets: x86_64-unknown-uefi,x86_64-unknown-none
 
-      - name: Boot smoke test
+      - name: Boot smoke test (UEFI)
+        if: matrix.firmware == 'uefi'
         env:
           OVMF_CODE: /usr/share/OVMF/OVMF_CODE_4M.fd
           OVMF_VARS: /usr/share/OVMF/OVMF_VARS_4M.fd
         run: ./scripts/test-boot.sh
 
+      - name: Boot smoke test (legacy BIOS)
+        if: matrix.firmware == 'bios'
+        run: ./scripts/test-boot-bios.sh
+
       - name: Upload serial log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: serial-log
-          path: build/p0/serial.log
+          name: serial-log-${{ matrix.firmware }}
+          path: build/*/serial.log
           if-no-files-found: ignore

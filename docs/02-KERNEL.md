@@ -24,20 +24,48 @@ assembly entry point. No GRUB, no systemd-boot.
 
 ### 1.2 Legacy BIOS path
 
+Two stages, both **assembly**, in `boot/bios/`. Rust has no real-mode target and
+the first thing a BIOS boot needs is 16-bit code, so this path stays in NASM;
+the parts that would benefit from Rust (filesystem parsing) arrive with `ofsfs`
+in P1.
+
 ```
-MBR (446 bytes of assembly)
-  └─ loads a 64 KiB stage2 from the reserved first 1 MiB (GPT BIOS-boot partition)
-       └─ stage2 (Rust no_std):
-            - int 13h extended read (LBA48)
-            - E820 memory map
-            - VBE: linear framebuffer 1024x768x32 (VGA text fallback)
-            - enable A20, load GDT, enter protected mode
-            - load kernel from OFSFS or FAT32
-            - build identity + higher-half page tables
-            - enter long mode, jump to kernel entry
+LBA 0                 MBR, 446 bytes of code plus the partition table
+LBA 2 .. 33           stage 2, contiguous, 16 KiB reserved
+LBA 34 .. 2047        kernel ELF, contiguous
+LBA 2048 ..           partition 1 (unused by the boot path)
 ```
 
+1. **Stage 1** (`stage1.asm`): sets up segments and a stack, initialises COM1 so
+   there is a log even if everything after it fails, verifies the BIOS has
+   `int 13h` extensions, reads stage 2 by LBA into `0000:8000`, checks its
+   `OFS2` header and jumps to it with the boot drive in `DL`.
+2. **Stage 2** (`stage2.asm`) runs in real mode and:
+   - opens A20 through port `0x92` and verifies it by probing `FFFF:0010`;
+   - enters unreal mode so a flat `FS` gives 32-bit offsets to the first 4 GiB,
+     which is what lets the kernel be copied to its 1 MiB link address, and then
+     restores the firmware's `GDTR` so later BIOS calls see the descriptor table
+     they installed;
+   - collects the E820 map (24-byte entries, `int 15h`, `EAX=0xE820`);
+   - finds and sets a VBE linear-framebuffer mode, preferring 1024x768x32, and
+     records the pixel format so the boot info matches the GOP path;
+   - scans `0xE0000`-`0xFFFFF` for the ACPI RSDP;
+   - loads the ELF64 kernel, program header by program header, through a 4 KiB
+     bounce buffer (`int 13h` cannot write above 1 MiB in one call), zeroing
+     `.bss`;
+   - translates the E820 map into OFS entries, splitting at 1 MiB and at the
+     end of the kernel image, and marking the framebuffer;
+   - builds the same boot info block the UEFI loader builds, CRC-32C included;
+   - builds 4-level page tables that identity-map the first 4 GiB with 2 MiB
+     pages, enables PAE, `LME`, `NXE` and paging, loads a 64-bit code segment and
+     jumps to the kernel with the boot info pointer in `%rdi`.
+
+Both loaders are verified by the same kernel: `scripts/test-boot.sh` boots the
+UEFI path and `scripts/test-boot-bios.sh` boots the BIOS path, and the two logs
+must contain the same `[ofs-kernel]` lines.
+
 Acceptance: boots in QEMU with SeaBIOS **and** on a real old laptop.
+The QEMU half is automated; the laptop half is manual and still open.
 
 ## 2. Kernel: `ofs-kernel`
 

@@ -34,8 +34,9 @@
 | Own page tables with direct map, `NX`, `CR0.WP` | done |
 | Physical frame allocator (bitmap, 8 GiB cap) | done |
 | Framebuffer text console (5x7 font, doubled, mirrored to serial) | done |
-| `boot/bios` MBR stage1 + stage2, VBE, E820 | not started |
-| `make iso` hybrid El Torito image, CI matrix for both firmwares | not started |
+| `boot/bios`: MBR stage1, stage2 (A20, unreal mode, E820, VBE, ELF, long mode) | done |
+| CI matrix for both firmwares (UEFI + SeaBIOS) | done |
+| `make iso` hybrid El Torito image | not started |
 
 ### P1 — Useful minimum kernel (2–4 months)
 
