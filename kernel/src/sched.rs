@@ -74,6 +74,10 @@ pub enum WaitFor {
     /// A character to appear in the console's input ring. The wake is the timer's
     /// job (`specs/tty.md` T5): the keyboard handler's is to take the byte.
     Input,
+    /// A pipe's state to change: room for a writer, or bytes for a reader, or one
+    /// end to close. The wake is a process's job, because nothing else can change a
+    /// pipe (`specs/pipe.md` P14).
+    Pipe,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -634,6 +638,24 @@ fn wake_input_waiters() {
     }
 }
 
+/// Wakes every process waiting on a pipe, and counts it.
+///
+/// All of them, for the console's reason: the pipe decides who makes progress, and
+/// a waiter that finds its condition unchanged blocks again. Choosing here would
+/// mean the scheduler kept a copy of every pipe's state (`specs/pipe.md` P14).
+pub fn wake_pipe_waiters() {
+    // SAFETY: single-threaded; every index is in range.
+    unsafe {
+        for index in 0..MAX_PROCESSES {
+            let process = &mut *process(index);
+            if process.state == State::Waiting && process.wait == WaitFor::Pipe {
+                process.state = State::Ready;
+                WAKES += 1;
+            }
+        }
+    }
+}
+
 /// True when some process is blocked on input, which the timer can still wake.
 ///
 /// The state matters as much as the reason: a process that has ended keeps the
@@ -736,11 +758,12 @@ pub fn exit_current(value: u64, faulted: bool) -> ! {
         process.state = State::Dead;
         process.exit_value = value;
         process.exit_faulted = faulted;
-        // F9: a process that has ended holds nothing open. Nothing has to be freed
-        // -- an entry outlives its openers -- but the table belongs to the slot, and
-        // a slot that is reused with a handle still in it hands the next process
-        // somebody else's file.
-        process.handles = [OpenFile::EMPTY; MAX_HANDLES];
+        // F9: a process that has ended holds nothing open. A file entry outlives its
+        // openers, but a pipe end does not: closing it here is what lets a reader at
+        // the other end see the end of the file, and waking that reader here is what
+        // keeps it from waiting for a process that no longer exists
+        // (`specs/pipe.md` P12).
+        crate::fs::close_all(&mut process.handles);
         (process.pid, process.parent, current)
     };
     record(pid, value, faulted);
@@ -1023,6 +1046,10 @@ pub fn block_until(reason: WaitFor) {
                     console::println(" blocked on input");
                 }
             }
+            // A pipe wait is ordinary rather than remarkable -- the test's writer
+            // waits several times by design -- so it prints nothing. The counters
+            // in `block_stats` are its evidence (`specs/pipe.md` P18).
+            WaitFor::Pipe => {}
         }
 
         BLOCKS += 1;
@@ -1347,6 +1374,9 @@ pub fn fork_current(args: &syscall::SyscallArgs) -> u64 {
         // L7a: the same entries at the same offsets, in the child's own table. The
         // body is shared, the position in it is not.
         child.handles = (*process(current)).handles;
+        // A copied handle is one more holder: a pipe stays open until every copy
+        // has closed or ended (`specs/pipe.md` P11).
+        crate::fs::inherit_handles(&child.handles);
         child.space = Some(space);
         FORKS += 1;
 

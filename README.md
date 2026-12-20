@@ -283,6 +283,16 @@ the firmware loads itself. For a BIOS USB stick, write `build/bios/ofs-bios.img`
   backspace, runs `echo`, `help` and `exit`, and says `bogus: no such command` to
   everything else — the boot test asserts the transcript, not the code that
   produced it.
+- and two processes can **talk to each other** without naming each other: `pipe`
+  makes one queue and two handles, the program forks, and 1025 bytes — one more
+  than the queue holds — go from the writer to the reader without a single byte
+  lost or out of order, because the writer blocks when the queue is full and is
+  woken when the reader has taken something. The end of the file is the last
+  writer closing and not an empty queue: the reader sees zero and stops, a write
+  with no reader left is `-EPIPE`, the wrong end of the pipe is `-EBADF`, `seek` on
+  it is `-EINVAL`, and a process that ends closes its ends — the test forks a child
+  that dies without writing, and the read that was waiting for it returns zero
+  instead of waiting for a process that no longer exists.
 
 ![P1 boot slice console](docs/images/p1-console.png)
 
@@ -296,8 +306,9 @@ OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd make test
 ### Not there yet
 
 SMP, demand paging, threads, priorities, and the UEFI secure-boot/Ed25519 path.
-Those are the next slices. There is no pipe yet: the last syscall of the P1 line
-is the one that connects two programs, and the shell runs its commands itself.
+Those are the next slices. The shell still runs its commands itself: `ls`, `cat`,
+`echo` and `ps` are the last of the P1 acceptance line, and they want the filesystem
+to have a directory worth listing.
 The keyboard driver keeps no modifier state, so `Shift`+`a` is `a`; the layout is compiled in; `E0`
 keys produce nothing, and key repeat is not synthesized. The filesystem has one
 directory and no `unlink`, so a body a program writes is never returned: the 64
@@ -312,4 +323,6 @@ documents, a process can replace itself, which
 write, which [`specs/ramfs.md`](specs/ramfs.md) documents, a key pressed on the
 keyboard reaches a buffer the kernel can read, which
 [`specs/keyboard.md`](specs/keyboard.md) documents, and a process can wait for that
-key and be woken by it, which [`specs/tty.md`](specs/tty.md) documents.
+key and be woken by it, which [`specs/tty.md`](specs/tty.md) documents, and two
+processes can pass bytes through a queue that belongs to neither of them, which
+[`specs/pipe.md`](specs/pipe.md) documents.

@@ -42,6 +42,7 @@ const SYS_FILE_WRITE: u64 = 0x0103;
 const SYS_FILE_SEEK: u64 = 0x0104;
 const SYS_FILE_STAT: u64 = 0x0105;
 const SYS_FILE_READDIR: u64 = 0x0107;
+const SYS_PIPE: u64 = 0x0204;
 const SYS_TTY_READ: u64 = 0x0610;
 const SYS_TTY_WRITE: u64 = 0x0611;
 const SYS_LOG_WRITE: u64 = 0x0900;
@@ -591,6 +592,7 @@ pub extern "C" fn ofs_syscall_dispatch(args: *const SyscallArgs) -> u64 {
         SYS_FILE_SEEK => file_seek(args.a1, args.a2 as i64, args.a3 as u32),
         SYS_FILE_STAT => file_stat(args.a1, args.a2),
         SYS_FILE_READDIR => file_readdir(args.a1, args.a2, args.a3),
+        SYS_PIPE => pipe(args.a1),
         SYS_TTY_READ => tty_read(args.a1, args.a2),
         SYS_TTY_WRITE => tty_write(args.a1, args.a2),
         SYS_LOG_WRITE => log_write(args.a1 as u32, args.a2, args.a3),
@@ -675,6 +677,24 @@ fn file_write(handle: u64, buffer: u64, count: u64) -> u64 {
     };
     match fs::write(sched::handles(), handle, src) {
         Ok(bytes) => bytes,
+        Err(error) => error as u64,
+    }
+}
+
+/// `pipe(pair)`: makes a pipe, and writes its two handles into `pair`.
+///
+/// The destination is checked first, so a call refused with `-EFAULT` has created
+/// nothing (`specs/pipe.md` P4).
+fn pipe(pair: u64) -> u64 {
+    let Ok(destination) = user_bytes_mut(pair, 16) else {
+        return EFAULT as u64;
+    };
+    match fs::pipe_pair(sched::handles()) {
+        Ok((read, write)) => {
+            destination[0..8].copy_from_slice(&read.to_le_bytes());
+            destination[8..16].copy_from_slice(&write.to_le_bytes());
+            0
+        }
         Err(error) => error as u64,
     }
 }

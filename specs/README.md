@@ -29,6 +29,7 @@ document changes first.
 | [`process-lifecycle.md`](process-lifecycle.md) | `proc_fork`, `proc_wait`, blocking inside a syscall, zombies | draft |
 | [`exec.md`](exec.md) | `proc_exec`: replacing a process's image, argument passing | draft |
 | [`ramfs.md`](ramfs.md) | Flat in-memory namespace, handles, `file_*` calls | draft |
+| [`pipe.md`](pipe.md) | Anonymous pipes: the ring, the end counts, blocking and end of file | draft |
 | [`higher-half.md`](higher-half.md) | Kernel at `0xFFFF_FFFF_8000_0000`, no identity map | draft |
 | [`syscall-ofs.md`](syscall-ofs.md) | Native syscall numbering and conventions | draft |
 | [`linux-abi.md`](linux-abi.md) | Linux syscall coverage, personality rules, vDSO | draft |

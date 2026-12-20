@@ -12,6 +12,8 @@ default rel
 
 %define SYS_PROC_EXIT   0x0001
 %define SYS_PROC_GETPID 0x0005
+%define SYS_FILE_READ   0x0102
+%define SYS_FILE_WRITE  0x0103
 %define SYS_LOG_WRITE   0x0900
 
 ; The same address the parent image wrote its marker to. An absolute address, not a
@@ -28,6 +30,7 @@ default rel
 %define STATUS_ENVIRONMENT 0x76
 %define STATUS_PID       0x77
 %define STATUS_STACK     0x78
+%define STATUS_PIPE      0x79
 
 section .text
 global _start
@@ -123,6 +126,38 @@ _start:
     mov     rdx, message_pid_len
     syscall
 
+; --- the handle table survived -----------------------------------------------
+; The image that was here before this one made a pipe and put one byte in it, and
+; no handle was open before that, so the ends are handles 1 and 2. Reading the byte
+; here is the whole check of `specs/pipe.md` P13: exec replaced the memory and the
+; image, and the handle table is neither -- the pipe object, its byte, and both
+; counts are exactly where they were.
+    mov     rax, SYS_FILE_READ
+    mov     edi, 1
+    lea     rsi, [byte_slot]
+    mov     edx, 1
+    syscall
+    cmp     rax, 1
+    jne     .fail_pipe
+    cmp     byte [byte_slot], 'k'
+    jne     .fail_pipe
+
+; And the write end still works, which it would not if the count had gone with the
+; image: a pipe whose writer count had been reset would refuse this with EPIPE.
+    mov     rax, SYS_FILE_WRITE
+    mov     edi, 2
+    lea     rsi, [byte_slot]
+    mov     edx, 1
+    syscall
+    cmp     rax, 1
+    jne     .fail_pipe
+
+    mov     rax, SYS_LOG_WRITE
+    xor     edi, edi
+    lea     rsi, [message_pipe]
+    mov     rdx, message_pipe_len
+    syscall
+
     mov     edi, STATUS_EXIT
     mov     rax, SYS_PROC_EXIT
     syscall
@@ -148,6 +183,9 @@ _start:
     jmp     .die
 .fail_pid:
     mov     edi, STATUS_PID
+    jmp     .die
+.fail_pipe:
+    mov     edi, STATUS_PIPE
 .die:
     mov     rax, SYS_PROC_EXIT
     syscall
@@ -200,7 +238,12 @@ dec_equals:
     xor     eax, eax
     ret
 
+message_pipe:
+    db "exec: the pipe survived the new image", 0x0A
+message_pipe_len equ $ - message_pipe
+
 section .bss
+byte_slot:  resb 1
 ; Touched on purpose: an image with no writable segment gets no data page, and then
 ; the marker address below is not a zero, it is an unmapped page that faults.
 pid_slot:

@@ -61,6 +61,7 @@ pub const ENOTDIR: i64 = -9;
 pub const EISDIR: i64 = -10;
 pub const EINVAL: i64 = -11;
 pub const ENOSPC: i64 = -12;
+pub const EPIPE: i64 = -19;
 
 // --- Entries ---------------------------------------------------------------
 
@@ -96,11 +97,27 @@ impl Entry {
     }
 }
 
-/// One process's open file: which entry, how far into it, and what the caller may do.
+/// What a handle points at (`specs/ramfs.md` F5, `specs/pipe.md` P5).
+///
+/// Two kinds of object and one table: a pipe end is a handle like a file's, not a
+/// second namespace of numbers, so a program has 8 of them in total.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Object {
+    /// The slot holds nothing.
+    Free,
+    /// A file, by index in the namespace.
+    File(u8),
+    /// The reading end of a pipe, by index in the pipe table.
+    PipeRead(u8),
+    /// The writing end of a pipe.
+    PipeWrite(u8),
+}
+
+/// One process's open handle: what it points at, how far into it, and what the
+/// caller may do.
 #[derive(Clone, Copy)]
 pub struct OpenFile {
-    /// Index of the entry, or `None` when the handle is free.
-    entry: Option<u8>,
+    object: Object,
     offset: u64,
     /// `O_RDONLY`, `O_WRONLY` or `O_RDWR`, kept because the file's own flags say
     /// what the *entry* allows and this says what the *caller* asked for.
@@ -108,10 +125,18 @@ pub struct OpenFile {
 }
 
 impl OpenFile {
-    pub const EMPTY: Self = Self { entry: None, offset: 0, access: 0 };
+    pub const EMPTY: Self = Self { object: Object::Free, offset: 0, access: 0 };
 
     pub fn is_open(&self) -> bool {
-        self.entry.is_some()
+        self.object != Object::Free
+    }
+
+    /// The file this handle names, when it names a file.
+    fn entry(&self) -> Option<u8> {
+        match self.object {
+            Object::File(index) => Some(index),
+            _ => None,
+        }
     }
 }
 
@@ -405,7 +430,11 @@ pub fn open(handles: &mut [OpenFile], path: &[u8], flags: u32, _mode: u32) -> Re
         }
     };
 
-    handles[slot] = OpenFile { entry: Some(index as u8), offset: 0, access };
+    handles[slot] = OpenFile {
+        object: Object::File(index as u8),
+        offset: 0,
+        access,
+    };
     // Handle 0 is never valid, so the first slot is handle 1 (`specs/ramfs.md` F5).
     Ok(slot as u64 + 1)
 }
@@ -413,8 +442,83 @@ pub fn open(handles: &mut [OpenFile], path: &[u8], flags: u32, _mode: u32) -> Re
 /// `file_close(handle)`.
 pub fn close(handles: &mut [OpenFile], handle: u64) -> Result<u64, i64> {
     let slot = slot_of(handles, handle)?;
+    let object = handles[slot].object;
     handles[slot] = OpenFile::EMPTY;
+    // A pipe end is a count somewhere else, and the last one to close is an event:
+    // it is what turns a reader's block into end-of-file (`specs/pipe.md` P9).
+    match object {
+        Object::PipeRead(id) => crate::pipe::close(id, true),
+        Object::PipeWrite(id) => crate::pipe::close(id, false),
+        _ => {}
+    }
     Ok(0)
+}
+
+/// `pipe(pair)`: makes a pipe and two handles for its ends (`specs/pipe.md` P4).
+///
+/// Both slots are found before the pipe is made, so a call that cannot give the
+/// caller two handles leaves neither a pipe nor a half-filled table behind.
+pub fn pipe_pair(handles: &mut [OpenFile]) -> Result<(u64, u64), i64> {
+    let mut slots = [0usize; 2];
+    let mut found = 0;
+    for (index, handle) in handles.iter().enumerate() {
+        if !handle.is_open() {
+            slots[found] = index;
+            found += 1;
+            if found == 2 {
+                break;
+            }
+        }
+    }
+    if found < 2 {
+        return Err(ENOSPC);
+    }
+    let Some(id) = crate::pipe::create() else {
+        return Err(ENOSPC);
+    };
+    handles[slots[0]] = OpenFile {
+        object: Object::PipeRead(id),
+        offset: 0,
+        access: O_RDONLY,
+    };
+    handles[slots[1]] = OpenFile {
+        object: Object::PipeWrite(id),
+        offset: 0,
+        access: O_WRONLY,
+    };
+    // Handles are slots plus one, and 0 is never a handle (`specs/ramfs.md` F5).
+    Ok((slots[0] as u64 + 1, slots[1] as u64 + 1))
+}
+
+/// Counts a copied handle table, which is what `fork` does to both ends of a pipe.
+///
+/// A pipe stays open while some handle somewhere points at it, so a copy is one
+/// more holder of that end (`specs/pipe.md` P11).
+pub fn inherit_handles(handles: &[OpenFile]) {
+    for handle in handles {
+        match handle.object {
+            Object::PipeRead(id) => crate::pipe::add_reader(id),
+            Object::PipeWrite(id) => crate::pipe::add_writer(id),
+            _ => {}
+        }
+    }
+}
+
+/// Closes every handle a process holds, for a process that is ending.
+///
+/// A child that dies without closing its write end must not leave a reader waiting
+/// forever, so ending closes as surely as `file_close` does
+/// (`specs/pipe.md` P12).
+pub fn close_all(handles: &mut [OpenFile]) {
+    for handle in handles.iter_mut() {
+        let object = handle.object;
+        *handle = OpenFile::EMPTY;
+        match object {
+            Object::PipeRead(id) => crate::pipe::close(id, true),
+            Object::PipeWrite(id) => crate::pipe::close(id, false),
+            _ => {}
+        }
+    }
 }
 
 fn slot_of(handles: &[OpenFile], handle: u64) -> Result<usize, i64> {
@@ -435,8 +539,15 @@ fn slot_of(handles: &[OpenFile], handle: u64) -> Result<usize, i64> {
 pub fn read(handles: &mut [OpenFile], handle: u64, dst: &mut [u8]) -> Result<u64, i64> {
     let slot = slot_of(handles, handle)?;
     let open = &mut handles[slot];
+    // The wrong end of a pipe is a wrong question about a real handle, so it is
+    // `EBADF` and not an empty read (`specs/pipe.md` P7).
+    match open.object {
+        Object::PipeRead(id) => return crate::pipe::read(id, dst).map(|count| count as u64),
+        Object::PipeWrite(_) => return Err(EBADF),
+        _ => {}
+    }
     let entry = {
-        let index = open.entry.ok_or(EBADF)? as usize;
+        let index = open.entry().ok_or(EBADF)? as usize;
         &ramfs().entries[index]
     };
     if entry.kind != KIND_FILE {
@@ -462,7 +573,12 @@ pub fn read(handles: &mut [OpenFile], handle: u64, dst: &mut [u8]) -> Result<u64
 pub fn write(handles: &mut [OpenFile], handle: u64, src: &[u8]) -> Result<u64, i64> {
     let slot = slot_of(handles, handle)?;
     let open = &mut handles[slot];
-    let index = open.entry.ok_or(EBADF)? as usize;
+    match open.object {
+        Object::PipeWrite(id) => return crate::pipe::write(id, src).map(|count| count as u64),
+        Object::PipeRead(_) => return Err(EBADF),
+        _ => {}
+    }
+    let index = open.entry().ok_or(EBADF)? as usize;
     let access = open.access;
     let offset = open.offset;
 
@@ -502,8 +618,14 @@ pub fn write(handles: &mut [OpenFile], handle: u64, src: &[u8]) -> Result<u64, i
 /// `file_seek(handle, offset, whence)`.
 pub fn seek(handles: &mut [OpenFile], handle: u64, offset: i64, whence: u32) -> Result<u64, i64> {
     let slot = slot_of(handles, handle)?;
+    // A pipe has no size and no position, and a number invented for either would be
+    // a number a program could believe (`specs/pipe.md` P10).
+    match handles[slot].object {
+        Object::PipeRead(_) | Object::PipeWrite(_) => return Err(EINVAL),
+        _ => {}
+    }
     let current = handles[slot].offset as i64;
-    let index = handles[slot].entry.ok_or(EBADF)? as usize;
+    let index = handles[slot].entry().ok_or(EBADF)? as usize;
     let size = ramfs().entries[index].bytes().len() as i64;
     let base = match whence {
         0 => 0,
@@ -526,7 +648,11 @@ pub fn seek(handles: &mut [OpenFile], handle: u64, offset: i64, whence: u32) -> 
 /// `file_stat(handle, buf)`: 16 bytes as `specs/syscall-ofs.md` §7.3 defines them.
 pub fn stat(handles: &[OpenFile], handle: u64) -> Result<[u8; STAT_SIZE], i64> {
     let slot = slot_of(handles, handle)?;
-    let index = handles[slot].entry.ok_or(EBADF)? as usize;
+    match handles[slot].object {
+        Object::PipeRead(_) | Object::PipeWrite(_) => return Err(EINVAL),
+        _ => {}
+    }
+    let index = handles[slot].entry().ok_or(EBADF)? as usize;
     let entry = &ramfs().entries[index];
     let mut out = [0u8; STAT_SIZE];
     out[0..8].copy_from_slice(&(entry.bytes().len() as u64).to_le_bytes());
@@ -543,7 +669,11 @@ pub fn stat(handles: &[OpenFile], handle: u64) -> Result<[u8; STAT_SIZE], i64> {
 pub fn readdir(handles: &mut [OpenFile], handle: u64, dst: &mut [u8]) -> Result<u64, i64> {
     let slot = slot_of(handles, handle)?;
     let ramfs = ramfs();
-    let index = handles[slot].entry.ok_or(EBADF)? as usize;
+    match handles[slot].object {
+        Object::PipeRead(_) | Object::PipeWrite(_) => return Err(ENOTDIR),
+        _ => {}
+    }
+    let index = handles[slot].entry().ok_or(EBADF)? as usize;
     if ramfs.entries[index].kind != KIND_DIR {
         return Err(ENOTDIR);
     }

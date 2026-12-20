@@ -20,6 +20,8 @@ default rel
 %define SYS_PROC_EXEC   0x0003
 %define SYS_PROC_WAIT   0x0004
 %define SYS_PROC_GETPID 0x0005
+%define SYS_FILE_WRITE  0x0103
+%define SYS_PIPE        0x0204
 %define SYS_LOG_WRITE   0x0900
 
 %define MARKER_ADDRESS  0x60F000
@@ -32,6 +34,7 @@ default rel
 %define STATUS_NOENT     0x63
 %define STATUS_MARKER    0x64
 %define STATUS_EXEC_BACK 0x65
+%define STATUS_PIPE      0x66
 
 section .text
 global _start
@@ -109,6 +112,29 @@ _start:
     mov     [environment_vector], rax
     mov     qword [environment_vector + 8], 0
 
+; A pipe, before the exec, with one byte in it. No handle is open in this image, so
+; the two ends land on handles 1 and 2, which is what lets the image that replaces
+; this one use them without being told. What it reads there is the check
+; `specs/pipe.md` P13 makes: exec replaces the memory and the image, and the handle
+; table is neither.
+    mov     rax, SYS_PIPE
+    lea     rdi, [pipe_pair]
+    syscall
+    test    rax, rax
+    jnz     .fail_pipe
+    cmp     qword [pipe_pair], 1
+    jne     .fail_pipe
+    cmp     qword [pipe_pair + 8], 2
+    jne     .fail_pipe
+
+    mov     rax, SYS_FILE_WRITE
+    mov     rdi, [pipe_pair + 8]
+    lea     rsi, [survivor]
+    mov     edx, 1
+    syscall
+    cmp     rax, 1
+    jne     .fail_pipe
+
     mov     rax, SYS_PROC_EXEC
     lea     rdi, [child_name]
     lea     rsi, [argument_vector]
@@ -133,6 +159,9 @@ _start:
     jmp     .die
 .fail_marker:
     mov     edi, STATUS_MARKER
+    jmp     .die
+.fail_pipe:
+    mov     edi, STATUS_PIPE
 .die:
     mov     rax, SYS_PROC_EXIT
     syscall
@@ -179,7 +208,10 @@ parent_message:
     db "a failed exec left this program alone", 0x0A
 parent_message_len equ $ - parent_message
 
+survivor:   db 'k'
+
 section .bss
+pipe_pair:  resq 2
 status:
     resd 1
 pid_text:

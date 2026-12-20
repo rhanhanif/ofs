@@ -283,6 +283,57 @@ check_kernel() {
     check_marker "$log" "[ofs-kernel] tty: one character reached one reader, the other waited for the next" || fail=1
     check_marker "$log" "[ofs-kernel] tty self test passed" || fail=1
 
+    # P13: exec replaces the image and keeps the handle table, so a pipe made
+    # before the call is the same pipe with the same byte afterwards.
+    check_marker "$log" "exec: the pipe survived the new image" || fail=1
+
+    # --- pipes: two processes and one queue --------------------------------
+    # specs/pipe.md §5 maps each marker to the requirement it proves.
+    # P4/P5: a pipe is two handles in the one table.
+    check_marker "$log" "pipe: read end and write end are different handles" || fail=1
+    # P7: the wrong end of a pipe is a wrong question, not an empty answer.
+    check_marker "$log" "pipe: the wrong end is a bad handle" || fail=1
+    # P10: a pipe has no size and no position, and says so.
+    check_marker "$log" "pipe: a pipe has no position" || fail=1
+    # P6: an empty pipe with a writer still open is a wait, not an end of file.
+    check_marker "$log" "pipe: a reader waited for the first byte" || fail=1
+    # P4: the destination is checked before anything is created.
+    check_marker "$log" "pipe: a bad pointer creates nothing" || fail=1
+    # P6/P8/P11/P16: 1025 bytes -- one more than the ring holds -- crossed from
+    # one process to the other through a handle table that was copied by fork.
+    check_marker_count "$log" "pipe: 1025 bytes crossed the pipe" 1 || fail=1
+    check_marker "$log" "pipe: the bytes arrived in order and none were lost" || fail=1
+    # P9/P12: the last writer closed, and what the reader got was the end of the
+    # file rather than another wait.
+    check_marker "$log" "pipe: end of file after the last writer closed" || fail=1
+    # P8/P9: a write with no reader is refused instead of silently succeeding.
+    check_marker "$log" "pipe: writing to a pipe with no reader is refused" || fail=1
+    # P9: a closed handle is not a handle.
+    check_marker "$log" "pipe: a closed handle is not a handle" || fail=1
+    # P9: every end closed means the pipe and its slot are free again -- the
+    # same handles come back from the next pipe.
+    check_marker "$log" "pipe: the pipe was freed and the slot reused" || fail=1
+    # P3/P9: and the slot itself comes back, not just the handles: twelve pipes
+    # served out of a pool of eight.
+    check_marker "$log" "pipe: eight slots served twelve pipes" || fail=1
+    # P12: an end held by a process that ends closes with it, so a reader is not
+    # left waiting for a writer that no longer exists.
+    check_marker "$log" "pipe: a process that ends closes its end" || fail=1
+    # P9/P14: a reader blocked when the last writer's process ends is woken by
+    # that close, which is the only thing that can end the wait.
+    check_marker "$log" "pipe: a reader waiting when the writer ends is woken" || fail=1
+    # P18: every process ended cleanly. The block and wake counters are printed
+    # as evidence and not asserted, because which side waits depends on the
+    # interleaving and every interleaving that delivers the bytes is correct.
+    check_marker_count "$log" "[ofs-kernel] pipe: pid " 5 || fail=1
+    if ! grep -qE '^\[ofs-kernel\] pipe: [0-9]+ block\(s\), [0-9]+ wake\(s\)$' "$log"; then
+        echo "  FAIL the pipe counters line is not of the form N block(s), M wake(s)"
+        fail=1
+    else
+        echo "  ok   pipe counters line"
+    fi
+    check_marker "$log" "[ofs-kernel] pipe self test passed" || fail=1
+
     check_marker "$log" "[ofs-kernel] P1 slice complete" || fail=1
 
     if grep -qF -- "[ofs-kernel] PANIC" "$log"; then

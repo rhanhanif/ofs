@@ -323,6 +323,79 @@ takes the real path through IRQ 1, the IO APIC, the handler and the ring. That i
 slower than a direct poke and it is the difference between testing the console and
 testing a copy of it.
 
+#### 2.1.5 Pipes: one ring, two counts, and the end of a file
+
+[`specs/pipe.md`](../specs/pipe.md) is the contract.
+
+A pipe is the first object in this kernel whose content belongs to two processes.
+The bytes are easy — a 1024-byte ring with a head and a tail — and the slice is not
+about them. It is about two questions the ring cannot answer.
+
+**"Empty" is not one state.** A reader that finds nothing has to know whether a
+writer is still coming. That is what the two counts are for: `readers` and `writers`
+live with the pipe, not with a process, because "this pipe is open for writing" is
+true while *some* handle somewhere points at its write end, and which process holds
+that handle is the table's business. With a writer left, an empty pipe blocks; with
+none, it returns 0, and that zero is the only end-of-file a pipe has. Closing an end
+decrements a count and wakes every waiter, because the close is often the event the
+waiter was waiting for: the last writer closing is exactly what turns a parked
+reader into a reader at the end of the file.
+
+Because the counts are the truth, there is no separate step that frees a slot: a
+pipe whose two counts are zero *is* a free slot, and `pipe` overwrites whatever the
+dead pipe left in the ring. An earlier version had a `release_if_unused` that zeroed
+the buffer as well, and breaking it changed nothing the boot test could see — the
+function was removed rather than kept as an unobservable invariant
+([`specs/pipe.md`](../specs/pipe.md) §5.1 records the run).
+
+**A handle is an object, not an entry index.** The filesystem's handles were an
+`Option<u8>` naming an inode. A pipe end is not an inode and has no name, so the
+handle became a tagged `Object` — `File(u8)`, `PipeRead(u8)`, `PipeWrite(u8)` — in
+the same table, with the same numbering and the same `file_close`. That is the
+decision that shapes the rest: a process has eight handles in total, not eight of
+each, `fork` counts every pipe end it copies, and a process that ends closes every
+handle it holds before the scheduler chooses the next one. A child that dies without
+closing its write end must not leave its parent waiting forever, and the only place
+that can be fixed is the exit path.
+
+**What an image change keeps.** `exec` replaces the memory of a process and leaves
+its handle table alone, and that was true before pipes existed only because nothing
+checked it. The exec test now makes a pipe with one byte in it before the call and
+the replacing image reads that byte out of handle 1: the pipe, its byte and both
+counts are the same afterwards, which is one line of assembly in each image and the
+only place `specs/pipe.md` P13 can be observed.
+
+**Waiting without the hardware.** A console waiter may idle on its own kernel stack,
+because a key will arrive from outside the scheduler. A pipe's state can only change
+because a process ran, so a pipe waiter that idles is a waiter that will never be
+woken. `WaitFor::Pipe` therefore refuses to idle: if nothing is runnable and nothing
+is waiting on the console, the kernel reports the deadlock instead of halting. Two
+different deadlock messages are reachable this way and both are in the log of the
+break runs.
+
+The test is a ring-3 program that forks four times. In the longest case the child
+reads a byte at a time and checks that the bytes are `0, 1, 2, …`, the parent writes
+1025 of them through a loop that accepts short counts, and 1025 is one more than the
+ring holds. It then checks the three refusals that make a pipe usable — the wrong
+end, `seek`, and a write with no reader — and that a process ending closes its end by
+forking a child that dies without writing, then reading the pipe it left behind.
+
+A wait that a test never reaches is a wait nobody has tested, and "never reaches" is
+what a fast reader gives you: if the reader keeps up, the writer never has to stop,
+and a `block_until` removed from the write path still delivers every byte. So both
+waits are forced by the order the two processes are given — the reader of the 1025
+bytes spins a few ticks before its first read, which fills the ring with nobody
+draining it, and a second pipe exists only to have its reader ask *before* the writer
+writes. Each of those spins turns a race into a fact.
+
+Three of the test's own bugs were found by breaking the kernel under it, which is the
+point of the exercise: the case for "closing wakes the reader" first let the child die
+before the parent had read, and the 1025-byte case first let the reader start at once,
+so the same break passed on one run and failed on the next; the `-EFAULT` probe first
+passed the bad pointer as the handle instead of the buffer, and the test caught its own
+mistake with `STATUS_READ`. The empty-pipe wait of P6 had no case at all until the
+break of it passed — which is the version of "test the test" that matters most.
+
 ### 2.2 Memory management
 
 - Physical allocator: buddy plus per-CPU page cache.

@@ -87,6 +87,7 @@ returns `ENOSYS`.
 | `0x0201` | `port_send` | `handle, const void *msg, size_t len, handle *handles, u32 nh` | 0 |
 | `0x0202` | `port_recv` | `handle, void *msg, size_t len, handle *handles, u32 *nh` | bytes |
 | `0x0203` | `port_wait` | `handle, u64 timeout_ns` | 0 |
+| `0x0204` | `pipe` | `handle pair[2]` | 0 |
 | `0x0210` | `shm_create` | `size_t len, u32 flags` | handle |
 | `0x0211` | `shm_map` | `handle, u32 prot` | addr |
 | `0x0300` | `wait_multi` | `const struct wait_req *reqs, u32 n, u64 timeout_ns` | index |
@@ -146,6 +147,7 @@ conventions (`errno`, `NTSTATUS`, Java exceptions).
 | 16 | `ENOSYS` | not implemented |
 | 17 | `EBUSY` | busy |
 | 18 | `ECHILD` | no such child process |
+| 19 | `EPIPE` | the other end of a pipe is closed |
 
 ## 7. Requirements
 
@@ -219,6 +221,30 @@ rules. In ABI terms:
 - `file_unlink`, `file_mkdir`, `file_rename`, `file_statat`, `file_ioctl`,
   `file_sync`, `mount` and `umount` keep their numbers and return `ENOSYS`.
 
+### 7.4 `pipe`
+
+[`pipe.md`](pipe.md) is normative for the object, the counts and the waiting. In ABI
+terms:
+
+- `pipe(pair)` takes a pointer to two `u64`s, writes the read end in `pair[0]` and
+  the write end in `pair[1]`, and returns 0. It returns `EFAULT` for a pointer the
+  caller may not write, and `ENOSPC` when no pipe slot or no two handle slots are
+  free. Either refusal creates nothing.
+- Both ends are handles in the `file_*` table and are closed by `file_close`, so the
+  eight handles of `7.3` are shared between files and pipes.
+- `file_read` on a read end returns bytes in write order, `0` at end of file when no
+  writer is left, and blocks when the pipe is empty and a writer remains. `file_read`
+  on a write end is `EBADF`, and `file_write` on a read end is `EBADF`.
+- `file_write` returns how many bytes it accepted, which may be fewer than asked, and
+  blocks only when not one byte fits. With no reader left it is `EPIPE` and takes
+  nothing.
+- `file_seek` and `file_stat` on either end are `EINVAL`: a pipe has neither a
+  position nor a size.
+
+The call lives in the IPC group (`0x0204`) and not with `file_*`, because the object
+is a conversation between two processes rather than an entry in the namespace. Its
+handles, deliberately, are the file handles.
+
 ## 8. Compliance tests
 
 | ID | Test |
@@ -231,3 +257,4 @@ rules. In ABI terms:
 | `[syscall/7.4]` | negative tests for all capability-gated calls |
 | `[syscall/7.2]` | `proc_exec` never returns on success; `ENOENT` for an unknown name, `EFAULT` for an unreadable pointer, `EINVAL` past the argument limits |
 | `[syscall/7.3]` | `file_*`: open/read/write/seek/stat/readdir round-trip, `EBADF` on a closed handle, `ENOENT`, `EACCES`, `EISDIR`, `ENOTDIR`, `EFAULT`, `ENOSPC` at the table and size limits |
+| `[syscall/7.4]` | `pipe`: a pipe and two handles, a byte stream across a `fork` that is longer than the ring, `EBADF` on the wrong end, `EPIPE` with no reader, end of file after the last writer, `EINVAL` on `seek`, `EFAULT` on the pair, `ENOSPC` at eight pipes |

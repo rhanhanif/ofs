@@ -42,6 +42,7 @@ mod fs;
 mod kbd;
 mod mem;
 mod panic;
+mod pipe;
 mod sched;
 mod serial;
 mod syscall;
@@ -615,6 +616,11 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     // during `run()`, and the only one whose transcript a reader of this log is
     // meant to follow as a session.
     tty::self_test();
+
+    // --- 8f. two processes and one pipe -----------------------------------
+    // The last of the P1 acceptance line: `fork`, `exec`, `wait` and now a queue
+    // that two programs share.
+    pipe::self_test();
 
     // --- 9. the screen really has text on it ------------------------------
     let ink = console::self_test();

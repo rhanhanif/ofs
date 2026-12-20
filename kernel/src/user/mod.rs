@@ -41,6 +41,8 @@ pub const EXEC_CHILD_IMAGE: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/exec-child.elf"));
 /// The shell: prompt, line editing, and three commands.
 pub const SH_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sh.elf"));
+/// The pipe test: two processes, one ring, and the end of the file between them.
+pub const PIPE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pipe.elf"));
 /// A program that asks for one character and reports it.
 pub const READER_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ttyread.elf"));
 /// The image that exercises the filesystem calls.
