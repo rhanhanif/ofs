@@ -70,13 +70,19 @@ is readable after `mem::paging::init`.
 | `AS/4.3` | `IA32_EFER.NXE` MUST be enabled before any table using the `NX` bit is loaded. |
 | `AS/4.4` | Every table MUST be zeroed before use; stale entries are a security bug, not a style bug. |
 | `AS/4.5` | A mapping whose physical range is not described by the boot memory map MUST NOT be created implicitly by a helper. MMIO is mapped explicitly, by the driver that owns it. |
-| `AS/4.6` | Page-table pages are currently static (`mem::paging`), which caps the address space at 96 × 1 GiB of 2 MiB mappings. When the frame allocator owns table pages (P2), the pools are replaced; the layout in §2 does not change. |
+| `AS/4.6` | The kernel's own tables use static pools (`mem::paging`), which caps the kernel's tables at 96 × 1 GiB of 2 MiB mappings. A process's tables come from the frame allocator and are reached through the direct map (`mem::address_space`); the layout in §2 does not change. |
 | `AS/4.7` | Switching `CR3` MUST happen at an instruction whose code, stack and data operands are all mapped in the new tables. |
+| `AS/4.8` | A physical address is not a pointer. Every page-table address reached outside the kernel image MUST go through `phys_to_virt`; with one space per process, `%cr3` and every entry below it are physical, and the direct map is the only way to read them. |
+| `AS/4.9` | A process's space MUST contain every kernel top-level entry, verbatim, and MUST replace exactly one page directory: the one that holds the user window. |
 
 ## 5. Kernel stack
 
-- Each CPU has one kernel stack; the loader-provided 16 KiB stack is used until
-  the scheduler (P1) allocates per-task stacks from the frame allocator.
+- Each process has its own kernel stack, taken from a 2 MiB arena divided into
+  256 KiB slots and installed on every context switch into both `TSS.RSP0` and the
+  syscall entry stack. The loader-provided 16 KiB stack is the kernel's own and is
+  never used by a process.
+- The stack the scheduler uses to reach a saved context is the process's own: a
+  process that is not running has its interrupt frame at the top of it.
 - The TSS carries three IST stacks of 16 KiB each: double fault (1), NMI (2) and
   machine check (3). A double fault that finds no IST stack raises a triple fault
   and resets the machine with no diagnostic, which is exactly the outcome
@@ -104,3 +110,5 @@ is readable after `mem::paging::init`.
 | An unmapped canonical address faults and the handler recovers | `cpu::idt::self_test` |
 | Text reaches the framebuffer (pixel count) | `console::self_test` |
 | The translated map has at least one usable entry | `mem::frame::init` (fatal otherwise) |
+| Two processes reach different physical memory at the same virtual address | `sched::self_test`, `[ofs-user pid N] data page is still mine after preemption` |
+| The kernel is reachable in every process's space | every syscall made by a process, plus `page tables` in the final summary |

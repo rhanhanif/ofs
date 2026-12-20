@@ -72,21 +72,38 @@ check_kernel() {
     check_marker "$log" "[ofs-kernel] heap self test: realloc ok" || fail=1
     check_marker "$log" "[ofs-kernel] heap self test passed" || fail=1
 
-    # --- user mode: ring 3, syscalls, and a fault the kernel survives ------
-    # specs/user-mode.md §6 maps each marker to the requirement it proves.
+    # --- user mode: ring 3 and the syscall path ---------------------------
+    # specs/user-mode.md §6 maps these to the requirements they prove. The
+    # transition is exercised by the scheduler, so the markers come from the
+    # processes it runs.
     check_marker "$log" "[ofs-kernel] user: msrs configured" || fail=1
-    check_marker "$log" "[ofs-kernel] user: window " || fail=1
-    check_marker "$log" "[ofs-kernel] user: entering ring 3 at" || fail=1
-    check_marker "$log" "[ofs-user] hello from ring 3" || fail=1
-    check_marker "$log" "[ofs-user] unmapped pointer returned EFAULT" || fail=1
-    check_marker "$log" "[ofs-kernel] user: exit status 0" || fail=1
-    check_marker "$log" "[ofs-user] attempting a privileged instruction" || fail=1
-    check_marker "$log" "ring 3 fault caught: vector 13" || fail=1
-    check_marker "$log" "[ofs-kernel] user: task terminated by vector 13" || fail=1
-    check_marker "$log" "[ofs-kernel] user: kernel still running" || fail=1
-    check_marker "$log" "[ofs-kernel] user: all " || fail=1
-    check_marker "$log" " free frames still free" || fail=1
-    check_marker "$log" "[ofs-kernel] user self test passed" || fail=1
+    check_marker "$log" "[ofs-user pid 1] hello from ring 3" || fail=1
+    check_marker "$log" "[ofs-user pid 1] unmapped pointer returned EFAULT" || fail=1
+    check_marker "$log" "[ofs-user pid 1] registers survived the syscall" || fail=1
+
+    # --- processes: address spaces, kernel stacks, preemption -------------
+    # specs/scheduler.md §6 maps each marker to the requirement it proves.
+    check_marker "$log" "[ofs-kernel] sched: kernel stack arena at" || fail=1
+    check_marker "$log" "[ofs-kernel] sched: process 1 created" || fail=1
+    check_marker "$log" "[ofs-kernel] sched: pid 1: kernel stack " || fail=1
+    check_marker "$log" "[ofs-kernel] sched: 3 of 3 test processes created" || fail=1
+    # S3/S5: three processes at the same virtual addresses, each reading back its
+    # own pid after the others have run.
+    check_marker "$log" "[ofs-user pid 1] data page is still mine after preemption" || fail=1
+    check_marker "$log" "[ofs-user pid 2] data page is still mine after preemption" || fail=1
+    check_marker "$log" "[ofs-user pid 3] data page is still mine after preemption" || fail=1
+    # S9/S15: the rogue process is killed by the CPU, the others are not.
+    check_marker "$log" "[ofs-user pid 4] attempting a privileged instruction" || fail=1
+    check_marker "$log" "[ofs-kernel] sched: pid 4 faulted, vector 13" || fail=1
+    # S14: three exits, and 51 of the 54 switches came from the timer, which is
+    # the only proof that a program was stopped without asking to be.
+    check_marker "$log" "[ofs-kernel] sched: pid 1 exited with status 0" || fail=1
+    check_marker "$log" "[ofs-kernel] sched: 4 outcomes" || fail=1
+    check_marker "$log" " switches, " || fail=1
+    check_marker "$log" " of them on the timer" || fail=1
+    # S19: every frame the processes held is back.
+    check_marker "$log" "[ofs-kernel] sched: frames returned," || fail=1
+    check_marker "$log" "[ofs-kernel] sched self test passed" || fail=1
 
     check_marker "$log" "[ofs-kernel] P1 slice complete" || fail=1
 

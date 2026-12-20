@@ -258,16 +258,69 @@ pointer that came from outside.
   the fault surfaces much later at an address nobody can place. The kernel asserts
   the GDT layout at compile time and stores the base, not the selector.
 
-The self test runs two images. The first checks the kernel's claims from the other
-side of the boundary — the syscall path, `getpid`, a zero `.bss` on a poisoned
-page, a writable data segment, `-ENOSYS`, `-EFAULT`, register preservation and that
-interrupts are still enabled — and exits with its own status for each failure, so a
-break names itself. The second executes `cli`, which is privileged, and must be
-stopped by the CPU with a general protection fault; if the privilege level were not
-really 3 the instruction would succeed and the kernel would see nothing. Each
-assertion was verified by breaking the thing it asserts.
+The test program checks the kernel's claims from the other side of the boundary —
+the syscall path, `getpid`, a zero `.bss` on a poisoned page, a writable data
+segment, `-ENOSYS`, `-EFAULT`, register preservation and that interrupts are still
+enabled — and exits with its own status for each failure, so a break names itself.
+The rogue image executes `cli`, which is privileged, and must be stopped by the CPU
+with a general protection fault; if the privilege level were not really 3 the
+instruction would succeed and the kernel would see nothing.
+
+#### 2.2.3 What the scheduler already does
+
+[`specs/scheduler.md`](../specs/scheduler.md) is the contract. It replaces the
+single fixed window with one address space per process, and the single
+run-to-completion task with preemptive round-robin.
+
+- **An address space is the kernel's own tables with one page directory replaced.**
+  The kernel runs from an identity map and reaches everything else through the
+  direct map, so every address space has to contain the kernel exactly as the
+  kernel's tables do. Copying the top-level entries and then giving the process a
+  private page directory for the user window means the kernel is present and
+  identical in all of them — which is what makes it legal to load `%cr3` anywhere
+  in the kernel, including in the middle of a switch. The alternative, a second set
+  of kernel tables per process, would mean the kernel could only run in the space
+  it happened to be built for.
+- **The virtual addresses of the window do not change between processes.** Two
+  processes both use `0x0040_0000` and reach different physical memory. That is the
+  whole mechanism of isolation, and it is why the loader now takes an address space
+  instead of writing into "the" page tables.
+- **Switching is the return from an interrupt.** Every process that is not running
+  has an interrupt frame sitting on its own kernel stack. The scheduler picks the
+  next one, loads its `%cr3`, and hands that stack pointer to the assembly
+  epilogue, which pops the frame and `iretq`s. A new process starts from a
+  fabricated frame of the same shape, so there is exactly one way back into a
+  process and exactly one layout to get right.
+- **Preemption comes from the tick.** Only the timer vector offers a switch; every
+  other interrupt returns to whatever it interrupted. A program that loops forever
+  therefore loses the CPU, which is the property the whole slice exists for.
+- **Two paths into the kernel, one stack per process.** `TSS.rsp0` and the syscall
+  stub's stack pointer are both set on every switch, because both land on the
+  stack of the process that is running and there is only one place to say so. The
+  arena they come from is one 2 MiB frame divided into 256 KiB slots.
+- **A dead process is reaped only after `%cr3` has moved on.** Freeing the tables
+  the CPU is still using is a use-after-free performed by the hardware, so the
+  scheduler loads the next space first and destroys the old one second.
+- **Three bugs this slice found, all of the same shape.** A physical address used
+  as a pointer: `%cr3` holds one, and `user_pages_present` was dereferencing it
+  directly — correct while every table was a static in the identity-mapped image,
+  a page fault at ring 0 once tables came from the frame allocator. A partial
+  context save: `ofs_sched_leave` restored `%rsp` and left the callee-saved
+  registers holding whatever the last process had put in them, so a local the
+  compiler kept in `%rbx` read back as zero. And a privilege bit: `iretq` refuses a
+  code selector whose RPL says ring 0 while returning to ring 3, with the selector
+  as the error code, before the process has run an instruction.
+
+The self test creates three processes from one image and one from the rogue image,
+runs them, and checks four things a reader cannot check by looking: each process
+reads back its own pid from its own data page after the others have run at the same
+virtual address; the timer preempted them without any of them asking; the rogue was
+killed while the rest finished; and every frame the four held is back in the
+allocator.
 
 ### 2.3 Scheduler
+
+What ships in P1 is above: round-robin, one CPU, no priorities. What P2 adds:
 
 - One runqueue per CPU with work stealing.
 - Classes: `idle`, `normal` (EEVDF-lite), `realtime` (FIFO/RR, reserved for

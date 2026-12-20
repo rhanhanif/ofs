@@ -92,6 +92,18 @@ fn align_up(value: u64, align: u64) -> u64 {
     align_down(value.saturating_add(align - 1), align)
 }
 
+/// Turns a present page-table entry into a pointer to the table it names.
+///
+/// Every table is reached through the direct map. Until processes existed all
+/// tables were statics in the kernel image, where the physical address and the
+/// virtual address are the same number and dereferencing the entry by accident
+/// worked; a table allocated from the frame allocator lives above the identity map,
+/// and the mistake becomes a page fault in ring 0 with a physical address in
+/// `%rdi` that means nothing to a reader.
+fn table_at(entry: u64) -> *mut PageTable {
+    phys_to_virt(entry & ADDR_MASK) as *mut PageTable
+}
+
 fn table_entry(table: *mut PageTable, index: usize) -> *mut u64 {
     // `PageTable` is a single `repr(C)` array, so the table address is also the
     // address of its first entry.
@@ -112,6 +124,10 @@ enum Depth {
 unsafe fn ensure_table(slot: *mut u64, depth: Depth) -> Result<*mut PageTable, MapError> {
     let existing = *slot;
     if existing & PRESENT != 0 {
+        // The static pools are inside the kernel image and identity mapped, and
+        // this function runs during `init` before the direct map exists — so this
+        // one walk uses the identity mapping on purpose. Tables allocated at
+        // runtime are reached with `table_at` instead.
         return Ok((existing & ADDR_MASK) as *mut PageTable);
     }
 
@@ -386,67 +402,6 @@ pub fn map_2m(virt: u64, phys: u64) {
     flush_tlb();
 }
 
-/// Maps one 2 MiB page that ring 3 may use.
-///
-/// The leaf carries `USER`; the intermediate tables always do. Executable and
-/// writable are separate flags because the CPU has no "writable and executable"
-/// user page in this kernel's design: code is executable and read-only, data is
-/// writable and NX.
-pub fn map_user_2m(virt: u64, phys: u64, writable: bool, executable: bool) {
-    let pml4 = (&raw mut PML4) as *mut PageTable;
-    let mut flags = PRESENT | USER | HUGE;
-    if writable {
-        flags |= WRITABLE;
-    }
-    if !executable {
-        flags |= NX;
-    }
-    if map_huge(pml4, virt, phys, flags).is_err() {
-        out_of_tables();
-    }
-    flush_tlb();
-}
-
-/// Clears one user 2 MiB mapping and returns the physical frame it pointed at.
-///
-/// The intermediate tables are left in place: they are static, cheap, and the
-/// next load will want them again. Only the leaf is cleared.
-pub fn unmap_user_2m(virt: u64) -> Option<u64> {
-    let pml4 = (&raw mut PML4) as *mut PageTable;
-    let pml4_index = ((virt >> 39) & 0x1FF) as usize;
-    let pdpt_index = ((virt >> 30) & 0x1FF) as usize;
-    let pd_index = ((virt >> 21) & 0x1FF) as usize;
-
-    // SAFETY: as in `map_huge`, every index is masked to 9 bits. A missing
-    // intermediate table means nothing was mapped, so there is nothing to clear.
-    let cleared = unsafe {
-        let pml4e = *table_entry(pml4, pml4_index);
-        if pml4e & PRESENT == 0 {
-            None
-        } else {
-            let pdpt = (pml4e & ADDR_MASK) as *mut PageTable;
-            let pdpte = *table_entry(pdpt, pdpt_index);
-            if pdpte & PRESENT == 0 {
-                None
-            } else {
-                let pd = (pdpte & ADDR_MASK) as *mut PageTable;
-                let entry = table_entry(pd, pd_index);
-                let leaf = *entry;
-                if leaf & PRESENT == 0 {
-                    None
-                } else {
-                    *entry = 0;
-                    Some(leaf & HUGE_ADDR_MASK)
-                }
-            }
-        }
-    };
-    if cleared.is_some() {
-        flush_tlb();
-    }
-    cleared
-}
-
 /// True when every 2 MiB page covering `[start, end)` is mapped and reachable
 /// from ring 3.
 ///
@@ -457,7 +412,12 @@ pub fn user_pages_present(start: u64, end: u64) -> bool {
     if end <= start {
         return true;
     }
-    let pml4 = (&raw mut PML4) as *mut PageTable;
+    // The address space that is loaded, which is not necessarily the kernel's:
+    // with one table per process, validating a pointer against the kernel's
+    // tables would say "mapped" for a page the running process cannot touch.
+    // `%cr3` holds a physical address; a pointer needs the direct map. With the
+    // kernel's own tables both numbers were the same, which hid the difference.
+    let pml4 = table_at(current_pml4());
     let mut addr = align_down(start, HUGE_PAGE_SIZE);
     while addr < end {
         let pml4_index = ((addr >> 39) & 0x1FF) as usize;
@@ -471,12 +431,12 @@ pub fn user_pages_present(start: u64, end: u64) -> bool {
             if pml4e & (PRESENT | USER) != (PRESENT | USER) {
                 false
             } else {
-                let pdpt = (pml4e & ADDR_MASK) as *mut PageTable;
+                let pdpt = table_at(pml4e);
                 let pdpte = *table_entry(pdpt, pdpt_index);
                 if pdpte & (PRESENT | USER) != (PRESENT | USER) {
                     false
                 } else {
-                    let pd = (pdpte & ADDR_MASK) as *mut PageTable;
+                    let pd = table_at(pdpte);
                     let pde = *table_entry(pd, pd_index);
                     pde & (PRESENT | USER | HUGE) == (PRESENT | USER | HUGE)
                 }
@@ -509,6 +469,75 @@ fn flush_tlb() {
         asm!("mov {}, cr3", out(reg) cr3, options(nostack, preserves_flags));
         asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
     }
+}
+
+// --- Page-table primitives for per-process address spaces -------------------
+//
+// A process's tables are allocated from the frame allocator, so they live above
+// the kernel image and are reached through the direct map, not by their identity.
+// These helpers are the only place outside this module that may read or write a
+// page-table entry, so the bit layout stays in one file.
+//
+// Requirements: `specs/scheduler.md` S1, S2.
+
+/// Flags an entry may carry, as the caller spells them.
+pub const ENTRY_WRITABLE: u64 = WRITABLE;
+pub const ENTRY_USER: u64 = USER;
+/// Present, writable and user: what a pointer to a child table carries.
+pub const ENTRY_TABLE: u64 = PRESENT | WRITABLE | USER;
+
+/// Physical address of the kernel's own top-level table.
+pub fn kernel_pml4() -> u64 {
+    (&raw mut PML4) as u64
+}
+
+/// Reads entry `index` of the table at physical address `table`.
+///
+/// The table may be the kernel's (also identity mapped) or a process's (mapped
+/// only through the direct map), so the direct map is used for both.
+pub fn table_get(table: u64, index: usize) -> u64 {
+    assert!(index < ENTRIES, "page-table index out of range");
+    // SAFETY: the direct map covers every frame the allocator hands out, and the
+    // kernel's own tables are inside it too.
+    unsafe { core::ptr::read_volatile((phys_to_virt(table) as *const u64).add(index)) }
+}
+
+/// Writes entry `index` of the table at physical address `table`.
+pub fn table_set(table: u64, index: usize, value: u64) {
+    assert!(index < ENTRIES, "page-table index out of range");
+    // SAFETY: as `table_get`; the caller owns the table it names.
+    unsafe { core::ptr::write_volatile((phys_to_virt(table) as *mut u64).add(index), value) }
+}
+
+/// Builds a 2 MiB leaf entry for the physical page `phys`.
+pub fn huge_entry(phys: u64, flags: u64) -> u64 {
+    (phys & HUGE_ADDR_MASK) | flags | PRESENT | HUGE
+}
+
+/// Index into the page directory of the 2 MiB page containing `virt`.
+pub const fn pd_index(virt: u64) -> usize {
+    ((virt >> 21) & 0x1FF) as usize
+}
+
+/// Physical address an entry points at, for an entry known to be present.
+pub fn entry_address(entry: u64) -> u64 {
+    entry & ADDR_MASK
+}
+
+/// Loads `cr3`, which switches address space and flushes the TLB.
+///
+/// SAFETY: the caller must pass a table that maps the code, stack and data it is
+/// about to use.
+pub unsafe fn load_cr3(cr3: u64) {
+    asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
+}
+
+/// Physical address of the table the CPU is currently using.
+pub fn current_pml4() -> u64 {
+    let cr3: u64;
+    // SAFETY: reading %cr3 has no side effects.
+    unsafe { asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)) };
+    cr3 & ADDR_MASK
 }
 
 /// Base address of the 2 MiB page containing `address`.

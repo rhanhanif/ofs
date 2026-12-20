@@ -6,12 +6,13 @@
 //! not check that the kernel is ready. Everything the hardware leaves out is done
 //! here, in that order, before a single byte is pushed.
 //!
-//! Requirements: `specs/user-mode.md` U10, U12–U18 and
-//! [`specs/syscall-ofs.md`](../../specs/syscall-ofs.md) §2.
+//! Requirements: `specs/user-mode.md` U10, U12–U18,
+//! `specs/scheduler.md` S6, S7 and [`specs/syscall-ofs.md`](../../specs/syscall-ofs.md) §2.
 
 use core::arch::{asm, global_asm};
 
 use crate::console;
+use crate::sched;
 use crate::user;
 
 // --- MSRs ------------------------------------------------------------------
@@ -37,9 +38,6 @@ const SYS_LOG_WRITE: u64 = 0x0900;
 const EFAULT: i64 = -7;
 const ENOSYS: i64 = -16;
 
-/// The number of the only task this slice has.
-const FIRST_PID: u64 = 1;
-
 /// The registers a syscall sees, in the order the assembly stub stores them.
 #[repr(C)]
 pub struct SyscallArgs {
@@ -55,17 +53,6 @@ pub struct SyscallArgs {
     /// User RFLAGS, as `syscall` saved it.
     pub user_rflags: u64,
 }
-
-/// The stack the syscall path runs on. Its own static, not the one `kmain` uses
-/// and not the one an interrupt from ring 3 lands on: a syscall runs with
-/// interrupts off, but keeping the three separate means the reasoning does not
-/// depend on that.
-const SYSCALL_STACK_SIZE: usize = 16 * 1024;
-
-#[repr(C, align(16))]
-struct SyscallStack([u8; SYSCALL_STACK_SIZE]);
-
-static mut SYSCALL_STACK: SyscallStack = SyscallStack([0; SYSCALL_STACK_SIZE]);
 
 global_asm!(
     r#"
@@ -140,6 +127,18 @@ extern "C" {
     fn ofs_syscall_set_stack(top: u64);
 }
 
+/// Points the syscall path at `top`, the running process's kernel stack.
+///
+/// Called on every context switch, for the same reason `TSS.rsp0` is: the stub has
+/// to land on the stack of the process that made the call, and there is only one
+/// `%rsp` slot to say so.
+pub fn set_kernel_stack(top: u64) {
+    // SAFETY: single-threaded; the scheduler calls this with interrupts off.
+    unsafe {
+        ofs_syscall_set_stack(top);
+    }
+}
+
 fn wrmsr(msr: u32, value: u64) {
     // SAFETY: the three MSRs written here exist on every x86_64 that supports
     // SYSCALL, which the CPUID check below proves.
@@ -194,13 +193,10 @@ pub fn init() {
         crate::panic::panic_now("this CPU has no SYSCALL/SYSRET in 64-bit mode");
     }
 
-    // One byte below the top of the static, so the first push has somewhere to go.
-    // SAFETY: single-threaded bring-up, before ring 3 exists; the address of a
-    // static this module owns.
-    unsafe {
-        let top = (&raw mut SYSCALL_STACK.0 as *mut u8).add(SYSCALL_STACK_SIZE) as u64;
-        ofs_syscall_set_stack(top);
-    }
+    // The stack itself is per process and installed by the scheduler on every
+    // switch. It is left at zero here on purpose: the only way to reach the stub
+    // is a `syscall` from ring 3, and nothing runs at ring 3 until the scheduler
+    // has prepared a process and pointed it at that process's stack.
 
     // EFER.SCE turns the instruction on at all.
     let efer = rdmsr(EFER);
@@ -277,6 +273,12 @@ fn log_write(level: u32, message: u64, length: u64) -> u64 {
     // One level for now: everything a program logs is shown. Levels exist in the
     // ABI so that a future logger can filter without changing the call.
     let _ = level;
+    // The pid comes from the kernel, not from the message: a program that says
+    // which process it is would be believed only if it were right, and the point
+    // of the prefix is that it cannot be wrong.
+    console::print("[ofs-user pid ");
+    console::print_dec(sched::current_pid());
+    console::print("] ");
     console::print_bytes(bytes);
     length
 }
@@ -300,12 +302,12 @@ pub extern "C" fn ofs_syscall_dispatch(args: *const SyscallArgs) -> u64 {
         console::print("[ofs-kernel] user: syscall return rip ");
         console::print_hex(args.user_rip);
         console::println(" is outside the user window");
-        user::exit(user::FAULT_STATUS | 0x100);
+        sched::exit_current(0x100, true);
     }
 
     match args.number {
-        SYS_PROC_EXIT => user::exit(args.a1),
-        SYS_PROC_GETPID => FIRST_PID,
+        SYS_PROC_EXIT => sched::exit_current(args.a1, false),
+        SYS_PROC_GETPID => sched::current_pid(),
         SYS_LOG_WRITE => log_write(args.a1 as u32, args.a2, args.a3),
         _ => ENOSYS as u64,
     }

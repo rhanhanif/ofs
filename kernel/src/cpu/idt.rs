@@ -3,10 +3,14 @@
 //! Every vector from 0 to 31 gets a stub in assembly that normalises the stack
 //! (the CPU pushes an error code for some faults but not others), saves the
 //! general purpose registers, and calls into Rust. The Rust side prints a full
-//! register dump and either recovers from a deliberately probes fault or panics.
+//! register dump and either recovers from a deliberately probed fault or panics.
 //!
-//! Interrupts from external devices are not enabled yet: the PIC is left masked
-//! and `RFLAGS.IF` stays clear, so any arrival would be a bug we will see in P1.
+//! The same stub serves the APIC's vectors in `0x40..0x4F`. One of those is the
+//! timer, and the timer is where the scheduler gets its turn: the dispatcher
+//! returns the stack to resume on rather than returning to it directly, so a
+//! scheduling decision can hand the `iretq` below a different process's frame.
+//! That is `stack pointer` arithmetic and nothing else — a switch costs the same
+//! as the return from any other interrupt.
 
 use core::arch::{asm, global_asm};
 
@@ -43,6 +47,50 @@ pub struct InterruptFrame {
     pub rflags: u64,
     pub rsp: u64,
     pub ss: u64,
+}
+
+impl InterruptFrame {
+    /// The frame a process starts with.
+    ///
+    /// A new process is not entered by a special path: its kernel stack is given a
+    /// frame that looks exactly like one an interrupt would have built, so the
+    /// first entry to ring 3 returns through the same code as every later switch
+    /// (`specs/scheduler.md` S17). Getting the layout wrong here shows up as a
+    /// triple fault, which is why it is written as a constructor next to the
+    /// struct instead of being poked at from the scheduler.
+    pub fn user_entry(entry: u64, stack_top: u64, code: u16, data: u16) -> Self {
+        Self {
+            r15: 0,
+            r14: 0,
+            r13: 0,
+            r12: 0,
+            r11: 0,
+            r10: 0,
+            r9: 0,
+            r8: 0,
+            rdi: 0,
+            rsi: 0,
+            rbp: 0,
+            rbx: 0,
+            rdx: 0,
+            rcx: 0,
+            rax: 0,
+            vector: 0,
+            error: 0,
+            rip: entry,
+            // The low two bits of a code selector are the privilege level, and
+            // `iretq` refuses a segment that claims ring 0 while returning to ring
+            // 3: it raises a general protection fault with the selector as the
+            // error code, in the kernel, before the process has run an
+            // instruction.
+            cs: (code | 3) as u64,
+            // IF, so the timer can preempt the program, plus the reserved bit 1
+            // that is always set and cannot be cleared.
+            rflags: 0x202,
+            rsp: stack_top,
+            ss: (data | 3) as u64,
+        }
+    }
 }
 
 global_asm!(
@@ -154,16 +202,19 @@ isr_common:
     push r14
     push r15
 
-    /* The frame pointer is kept in a static because the call needs a 16-byte
-       aligned stack and every register is already saved on the frame. */
+    /* The dispatcher returns the stack to resume on. It is the same frame almost
+       always; a scheduling decision returns a different one, and then the iretq
+       below resumes another process instead. */
     mov rdi, rsp
-    lea rax, [rip + OFS_DISPATCH_RSP]
-    mov [rax], rdi
     and rsp, -16
     call ofs_exception_dispatch
-    lea rax, [rip + OFS_DISPATCH_RSP]
-    mov rsp, [rax]
+    mov rsp, rax
 
+    /* Every path into a process ends here: a new process's first frame, a
+       preempted one, and a resumed one. `ofs_resume_frame` jumps to this label
+       with %rsp already pointing at a frame. */
+    .global ofs_isr_return
+ofs_isr_return:
     pop r15
     pop r14
     pop r13
@@ -198,9 +249,6 @@ ofs_breakpoint_probe:
     ret
 "#
 );
-
-#[no_mangle]
-pub static mut OFS_DISPATCH_RSP: u64 = 0;
 
 extern "C" {
     fn isr0();
@@ -386,9 +434,14 @@ fn vector_name(vector: u64) -> &'static str {
     }
 }
 
-/// Reports a fault that came from ring 3 and ends the task.
+/// Reports a fault that came from ring 3 and ends that process.
+///
+/// The pid is part of the report on purpose: with several processes running, a
+/// fault line that does not say which one died is a line a reader cannot act on.
 fn user_fault(frame: &InterruptFrame) -> ! {
-    console::print("[ofs-kernel] user: ring 3 fault caught: vector ");
+    console::print("[ofs-kernel] sched: pid ");
+    console::print_dec(crate::sched::current_pid());
+    console::print(" faulted, vector ");
     console::print_dec(frame.vector);
     console::print(" (");
     console::print(vector_name(frame.vector));
@@ -401,7 +454,7 @@ fn user_fault(frame: &InterruptFrame) -> ! {
         console::print_hex(read_cr2());
     }
     console::println("");
-    crate::user::fault(frame.vector)
+    crate::sched::fault_current(frame.vector)
 }
 
 /// Faulting address of a deliberate probe that the handler should skip over.
@@ -440,11 +493,15 @@ fn read_cr2() -> u64 {
 }
 
 /// Called from `isr_common` with a pointer to the saved frame.
+///
+/// Returns the stack the stub must resume on, which is `frame` itself unless a
+/// scheduling decision replaced the process.
 #[no_mangle]
-pub extern "C" fn ofs_exception_dispatch(frame: *mut InterruptFrame) {
+pub extern "C" fn ofs_exception_dispatch(frame: *mut InterruptFrame) -> u64 {
     // SAFETY: the stub built this frame on the current stack and passed its
     // address directly.
     let f = unsafe { &mut *frame };
+    let here = frame as u64;
 
     // Hardware interrupts share the frame layout and the return path with the
     // exceptions, but not the handling: they are expected, frequent, and must not
@@ -453,7 +510,17 @@ pub extern "C" fn ofs_exception_dispatch(frame: *mut InterruptFrame) {
         && f.vector < (irq::IRQ_BASE as usize + irq::IRQ_SLOTS) as u64
     {
         irq::ofs_irq_dispatch(f.vector);
-        return;
+
+        // The tick is where the scheduler gets its turn: a program that never
+        // asks for anything still loses the CPU (`specs/scheduler.md` S9). Only
+        // the timer vector is offered a switch; every other interrupt returns to
+        // whatever it interrupted.
+        if f.vector == irq::TIMER_VECTOR as u64 {
+            if let Some(next) = crate::sched::on_tick(here) {
+                return next;
+            }
+        }
+        return here;
     }
 
     // A fault taken while ring 3 was running is the task's problem, not the
@@ -500,7 +567,7 @@ pub extern "C" fn ofs_exception_dispatch(frame: *mut InterruptFrame) {
     // what makes the self test able to carry on.
     if f.vector == 3 {
         console::println("[ofs-kernel] resuming after breakpoint");
-        return;
+        return here;
     }
 
     // SAFETY: single-threaded bring-up.
@@ -510,7 +577,7 @@ pub extern "C" fn ofs_exception_dispatch(frame: *mut InterruptFrame) {
         console::print_dec(recover_len);
         console::println(" bytes past the faulting instruction");
         f.rip = f.rip.wrapping_add(recover_len);
-        return;
+        return here;
     }
 
     crate::panic::panic_with_frame("unhandled cpu exception", f);

@@ -23,6 +23,7 @@ document changes first.
 | [`interrupts.md`](interrupts.md) | PIC/APIC setup, ACPI MADT discovery, timer and tick rules | draft |
 | [`heap.md`](heap.md) | Kernel heap window, block format, alignment and coalescing rules | draft |
 | [`user-mode.md`](user-mode.md) | Ring 3 entry and exit, ELF64 loading, the syscall entry path | draft |
+| [`scheduler.md`](scheduler.md) | Per-process address spaces, kernel stacks, preemptive round-robin | draft |
 | [`syscall-ofs.md`](syscall-ofs.md) | Native syscall numbering and conventions | draft |
 | [`linux-abi.md`](linux-abi.md) | Linux syscall coverage, personality rules, vDSO | draft |
 | [`pkg-ofs.md`](pkg-ofs.md) | `.ofs` package container, manifest, signatures | draft |

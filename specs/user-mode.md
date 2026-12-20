@@ -1,6 +1,9 @@
 # User mode
 
-Status: normative for phase P1.
+Status: normative for phase P1. The transition and the syscall path are still the
+contract; the single fixed window and the one-task-at-a-time model are superseded by
+[`scheduler.md`](scheduler.md), which gives every process its own window at the same
+addresses and its own kernel stack.
 
 ## 1. Scope
 

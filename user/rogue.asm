@@ -32,6 +32,6 @@ _start:
 
 section .rodata
 banner:
-    db "[ofs-user] attempting a privileged instruction"
+    db "attempting a privileged instruction"
     db 0x0A
 banner_len equ $ - banner

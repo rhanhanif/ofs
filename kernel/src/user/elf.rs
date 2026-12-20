@@ -5,9 +5,14 @@
 //! is checked before it is used, because the image is data, and data that decides
 //! where memory is written is the thing an attacker would choose.
 //!
-//! Requirements: `specs/user-mode.md` U4–U8.
+//! Requirements: `specs/user-mode.md` U4–U8, `specs/scheduler.md` S3, S4.
+//!
+//! The loader writes into an [`AddressSpace`], never into "the" page tables: with
+//! one space per process there is no single place where a segment belongs, and a
+//! loader that assumed there was would hand two processes the same memory.
 
 use crate::console;
+use crate::mem::address_space::AddressSpace;
 use crate::mem::frame;
 use crate::mem::paging;
 use crate::user;
@@ -97,30 +102,12 @@ fn u64_at(bytes: &[u8], offset: usize) -> Option<u64> {
 }
 
 /// What the loader produced.
+///
+/// The frames belong to the address space it was given, which frees them when the
+/// process is destroyed; the loader does not hold them.
 pub struct Loaded {
     pub entry: u64,
     pub segments: u64,
-    /// Physical frames backing the mapped pages, by window slot, so the caller can
-    /// give them back when the task ends. `None` for a page the image did not use.
-    frames: [Option<u64>; 2],
-}
-
-impl Loaded {
-    /// Unmaps the image's pages and returns their frames to the allocator.
-    ///
-    /// A task that has ended owns nothing. Without this, every run of the test
-    /// would leave two 2 MiB frames mapped and unreachable, and the machine would
-    /// run out of memory during bring-up for no reason a reader could see.
-    pub fn unload(&self) {
-        for (slot, base) in [user::CODE_BASE, user::DATA_BASE].into_iter().enumerate() {
-            if self.frames[slot].is_none() {
-                continue;
-            }
-            if let Some(frame) = paging::unmap_user_2m(base) {
-                frame::free_huge(frame);
-            }
-        }
-    }
 }
 
 /// Loads `image` into the user window and returns where to enter it.
@@ -128,7 +115,12 @@ impl Loaded {
 /// `poison` exists for one test: when set, each physical page is filled with 0xAA
 /// before the loader writes the segments into it. A `.bss` that reads as zero
 /// afterwards was zeroed by the loader rather than by luck.
-pub fn load(image: &[u8], poison: bool) -> Result<Loaded, LoadError> {
+pub fn load(
+    image: &[u8],
+    space: &mut AddressSpace,
+    pid: u64,
+    poison: bool,
+) -> Result<Loaded, LoadError> {
     if image.len() < EI_NIDENT + 64 {
         return Err(LoadError::Truncated);
     }
@@ -257,16 +249,10 @@ pub fn load(image: &[u8], poison: bool) -> Result<Loaded, LoadError> {
             continue;
         }
         let Some(frame) = frame::alloc_huge() else {
-            // Give back the pages already mapped: a rejected image must not leave
-            // memory mapped to nothing.
-            for (mapped_slot, mapped) in physical.iter().copied().enumerate() {
-                if mapped == 0 {
-                    continue;
-                }
-                let window = [user::CODE_BASE, user::DATA_BASE][mapped_slot];
-                paging::unmap_user_2m(window);
-                frame::free_huge(mapped);
-            }
+            // Nothing is freed here on purpose. Every frame allocated so far is
+            // already recorded in the address space, which frees the lot when the
+            // caller destroys it after this error. Freeing them twice, once here
+            // and once there, is a double free the allocator treats as a panic.
             return Err(LoadError::OutOfMemory);
         };
         let virtual_address = paging::phys_to_virt(frame);
@@ -285,10 +271,12 @@ pub fn load(image: &[u8], poison: bool) -> Result<Loaded, LoadError> {
             core::ptr::write_bytes(virtual_address as *mut u8, fill, frame::HUGE_PAGE_SIZE as usize);
         }
 
-        paging::map_user_2m(base, frame, writable, executable);
+        space.map_window(slot, frame, writable, executable);
         physical[slot] = frame;
 
-        console::print("[ofs-kernel] user: page ");
+        console::print("[ofs-kernel] sched: pid ");
+        console::print_dec(pid);
+        console::print(": page ");
         console::print_hex(base);
         console::print(" -> ");
         console::print_hex(frame);
@@ -336,16 +324,5 @@ pub fn load(image: &[u8], poison: bool) -> Result<Loaded, LoadError> {
         }
     }
 
-    let mut frames = [None; 2];
-    for (slot, physical) in physical.iter().copied().enumerate() {
-        if physical != 0 {
-            frames[slot] = Some(physical);
-        }
-    }
-
-    Ok(Loaded {
-        entry,
-        segments,
-        frames,
-    })
+    Ok(Loaded { entry, segments })
 }

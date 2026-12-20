@@ -40,6 +40,7 @@ mod cpu;
 mod font;
 mod mem;
 mod panic;
+mod sched;
 mod serial;
 mod syscall;
 mod time;
@@ -319,8 +320,8 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     mem::heap::init();
     mem::heap::self_test();
 
-    // --- 8. user mode -----------------------------------------------------
-    user::self_test();
+    // --- 8. processes and the scheduler -----------------------------------
+    sched::self_test();
 
     // --- 9. the screen really has text on it ------------------------------
     let ink = console::self_test();
