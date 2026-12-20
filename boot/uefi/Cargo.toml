@@ -1,0 +1,16 @@
+[package]
+name = "ofs-boot-uefi"
+version = "0.1.0"
+edition = "2021"
+description = "OFS UEFI bootloader"
+
+[[bin]]
+name = "bootx64"
+path = "src/main.rs"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

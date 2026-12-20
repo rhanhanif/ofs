@@ -4,7 +4,7 @@ docs/id/
 # Build output
 /build/
 /out/
-/target/
+target/
 *.iso
 *.img
 *.o
