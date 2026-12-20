@@ -127,6 +127,27 @@ check_kernel() {
     check_marker "$log" "[ofs-kernel] sched: 1 fork(s), 1 block(s)" || fail=1
     check_marker "$log" "[ofs-kernel] sched: fork and wait self test passed" || fail=1
 
+    # --- exec: replacing a process's image ---------------------------------
+    # specs/exec.md §5 maps each marker to the requirement it proves.
+    # E1/E4: the child became a different image in a different address space.
+    check_marker "$log" "[ofs-kernel] sched: pid 8 exec /exec-child: entry 0x" || fail=1
+    # E8/E9/E14: the argument block is on the new stack with what the parent passed.
+    check_marker "$log" "[ofs-kernel] sched: pid 8 exec: stack 0x" || fail=1
+    check_marker "$log" ", argc 4, envc 1" || fail=1
+    # E7/E14: the new image's own view of the call.
+    check_marker "$log" "[ofs-user pid 8] exec was given the arguments" || fail=1
+    # E4: the address the previous image wrote is zero in the new one.
+    check_marker "$log" "[ofs-user pid 8] the image before exec is gone" || fail=1
+    # E7: no general purpose register survived.
+    check_marker "$log" "[ofs-user pid 8] the registers before exec are gone" || fail=1
+    # E2/E3: same pid on both sides of the change.
+    check_marker "$log" "[ofs-user pid 8] exec kept my pid" || fail=1
+    # E1/E12: a refused exec left the caller alone, and said why.
+    check_marker "$log" "[ofs-user pid 7] a failed exec left this program alone" || fail=1
+    check_marker "$log" "[ofs-kernel] sched: 1 exec(s), 2 attempted" || fail=1
+    check_marker "$log" "[ofs-kernel] sched: pid 8 exited with status 66" || fail=1
+    check_marker "$log" "[ofs-kernel] sched: exec self test passed" || fail=1
+
     check_marker "$log" "[ofs-kernel] P1 slice complete" || fail=1
 
     if grep -qF -- "[ofs-kernel] PANIC" "$log"; then

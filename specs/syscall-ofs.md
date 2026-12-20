@@ -163,7 +163,8 @@ conventions (`errno`, `NTSTATUS`, Java exceptions).
 ### 7.1 `proc_fork` and `proc_wait`
 
 Both are implemented in [`process-lifecycle.md`](process-lifecycle.md), which is
-normative for their memory, blocking and status rules. In ABI terms:
+normative for their memory, blocking and status rules. `proc_exec` is
+[`exec.md`](exec.md). In ABI terms:
 
 - `proc_fork` returns the child's pid in the parent and `0` in the child, or a
   negative error. It does not return an error in the child, because the child only
@@ -177,6 +178,22 @@ normative for their memory, blocking and status rules. In ABI terms:
   stack and its own user stack pointer; nothing about the block is visible to the
   caller except that time passed.
 
+### 7.2 `proc_exec`
+
+`proc_exec(path, argv, envp)` replaces the caller's image and does not return on
+success ([`exec.md`](exec.md) is normative for the memory, register and argument
+rules). In ABI terms:
+
+- On entry to the new image `%rdi` is not used and `%rsp` points at the argument
+  block, so an `_start` written for Linux reads it unchanged; every register is
+  zero.
+- The call returns only a negative error: `ENOENT` for a name no image has,
+  `EFAULT` for a pointer the caller cannot read, `EINVAL` for an argument list
+  this slice cannot copy (more than 8 entries, or a string longer than 63 bytes),
+  and `ENOMEM` when the new image cannot be loaded.
+- The pid, the parent and the process-table slot survive; the kernel stack does
+  too, and is empty when the new image starts.
+
 ## 8. Compliance tests
 
 | ID | Test |
@@ -187,3 +204,4 @@ normative for their memory, blocking and status rules. In ABI terms:
 | `[syscall/7.1]` | unmapped pointer yields `EFAULT`, process survives |
 | `[syscall/7.3]` | `proc_wait` blocks on a live child, is resumed when it ends, and returns `ECHILD` for a pid that is not its child |
 | `[syscall/7.4]` | negative tests for all capability-gated calls |
+| `[syscall/7.2]` | `proc_exec` never returns on success; `ENOENT` for an unknown name, `EFAULT` for an unreadable pointer, `EINVAL` past the argument limits |

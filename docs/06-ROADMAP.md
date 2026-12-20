@@ -71,8 +71,9 @@ PS/2, serial and framebuffer console.
 | Preemptive round-robin, one address space + kernel stack per process | done |
 | Kernel in the top 2 GiB, boot stub relocation, no identity map | done |
 | `fork` (eager copy), `wait`, zombie retention, blocking inside a syscall | done |
-| `exec`, threads | not started |
-| Native syscall table beyond the five above | not started |
+| `exec`: new address space, Linux argument block, pid and slot preserved | done |
+| Threads | not started |
+| Native syscall table beyond the six above | not started |
 | TSC/HPET timebase, tickless idle | not started |
 
 **Acceptance:** `fork`/`exec`/`wait`/`pipe` suite passes; shell provides `ls`,

@@ -421,6 +421,58 @@ child's stack page is a copy at the *same address*, so the wrong value is still 
 valid stack in the parent. The child now moves 2 KiB down the stack after the fork,
 and only then does the parent have something that can disagree.
 
+#### 2.2.6 exec, and the order in which things are destroyed
+
+[`specs/exec.md`](../specs/exec.md) is the contract. `fork` copies a running
+program and `wait` collects it; neither lets a process become a *different*
+program, so a system with only those two can never start one. `proc_exec` is the
+third call of the triad and the only syscall that does not return on success: a
+caller that sees a return value has been told the image is unchanged.
+
+- **What survives is identity, not memory.** The pid, the parent, the table slot
+  and the kernel stack stay; the address space, the window, every register and the
+  old image go. A child that execs is still collectable by its parent, because it is
+  still the same child.
+- **The arguments are read while they are still the caller's.** A path
+  (`/exec-child`) names an image compiled into the kernel — the D12 bootstrap
+  exemption, replaced by the VFS in P2 without changing the ABI — and `argv`/`envp`
+  are copied into kernel buffers before anything is allocated. Reading them after
+  the switch would read the *new* space's zeroed stack: a valid pointer to an empty
+  string, which is the kind of bug that produces a program that runs with no
+  arguments instead of a crash.
+- **New space loaded, old space destroyed, never the other way round.** `%cr3` has
+  to stop pointing at the old tables before they are freed, or the kernel frees the
+  memory it is standing on. The new space is built, loaded and activated first; only
+  then is the old one returned.
+- **The entry frame is built in a static, not on the kernel stack.** Every other
+  entry frame lives at the top of the process's kernel stack, and the process that
+  is calling `exec` is *using* that stack: the syscall that got here is running on
+  it. Writing 176 bytes over the frame that the current call is standing on and then
+  returning into code whose locals may have been in that range is a self-inflicted
+  overwrite, so the frame is assembled elsewhere and handed to the same
+  `ofs_isr_return` path.
+- **The argument block is Linux's**, so a Linux-ABI `_start` reads it unchanged:
+  `argc`, the argument pointers, a null, the environment pointers, a null, then the
+  strings, with `%rsp` 16-byte aligned above `argc` and at least 4 KiB of stack below
+  it. The pid is passed as an argument string, because a register does not survive
+  `exec` by design and neither does the page a global would live on.
+
+The self test forks, has the child read its own pid into the argument list and call
+`exec`, and then checks from inside the new image that the arguments arrived, that
+the pid is unchanged, that the marker the previous image wrote now reads zero, and
+that the register the previous image set is zero. The parent then asks for an image
+that does not exist, requires `-ENOENT`, and checks it is still itself. The kernel
+asserts what a program cannot: exactly one image was replaced, two calls were
+attempted, and the frame count is back where it started.
+
+Two of the deliberate breaks were rejected before they were recorded. Breaking
+"`exec` never returns" by returning after the address space had already been
+switched left the process resuming at its old `%rip` inside the *new* image, which
+happened to be executable code: the test passed on one run and failed on another.
+And breaking the argument copy by emptying the *path* failed with `ENOENT` before
+the arguments were read at all — the right answer for the wrong reason. Both breaks
+were rewritten until the failure was the one the requirement describes.
+
 ### 2.3 Scheduler
 
 What ships in P1 is above: round-robin, one CPU, no priorities. What P2 adds:

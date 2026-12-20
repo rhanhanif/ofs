@@ -50,6 +50,38 @@ pub struct InterruptFrame {
 }
 
 impl InterruptFrame {
+    /// An all-zero frame.
+    ///
+    /// Only useful as storage: `exec` has to build its entry frame somewhere that
+    /// is not the kernel stack it is currently running on, and a `static` needs a
+    /// constant initialiser. Written this way -- every field named -- so that adding
+    /// a field to the struct fails to compile here instead of silently leaving a
+    /// word of the frame uninitialised.
+    pub const ZERO: Self = Self {
+        r15: 0,
+        r14: 0,
+        r13: 0,
+        r12: 0,
+        r11: 0,
+        r10: 0,
+        r9: 0,
+        r8: 0,
+        rdi: 0,
+        rsi: 0,
+        rbp: 0,
+        rbx: 0,
+        rdx: 0,
+        rcx: 0,
+        rax: 0,
+        vector: 0,
+        error: 0,
+        rip: 0,
+        cs: 0,
+        rflags: 0,
+        rsp: 0,
+        ss: 0,
+    };
+
     /// The frame a process starts with.
     ///
     /// A new process is not entered by a special path: its kernel stack is given a

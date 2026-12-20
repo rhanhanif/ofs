@@ -10,9 +10,9 @@ adds `proc_fork` and `proc_wait` to the core table, and with them the first way 
 process can stop running without ending: it can give up the CPU and be resumed
 later, inside the same syscall.
 
-Out of scope: `exec`, threads, priorities, signals, resource limits, file
-descriptors, copy-on-write, and waiting for anything other than a child process.
-`proc_exec` keeps its number and still returns `-ENOSYS`.
+Out of scope: threads, priorities, signals, resource limits, file descriptors,
+copy-on-write, and waiting for anything other than a child process. Replacing a
+process's image is [`exec.md`](exec.md).
 
 ## 2. Why this exists
 
@@ -211,7 +211,8 @@ stack is.
 - No copy-on-write. A fork copies the whole window, so the cost is 6 MiB per
   fork instead of a page-table copy. COW is P1 work of its own and needs a fault
   handler that can tell a COW fault from a bad pointer.
-- No `exec`, so a forked child runs the same image as its parent.
+- No `exec` here, so a forked child runs the same image as its parent until it
+  calls `proc_exec` ([`exec.md`](exec.md)).
 - One child at a time can be waited for by pid; there is no `wait4` with options
   beyond `flags == 0`.
 - A blocked process holds its kernel stack from the arena for as long as it

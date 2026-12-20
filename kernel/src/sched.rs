@@ -41,6 +41,8 @@ const KERNEL_STACK_SIZE: u64 = 256 * 1024;
 
 /// `-ENOMEM` (`specs/syscall-ofs.md` §6), as the value `%rax` has to carry.
 const ENOMEM: u64 = -5i64 as u64;
+/// `-EINVAL` (`specs/syscall-ofs.md` §6): an argument list this slice cannot copy.
+const EINVAL: u64 = -11i64 as u64;
 
 /// How a process is entered. A process that was preempted or has never run has an
 /// interrupt frame; a process that blocked inside a syscall has a kernel
@@ -146,6 +148,22 @@ static mut SWITCHES: u64 = 0;
 static mut BLOCKS: u64 = 0;
 /// Forks that produced a child.
 static mut FORKS: u64 = 0;
+/// Execs that replaced an image, and `proc_exec` calls that were made at all.
+///
+/// The attempt is counted where the call enters the kernel, not where the image
+/// would be replaced: most of the ways `exec` fails -- an unknown name, an
+/// unreadable argument, too many of them -- are decided before the scheduler is
+/// reached, and a counter that only saw the failures past that point would report a
+/// call that never happened.
+static mut EXECS: u64 = 0;
+static mut EXEC_ATTEMPTS: u64 = 0;
+
+/// The frame `exec` enters a new image through.
+///
+/// Not on the process's own kernel stack, where every other entry frame lives: the
+/// caller *is* that process, and the top of its kernel stack is the frame the
+/// syscall that reached `exec` is still running on (`specs/exec.md` E10).
+static mut EXEC_FRAME: InterruptFrame = InterruptFrame::ZERO;
 
 static mut OUTCOMES: [Outcome; MAX_PROCESSES] = [
     Outcome { pid: 0, value: 0, faulted: false },
@@ -308,6 +326,8 @@ pub fn init() {
         SWITCHES = 0;
         BLOCKS = 0;
         FORKS = 0;
+        EXECS = 0;
+        EXEC_ATTEMPTS = 0;
         CURRENT = 0;
         RUNNING = false;
     }
@@ -783,6 +803,228 @@ pub fn block_on(wait_pid: u64) {
     }
 }
 
+/// How much room the argument block must leave below it, so a program that is
+/// handed arguments still has a stack to use (`specs/exec.md` E9).
+const EXEC_STACK_HEADROOM: u64 = 4096;
+
+/// Writes one string into the new stack page, below `top`, and records its address.
+///
+/// SAFETY: `stack_phys` is the frame mapped at `user::STACK_BASE`, `*top` is inside
+/// the window, and `addresses` is long enough for `strings`.
+unsafe fn place_string(
+    stack_phys: u64,
+    top: &mut u64,
+    text: &[u8],
+    addresses: &mut [u64],
+    index: usize,
+) -> bool {
+    let size = text.len() as u64 + 1;
+    if *top < user::STACK_BASE + size + EXEC_STACK_HEADROOM {
+        return false;
+    }
+    *top -= size;
+    let destination = (stack_phys + (*top - user::STACK_BASE)) as *mut u8;
+    core::ptr::copy_nonoverlapping(text.as_ptr(), destination, text.len());
+    // The terminator is part of what the kernel promises, so it is written rather
+    // than left to the zeroed frame.
+    *destination.add(text.len()) = 0;
+    addresses[index] = *top;
+    true
+}
+
+/// Writes one 8-byte word of the argument block.
+///
+/// SAFETY: `address` is inside the stack window and 8-byte aligned.
+unsafe fn write_word(stack_phys: u64, address: u64, value: u64) {
+    let destination = (stack_phys + (address - user::STACK_BASE)) as *mut u64;
+    core::ptr::write(destination, value);
+}
+
+/// `proc_exec`: replaces the running process's image and never returns.
+///
+/// The order here is the whole slice. The arguments have already been copied out of
+/// the caller's memory by the syscall layer, because after the switch there is no
+/// such memory to read (`specs/exec.md` E6). What remains is: build a new space,
+/// load into it, lay out the argument block on its stack, build the entry frame,
+/// **then** load the new space, **then** free the old one — never the other way
+/// round, or the kernel frees the tables `%cr3` still points at (`E5`).
+///
+/// Returns only on failure, which is why the return value is a `u64` and every
+/// success path ends in `ofs_resume_frame`.
+pub fn exec_current(
+    name: &[u8],
+    image: &'static [u8],
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+) -> u64 {
+    // Reaching this line at all means the image was not replaced; the attempt was
+    // already counted by the syscall layer.
+    exec_replace(name, image, argv, envp)
+}
+
+/// Counts a `proc_exec` call, successful or not.
+///
+/// Called by the syscall layer before it looks at anything, so the number a log
+/// reader compares against the success count is every call a program made.
+pub fn note_exec_attempt() {
+    // SAFETY: single-threaded.
+    unsafe { EXEC_ATTEMPTS += 1 };
+}
+
+/// The body of [`exec_current`].
+fn exec_replace(
+    name: &[u8],
+    image: &'static [u8],
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+) -> u64 {
+    // SAFETY: single-threaded, and the caller runs with interrupts off.
+    unsafe {
+        let current = CURRENT;
+        let pid = match (*process(current)).pid {
+            0 => panic::panic_now("exec from a process that is not running"),
+            pid => pid,
+        };
+
+        let Some(mut space) = AddressSpace::new() else {
+            return ENOMEM;
+        };
+        let loaded = match user::elf::load(image, &mut space, pid, false) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                console::print("[ofs-kernel] sched: cannot exec pid ");
+                console::print_dec(pid);
+                console::print(": ");
+                console::println(error.message());
+                space.destroy();
+                // An image compiled into the kernel was validated at build time, so
+                // a structural failure is a bug in the kernel, not in the program
+                // that asked for the image. Running out of frames is the one
+                // failure that is about the machine, and it is reportable.
+                return match error {
+                    crate::user::elf::LoadError::OutOfMemory => ENOMEM,
+                    _ => panic::panic_now("an image compiled into the kernel did not load"),
+                };
+            }
+        };
+
+        let Some(stack) = frame::alloc_huge_zeroed() else {
+            space.destroy();
+            return ENOMEM;
+        };
+        space.map_window(2, stack, true, false);
+        let stack_phys = paging::phys_to_virt(stack);
+
+        // --- the argument block --------------------------------------------
+        //
+        // Strings at the top of the stack, then the pointer arrays that address
+        // them, then `%rsp`. Linux's layout, so a Linux-ABI `_start` reads it
+        // without a translation layer (`E8`).
+        let mut top = user::STACK_TOP;
+        let mut argument_addresses = [0u64; user::MAX_EXEC_ARGS];
+        let mut environment_addresses = [0u64; user::MAX_EXEC_ARGS];
+
+        for (index, text) in envp.iter().enumerate() {
+            if !place_string(stack_phys, &mut top, text, &mut environment_addresses, index) {
+                space.destroy();
+                return EINVAL;
+            }
+        }
+        for (index, text) in argv.iter().enumerate() {
+            if !place_string(stack_phys, &mut top, text, &mut argument_addresses, index) {
+                space.destroy();
+                return EINVAL;
+            }
+        }
+
+        let words = 1 + argv.len() as u64 + 1 + envp.len() as u64 + 1;
+        let block = top.checked_sub(words * 8);
+        let rsp = match block {
+            Some(block) => block & !0xF,
+            None => {
+                space.destroy();
+                return EINVAL;
+            }
+        };
+        if rsp < user::STACK_BASE + EXEC_STACK_HEADROOM {
+            space.destroy();
+            return EINVAL;
+        }
+
+        let mut at = rsp;
+        write_word(stack_phys, at, argv.len() as u64);
+        at += 8;
+        for index in 0..argv.len() {
+            write_word(stack_phys, at, argument_addresses[index]);
+            at += 8;
+        }
+        write_word(stack_phys, at, 0);
+        at += 8;
+        for index in 0..envp.len() {
+            write_word(stack_phys, at, environment_addresses[index]);
+            at += 8;
+        }
+        write_word(stack_phys, at, 0);
+
+        // --- the entry frame ------------------------------------------------
+        //
+        // The same constructor the kernel uses for a process it creates: zeroed
+        // registers, `%rip` at the entry point, `%rsp` at the argument block. No
+        // value the old program held survives (`E7`).
+        //
+        // It is built in a static rather than on this process's kernel stack, where
+        // every other entry frame lives. The caller *is* that process, so the top
+        // of that stack is the frame the syscall that got us here is running on:
+        // writing 176 bytes over it and then returning into code whose locals may
+        // have been in that range is a self-inflicted overwrite. One static is
+        // enough because one CPU can only have one process inside `exec`, and the
+        // frame is dead the moment `iretq` has popped it.
+        let frame_address = (&raw mut EXEC_FRAME) as u64;
+        let entry = InterruptFrame::user_entry(loaded.entry, rsp, gdt::USER_CODE, gdt::USER_DATA);
+        core::ptr::write(frame_address as *mut InterruptFrame, entry);
+
+        console::print("[ofs-kernel] sched: pid ");
+        console::print_dec(pid);
+        console::print(" exec ");
+        console::print_bytes(name);
+        console::print(": entry ");
+        console::print_hex(loaded.entry);
+        console::print(", ");
+        console::print_dec(loaded.segments);
+        // The slot, not the pid again: `E2` says the slot survives `exec`, and a line
+        // that repeats the pid would not show it.
+        console::print(" segment(s), slot ");
+        console::print_dec(current as u64);
+        console::println("");
+        console::print("[ofs-kernel] sched: pid ");
+        console::print_dec(pid);
+        console::print(" exec: stack ");
+        console::print_hex(rsp);
+        console::print(", argc ");
+        console::print_dec(argv.len() as u64);
+        console::print(", envc ");
+        console::print_dec(envp.len() as u64);
+        console::println("");
+
+        // New space first, old space second (`E5`).
+        space.activate();
+        if let Some(old) = (*process(current)).space.replace(space) {
+            old.destroy();
+        }
+
+        // The process stays `Running` and keeps its slot, its pid, its parent and its
+        // kernel stack (`E2`). Neither `resume` nor `rsp` is written: those describe a
+        // process that is *not* on the CPU, and this one is about to be, until an
+        // interrupt or a blocking call makes it stop and record them.
+        EXECS += 1;
+
+        // The only way out. `ofs_resume_frame` pops the frame just written and
+        // `iretq`s into ring 3, which is the same path a process the kernel created
+        // takes (`E10`).
+        ofs_resume_frame(frame_address)
+    }
+}
+
 /// `proc_fork`: copies the running process and returns the child's pid in the
 /// parent. The child does not return from here at all — it is entered through the
 /// frame built below, with 0 in `%rax` (`specs/process-lifecycle.md` L1–L7).
@@ -1055,6 +1297,8 @@ pub fn fork_self_test() {
         OUTCOME_COUNT = 0;
         BLOCKS = 0;
         FORKS = 0;
+        EXECS = 0;
+        EXEC_ATTEMPTS = 0;
     }
 
     let free_before = frame::stats().1;
@@ -1133,4 +1377,109 @@ pub fn fork_self_test() {
     console::print_dec(free_after);
     console::println(" free");
     console::println("[ofs-kernel] sched: fork and wait self test passed");
+}
+
+/// Runs the `exec` test program and asserts what a program cannot.
+///
+/// The program proves the parts that need to be seen from ring 3: the arguments
+/// arrived, the pid survived, the marker the previous image wrote is gone and the
+/// registers it held are zero (`specs/exec.md` §5). What is left for the kernel is
+/// arithmetic: one image was replaced, one attempt was refused, two processes
+/// ended, and every frame they used came back.
+pub fn exec_self_test() {
+    console::println("[ofs-kernel] sched: exec self test");
+
+    // SAFETY: single-threaded, and the previous test has finished.
+    unsafe {
+        OUTCOME_COUNT = 0;
+        BLOCKS = 0;
+        FORKS = 0;
+        EXECS = 0;
+        EXEC_ATTEMPTS = 0;
+    }
+
+    // E16: the count before the first process exists. Every frame the test uses --
+    // the parent's, the child's, and every frame of both address spaces -- has to be
+    // free again when both have ended, or something was handed out and never asked
+    // for back.
+    let free_before = frame::stats().1;
+    if create(user::EXEC_IMAGE, false).is_none() {
+        crate::panic::panic_now("cannot create the exec test process");
+    }
+
+    run();
+
+    let outcomes = outcomes();
+    let execs = unsafe { EXECS };
+    let attempts = unsafe { EXEC_ATTEMPTS };
+    let blocks = unsafe { BLOCKS };
+
+    // E1 and E12: one image replaced, one attempt that named nothing refused. The
+    // total is what a reader of the log can check against the program's own output.
+    console::print("[ofs-kernel] sched: ");
+    console::print_dec(execs);
+    console::print(" exec(s), ");
+    console::print_dec(attempts);
+    console::println(" attempted");
+
+    // The outcomes are printed before any counter is judged, so a failing run says
+    // what the processes did before it says what the kernel expected them to do.
+    let mut parent = None;
+    let mut child = None;
+    for outcome in outcomes {
+        console::print("[ofs-kernel] sched: pid ");
+        console::print_dec(outcome.pid);
+        console::print(" exited with status ");
+        console::print_dec(outcome.value);
+        if outcome.faulted {
+            console::print(" (faulted)");
+        }
+        console::println("");
+
+        if outcome.faulted {
+            crate::panic::panic_now("an exec test process was killed by a fault");
+        }
+        match outcome.value {
+            0 => parent = Some(outcome.pid),
+            // The image the child became, not the one it was: 0x42 is only reachable
+            // through the new image's exit path.
+            0x42 => child = Some(outcome.pid),
+            _ => crate::panic::panic_now("an exec test process reported a failed check"),
+        }
+    }
+
+    let (Some(parent), Some(child)) = (parent, child) else {
+        crate::panic::panic_now("the exec test did not report a parent and a child");
+    };
+    if parent == child {
+        crate::panic::panic_now("the exec test reported one pid for both processes");
+    }
+
+    if execs != 1 {
+        crate::panic::panic_now("the exec test did not replace exactly one image");
+    }
+    // E12: the parent's refused call is the second attempt, and it happens after the
+    // child's frames are back -- so a frame it allocated and did not return would
+    // still be missing from the final count.
+    if attempts != 2 {
+        crate::panic::panic_now("the exec test did not report exactly two exec attempts");
+    }
+    if blocks == 0 {
+        crate::panic::panic_now("the exec test parent collected its child without blocking");
+    }
+
+    let free_after = frame::stats().1;
+    if free_after != free_before {
+        console::print("[ofs-kernel] sched: frame count went from ");
+        console::print_dec(free_before);
+        console::print(" to ");
+        console::print_dec(free_after);
+        console::println("");
+        crate::panic::panic_now("the exec test leaked frames");
+    }
+
+    console::print("[ofs-kernel] sched: frames returned, ");
+    console::print_dec(free_after);
+    console::println(" free");
+    console::println("[ofs-kernel] sched: exec self test passed");
 }

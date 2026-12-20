@@ -31,12 +31,14 @@ const RFLAGS_IF: u64 = 1 << 9;
 
 const SYS_PROC_EXIT: u64 = 0x0001;
 const SYS_PROC_FORK: u64 = 0x0002;
+const SYS_PROC_EXEC: u64 = 0x0003;
 const SYS_PROC_WAIT: u64 = 0x0004;
 const SYS_PROC_GETPID: u64 = 0x0005;
 const SYS_LOG_WRITE: u64 = 0x0900;
 
 // --- Error codes (specs/syscall-ofs.md §6) ---------------------------------
 
+const ENOENT: i64 = -2;
 const EFAULT: i64 = -7;
 const EINVAL: i64 = -11;
 const ENOSYS: i64 = -16;
@@ -387,6 +389,132 @@ fn proc_wait(pid: u64, status: u64, flags: u64) -> u64 {
     }
 }
 
+/// The most arguments or environment entries `proc_exec` accepts.
+const MAX_EXEC_STRINGS: usize = user::MAX_EXEC_ARGS;
+/// The longest argument or environment string `proc_exec` accepts, in bytes.
+const MAX_EXEC_STRING: usize = user::MAX_EXEC_STRING;
+
+/// Reads one NUL-terminated string out of the caller's memory into `out`.
+///
+/// Returns the length, without the terminator. The page is validated once and then
+/// insisted on only when the scan crosses into the next one: reading byte by byte
+/// and checking each byte's page would be four times the page-table walks for the
+/// same guarantee.
+fn user_cstring(address: u64, out: &mut [u8]) -> Result<usize, i64> {
+    if address >= user::LIMIT {
+        return Err(EFAULT);
+    }
+    let mut validated = u64::MAX;
+    for index in 0..out.len() {
+        let at = address.checked_add(index as u64).ok_or(EFAULT)?;
+        if at >= user::LIMIT {
+            return Err(EFAULT);
+        }
+        let page = crate::mem::paging::page_base(at);
+        if page != validated {
+            if !crate::mem::paging::user_pages_present(page, page + 1) {
+                return Err(EFAULT);
+            }
+            validated = page;
+        }
+        // SAFETY: the page holding `at` is mapped for ring 3, so the byte is
+        // readable and the read cannot fault.
+        let byte = unsafe { *(at as *const u8) };
+        if byte == 0 {
+            return Ok(index);
+        }
+        out[index] = byte;
+    }
+    // The buffer ran out before the terminator. A string that long is not being
+    // refused for being a bad pointer; it is being refused for being too long.
+    Err(EINVAL)
+}
+
+/// Reads a null-terminated array of string pointers into `strings`.
+///
+/// Returns the count and leaves each string in its own slot, so the caller can
+/// hand out slices without borrowing one buffer from eight places at once.
+fn user_string_array(
+    list: u64,
+    strings: &mut [[u8; MAX_EXEC_STRING]; MAX_EXEC_STRINGS],
+    lengths: &mut [usize; MAX_EXEC_STRINGS],
+) -> Result<usize, i64> {
+    if list == 0 {
+        return Ok(0);
+    }
+    for index in 0..MAX_EXEC_STRINGS {
+        // The array itself is an array of pointers, so the element the kernel reads
+        // is eight bytes of the caller's memory, validated the same way.
+        let element = list.checked_add(index as u64 * 8).ok_or(EFAULT)?;
+        let bytes = user_bytes(element, 8)?;
+        let pointer = u64::from_le_bytes(bytes.try_into().map_err(|_| EFAULT)?);
+        if pointer == 0 {
+            return Ok(index);
+        }
+        lengths[index] = user_cstring(pointer, &mut strings[index])?;
+    }
+    // The array has no terminator within the limit. `EINVAL`: the arguments are
+    // too many, not unreadable.
+    Err(EINVAL)
+}
+
+/// `proc_exec(path, argv, envp)`.
+///
+/// Returns only on failure. On success the caller's image has been replaced and
+/// this call never comes back, which is why every check that can fail happens
+/// before anything is allocated (`specs/exec.md` E1, E12).
+fn proc_exec(path: u64, argv: u64, envp: u64) -> u64 {
+    // Before the first check: what the log reports as an attempt is every call, so a
+    // refused one is visible rather than inferred from the absence of a success.
+    sched::note_exec_attempt();
+
+    let mut name = [0u8; MAX_EXEC_STRING];
+    let length = match user_cstring(path, &mut name) {
+        Ok(length) => length,
+        Err(error) => return error as u64,
+    };
+    if length == 0 {
+        // An empty path names nothing. `ENOENT` rather than `EINVAL`: the argument
+        // is well formed, the name does not exist.
+        return ENOENT as u64;
+    }
+    let Some(image) = user::image_named(&name[..length]) else {
+        return ENOENT as u64;
+    };
+
+    // The arguments are read out of the caller's memory here, while it is still the
+    // caller's: after the switch there is no such memory to read (`E6`).
+    let mut argument_bytes = [[0u8; MAX_EXEC_STRING]; MAX_EXEC_STRINGS];
+    let mut argument_lengths = [0usize; MAX_EXEC_STRINGS];
+    let argc = match user_string_array(argv, &mut argument_bytes, &mut argument_lengths) {
+        Ok(count) => count,
+        Err(error) => return error as u64,
+    };
+
+    let mut env_bytes = [[0u8; MAX_EXEC_STRING]; MAX_EXEC_STRINGS];
+    let mut env_lengths = [0usize; MAX_EXEC_STRINGS];
+    let envc = match user_string_array(envp, &mut env_bytes, &mut env_lengths) {
+        Ok(count) => count,
+        Err(error) => return error as u64,
+    };
+
+    let mut arguments: [&[u8]; MAX_EXEC_STRINGS] = [&[]; MAX_EXEC_STRINGS];
+    for index in 0..argc {
+        arguments[index] = &argument_bytes[index][..argument_lengths[index]];
+    }
+    let mut environment: [&[u8]; MAX_EXEC_STRINGS] = [&[]; MAX_EXEC_STRINGS];
+    for index in 0..envc {
+        environment[index] = &env_bytes[index][..env_lengths[index]];
+    }
+
+    sched::exec_current(
+        &name[..length],
+        image,
+        &arguments[..argc],
+        &environment[..envc],
+    )
+}
+
 /// Called from the assembly stub with the saved registers.
 ///
 /// A syscall number the kernel does not have returns `-ENOSYS`; it is not an
@@ -412,6 +540,7 @@ pub extern "C" fn ofs_syscall_dispatch(args: *const SyscallArgs) -> u64 {
     match args.number {
         SYS_PROC_EXIT => sched::exit_current(args.a1, false),
         SYS_PROC_FORK => sched::fork_current(args),
+        SYS_PROC_EXEC => proc_exec(args.a1, args.a2, args.a3),
         SYS_PROC_WAIT => proc_wait(args.a1, args.a2, args.a3),
         SYS_PROC_GETPID => sched::current_pid(),
         SYS_LOG_WRITE => log_write(args.a1 as u32, args.a2, args.a3),

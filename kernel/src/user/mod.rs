@@ -35,3 +35,44 @@ pub const INIT_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/init.elf
 pub const ROGUE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rogue.elf"));
 /// The image that forks, waits for its child, and checks what it can see.
 pub const FORK_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fork.elf"));
+/// The image that execs, and the image it execs itself into.
+pub const EXEC_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/exec.elf"));
+pub const EXEC_CHILD_IMAGE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/exec-child.elf"));
+
+/// Most arguments or environment entries a program may pass to `proc_exec`, and
+/// the longest of each. Limits of the ABI, not of the kernel's buffer: the buffer
+/// is sized from them (`specs/exec.md` E13).
+pub const MAX_EXEC_ARGS: usize = 8;
+pub const MAX_EXEC_STRING: usize = 64;
+
+// --- Names -----------------------------------------------------------------
+//
+// `proc_exec` takes a path, and there is no filesystem to give a path a meaning
+// yet. This table is the bootstrap exemption (D12): the names are compiled in,
+// they cannot be created or removed, and the VFS replaces the lookup in P2
+// without changing the ABI (`specs/exec.md` E11, §6).
+
+/// One image a program may `exec` by name.
+pub struct Image {
+    pub name: &'static str,
+    pub bytes: &'static [u8],
+}
+
+/// Every name `proc_exec` accepts.
+pub const IMAGES: &[Image] = &[
+    Image { name: "/init", bytes: INIT_IMAGE },
+    Image { name: "/rogue", bytes: ROGUE_IMAGE },
+    Image { name: "/fork", bytes: FORK_IMAGE },
+    Image { name: "/exec", bytes: EXEC_IMAGE },
+    Image { name: "/exec-child", bytes: EXEC_CHILD_IMAGE },
+];
+
+/// Looks a name up. `None` is `-ENOENT`, not a bug: a program asking for an image
+/// that does not exist is a program finding out what the system has.
+pub fn image_named(name: &[u8]) -> Option<&'static [u8]> {
+    IMAGES
+        .iter()
+        .find(|image| image.name.as_bytes() == name)
+        .map(|image| image.bytes)
+}

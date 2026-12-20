@@ -236,7 +236,14 @@ the firmware loads itself. For a BIOS USB stick, write `build/bios/ofs-bios.img`
   overwrite, because the child's window is a copy and not a shared map. The parent
   then waits, which costs it the CPU — the first block in the kernel — and is
   resumed with its child's pid and status once the child has ended. A second wait
-  gets `-ECHILD` rather than a hang.
+  gets `-ECHILD` rather than a hang;
+- and that child **becomes a different program**: it reads its own pid into an
+  argument list and calls `exec`, and the image that replaces it checks that the
+  arguments arrived, that the pid is the same one, that the marker the previous
+  image wrote now reads zero, and that the register it left behind is zero. The
+  parent asks for an image that does not exist, gets `-ENOENT`, and checks it is
+  still itself — a refused `exec` that changed anything would be worse than one
+  that failed.
 
 ![P1 boot slice console](docs/images/p1-console.png)
 
@@ -249,11 +256,12 @@ OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd make test
 
 ### Not there yet
 
-The IO APIC (nothing needs device interrupts yet), SMP, demand paging, `exec`,
-threads, priorities, and the UEFI secure-boot/Ed25519 path. Those are the next
+The IO APIC (nothing needs device interrupts yet), SMP, demand paging, threads,
+priorities, and the UEFI secure-boot/Ed25519 path. Those are the next
 slices. `fork` copies rather than sharing, so it costs 6 MiB per call; copy-on-write
 is a slice of its own. The scheduler is round-robin over a fixed table on one CPU.
 The kernel now runs entirely in the top 2 GiB, which
-[`specs/higher-half.md`](specs/higher-half.md) documents, and a process can now wait
-for another one, which [`specs/process-lifecycle.md`](specs/process-lifecycle.md)
-documents.
+[`specs/higher-half.md`](specs/higher-half.md) documents, a process can wait for
+another one, which [`specs/process-lifecycle.md`](specs/process-lifecycle.md)
+documents, and a process can replace itself, which
+[`specs/exec.md`](specs/exec.md) documents.

@@ -583,6 +583,9 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     // --- 8b. fork, wait, and blocking inside a syscall ---------------------
     sched::fork_self_test();
 
+    // --- 8c. exec: replacing a process's image -----------------------------
+    sched::exec_self_test();
+
     // --- 9. the screen really has text on it ------------------------------
     let ink = console::self_test();
     console::print("[ofs-kernel] console self test: ");

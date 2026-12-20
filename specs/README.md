@@ -25,6 +25,7 @@ document changes first.
 | [`user-mode.md`](user-mode.md) | Ring 3 entry and exit, ELF64 loading, the syscall entry path | draft |
 | [`scheduler.md`](scheduler.md) | Per-process address spaces, kernel stacks, preemptive round-robin | draft |
 | [`process-lifecycle.md`](process-lifecycle.md) | `proc_fork`, `proc_wait`, blocking inside a syscall, zombies | draft |
+| [`exec.md`](exec.md) | `proc_exec`: replacing a process's image, argument passing | draft |
 | [`higher-half.md`](higher-half.md) | Kernel at `0xFFFF_FFFF_8000_0000`, no identity map | draft |
 | [`syscall-ofs.md`](syscall-ofs.md) | Native syscall numbering and conventions | draft |
 | [`linux-abi.md`](linux-abi.md) | Linux syscall coverage, personality rules, vDSO | draft |
