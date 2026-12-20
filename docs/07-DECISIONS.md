@@ -232,12 +232,28 @@ version numbers and changelogs like code.
 
 ---
 
+## D16 — Name and license
+
+**Decision.** `OFS` stands for **Operating System From Scratch**. The project is
+licensed under **GPL-3.0-or-later**.
+
+**Rationale.** The name states the project's defining constraint. Copyleft keeps
+the OS, the compatibility layers and any derived distribution open, which
+matches the goal of a system the user can inspect and change to the root.
+
+**Consequences.** Contributions are accepted under GPL-3.0-or-later only.
+Payload compiled against our ABI keeps its own upstream license; the GPL
+applies to OFS Core. Any distribution of a modified OFS must publish its
+sources.
+
+---
+
 ## Open items
 
 | # | Item | Proposed answer |
 |---|---|---|
-| O1 | Expansion of the name `OFS` | undecided |
-| O2 | License | GPL-3.0-or-later (proposed) |
+| O1 | Expansion of the name `OFS` | **resolved: Operating System From Scratch** |
+| O2 | License | **resolved: GPL-3.0-or-later** |
 | O3 | Kernel module ABI policy | rebuild per release |
 | O4 | Windows (P7) before Android (P8) | yes |
 | O5 | ext4 write support | read-only first |

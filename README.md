@@ -3,8 +3,9 @@
 > Status: **specification phase (pre-alpha)**. No kernel code yet — see
 > [`docs/06-ROADMAP.md`](docs/06-ROADMAP.md) for the build order.
 >
-> The project name `OFS` is currently an initialism with no fixed expansion;
-> see [open decisions](docs/07-DECISIONS.md).
+> `OFS` stands for **Operating System From Scratch**.
+>
+> License: **GPL-3.0-or-later** (see [`LICENSE`](LICENSE)).
 
 ## 1. What this is
 
@@ -104,8 +105,34 @@ Win32 are multi-year programs built on that foundation.
    in the same commit.
 5. **Every patch to payload code is documented** in `docs/patches/`.
 
-## 7. Building
+## 7. Building (phase P0)
 
-Build instructions appear when the first bootable component lands (phase P0).
-The build is expected to be: `make iso` on a Linux host with a Rust toolchain,
-Clang, NASM and QEMU installed.
+Requirements on a Linux host: Rust (with the `x86_64-unknown-uefi` and
+`x86_64-unknown-none` targets), QEMU with KVM/TCG, and OVMF firmware.
+
+```sh
+rustup target add x86_64-unknown-uefi x86_64-unknown-none
+make test
+```
+
+`make test` builds the bootloader (`boot/uefi`) and the kernel (`kernel`),
+stages an EFI system partition, boots OVMF headless in QEMU, and asserts the
+handoff on the serial port. What it proves today:
+
+- our own PE32+ EFI application runs and talks to firmware services,
+- the kernel ELF is loaded segment by segment from the ESP,
+- the boot info block validates (magic, version, size, CRC-32C),
+- the kernel executes in long mode, reads the memory map, the framebuffer and
+  the ACPI RSDP from that block, and powers the machine off.
+
+If your OVMF images live elsewhere, point the test at them:
+
+```sh
+OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.fd \
+OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd make test
+```
+
+What is not there yet: the firmware framebuffer is reported to the kernel but
+not drawn on, there is no interrupt controller setup, no memory allocator and
+no allocation of the kernel's own page tables (the firmware identity map is
+still in use). Those are the next P0/P1 slices.

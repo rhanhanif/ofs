@@ -1,29 +1,34 @@
 # OFS build entry points
 #
-# Phase P0 targets: build the UEFI bootloader and boot it headless in QEMU.
+# Phase P0 targets: build the bootloader and the kernel, then boot them headless
+# in QEMU and verify the handoff on the serial port.
 
 CARGO ?= cargo
-QEMU  ?= qemu-system-x86_64
 
-.PHONY: all uefi test run-uefi clean help
+.PHONY: all uefi kernel test run clean help
 
 all: test
 
 help:
 	@echo "make uefi      build the UEFI bootloader"
-	@echo "make test      build and run the P0 QEMU smoke test (UEFI)"
-	@echo "make run-uefi  same as test, keeps artifacts in build/p0"
+	@echo "make kernel    build the kernel"
+	@echo "make test      build everything and run the P0 smoke test"
+	@echo "make run       same as test, keeps artifacts in build/p0"
 	@echo "make clean     remove build output and cargo artifacts"
 
 uefi:
-	$(CARGO) build --release --manifest-path boot/uefi/Cargo.toml
+	cd boot/uefi && $(CARGO) build --release
 
-test:
+kernel:
+	cd kernel && $(CARGO) build --release
+
+test: uefi kernel
 	./scripts/test-boot.sh
 
-run-uefi:
+run: uefi kernel
 	./scripts/test-boot.sh --keep
 
 clean:
 	rm -rf build
-	$(CARGO) clean --manifest-path boot/uefi/Cargo.toml || true
+	cd boot/uefi && $(CARGO) clean || true
+	cd kernel && $(CARGO) clean || true
