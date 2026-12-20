@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-const PROGRAMS: [&str; 5] = ["init", "rogue", "fork", "exec", "exec-child"];
+const PROGRAMS: [&str; 6] = ["init", "rogue", "fork", "exec", "exec-child", "fs"];
 
 fn run(program: &str, args: &[&str]) {
     let output = Command::new(program)

@@ -39,6 +39,8 @@ pub const FORK_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fork.elf
 pub const EXEC_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/exec.elf"));
 pub const EXEC_CHILD_IMAGE: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/exec-child.elf"));
+/// The image that exercises the filesystem calls.
+pub const FS_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fs.elf"));
 
 /// Most arguments or environment entries a program may pass to `proc_exec`, and
 /// the longest of each. Limits of the ABI, not of the kernel's buffer: the buffer
@@ -48,10 +50,12 @@ pub const MAX_EXEC_STRING: usize = 64;
 
 // --- Names -----------------------------------------------------------------
 //
-// `proc_exec` takes a path, and there is no filesystem to give a path a meaning
-// yet. This table is the bootstrap exemption (D12): the names are compiled in,
-// they cannot be created or removed, and the VFS replaces the lookup in P2
-// without changing the ABI (`specs/exec.md` E11, §6).
+// The images the kernel carries, and the names the filesystem is seeded with.
+// `proc_exec` resolves a path through the namespace rather than through this table
+// (`specs/ramfs.md` F19); what makes the bytes an image is that the seed set marks
+// them executable, and what makes them immutable is that they are a slice of the
+// kernel image. The bootstrap exemption (D12) is now only about where the first
+// bytes come from: the VFS in P2 changes the storage, not this list.
 
 /// One image a program may `exec` by name.
 pub struct Image {
@@ -59,20 +63,17 @@ pub struct Image {
     pub bytes: &'static [u8],
 }
 
-/// Every name `proc_exec` accepts.
+/// Every image the filesystem is seeded with. `proc_exec` resolves a path through
+/// the namespace, not through this table (`specs/ramfs.md` F19).
+///
+/// The names are bare because that is what the namespace stores: a path may carry
+/// one leading `/`, and the lookup strips it (`specs/ramfs.md` F2), so `/init` and
+/// `init` name the same entry without the entry having to be spelled both ways.
 pub const IMAGES: &[Image] = &[
-    Image { name: "/init", bytes: INIT_IMAGE },
-    Image { name: "/rogue", bytes: ROGUE_IMAGE },
-    Image { name: "/fork", bytes: FORK_IMAGE },
-    Image { name: "/exec", bytes: EXEC_IMAGE },
-    Image { name: "/exec-child", bytes: EXEC_CHILD_IMAGE },
+    Image { name: "init", bytes: INIT_IMAGE },
+    Image { name: "rogue", bytes: ROGUE_IMAGE },
+    Image { name: "fork", bytes: FORK_IMAGE },
+    Image { name: "exec", bytes: EXEC_IMAGE },
+    Image { name: "exec-child", bytes: EXEC_CHILD_IMAGE },
+    Image { name: "fs", bytes: FS_IMAGE },
 ];
-
-/// Looks a name up. `None` is `-ENOENT`, not a bug: a program asking for an image
-/// that does not exist is a program finding out what the system has.
-pub fn image_named(name: &[u8]) -> Option<&'static [u8]> {
-    IMAGES
-        .iter()
-        .find(|image| image.name.as_bytes() == name)
-        .map(|image| image.bytes)
-}

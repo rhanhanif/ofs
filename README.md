@@ -221,7 +221,8 @@ the firmware loads itself. For a BIOS USB stick, write `build/bios/ofs-bios.img`
   the arena does not grow for a working set that fits;
 - and real ELF64 images are loaded into per-process user windows and entered at
   privilege level 3 through `iretq`, where they make syscalls (`log_write`,
-  `proc_getpid`, `proc_exit`, `proc_fork`, `proc_wait`), get `-ENOSYS` for a number
+  `proc_getpid`, `proc_exit`, `proc_fork`, `proc_wait`, `proc_exec`, and the
+  `file_*` calls), get `-ENOSYS` for a number
   the kernel does not have and `-EFAULT` for a pointer that is not mapped, keep
   their registers across the call, and return to the kernel;
 - and three of those processes run **at the same virtual addresses at the same
@@ -243,7 +244,17 @@ the firmware loads itself. For a BIOS USB stick, write `build/bios/ofs-bios.img`
   image wrote now reads zero, and that the register it left behind is zero. The
   parent asks for an image that does not exist, gets `-ENOENT`, and checks it is
   still itself — a refused `exec` that changed anything would be worse than one
-  that failed.
+  that failed;
+- and there is **a filesystem**, flat and in memory, so a path means something to
+  somebody other than the linker: a program opens `motd` and reads the bytes the
+  kernel seeded, rewrites `hello.txt` and reads its own bytes back, is refused when
+  it tries to write the read-only entry (and finds the bytes unchanged afterwards),
+  lists the namespace record by record in creation order, gets `-EBADF` from a
+  closed handle, `-EISDIR` from reading a directory, `-ENOTDIR` from listing a file,
+  `-EFAULT` from a pointer that is not a buffer, and `-ENOSPC` from both the
+  sixteenth inode and the ninth handle. A forked child shares the body of an open
+  file and not the position in it: the parent, after the wait, reads at its own
+  offset and finds the bytes its child wrote there.
 
 ![P1 boot slice console](docs/images/p1-console.png)
 
@@ -258,10 +269,13 @@ OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd make test
 
 The IO APIC (nothing needs device interrupts yet), SMP, demand paging, threads,
 priorities, and the UEFI secure-boot/Ed25519 path. Those are the next
-slices. `fork` copies rather than sharing, so it costs 6 MiB per call; copy-on-write
+slices. The filesystem has one directory and no `unlink`, so a body a program
+writes is never returned: the 64 KiB ceiling and the sixteen-inode table are what
+bound it. `fork` copies rather than sharing, so it costs 6 MiB per call; copy-on-write
 is a slice of its own. The scheduler is round-robin over a fixed table on one CPU.
 The kernel now runs entirely in the top 2 GiB, which
 [`specs/higher-half.md`](specs/higher-half.md) documents, a process can wait for
 another one, which [`specs/process-lifecycle.md`](specs/process-lifecycle.md)
-documents, and a process can replace itself, which
-[`specs/exec.md`](specs/exec.md) documents.
+documents, a process can replace itself, which
+[`specs/exec.md`](specs/exec.md) documents, and there are files to open, read and
+write, which [`specs/ramfs.md`](specs/ramfs.md) documents.

@@ -72,8 +72,9 @@ PS/2, serial and framebuffer console.
 | Kernel in the top 2 GiB, boot stub relocation, no identity map | done |
 | `fork` (eager copy), `wait`, zombie retention, blocking inside a syscall | done |
 | `exec`: new address space, Linux argument block, pid and slot preserved | done |
+| ramfs: flat namespace, 8 handles per process, `file_*`, `exec` through it | done |
 | Threads | not started |
-| Native syscall table beyond the six above | not started |
+| Native syscall table beyond the calls above | not started |
 | TSC/HPET timebase, tickless idle | not started |
 
 **Acceptance:** `fork`/`exec`/`wait`/`pipe` suite passes; shell provides `ls`,

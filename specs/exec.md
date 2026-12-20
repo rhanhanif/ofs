@@ -8,9 +8,9 @@ Status: normative for phase P1.
 replaces everything about it that is not identity: its address space, its stack,
 its registers, and the image it runs.
 
-Out of scope: file descriptors (there are none), signals, `execveat`, `feexecve`,
-shebang scripts, and any notion of a file path that is not a name in the kernel's
-own table. The filesystem that would give paths a meaning is P2.
+Out of scope: passing file descriptors to the new image, signals, `execveat`,
+`feexecve`, shebang scripts, and directories below the root. The namespace a path
+is resolved in is [`ramfs.md`](ramfs.md).
 
 ## 2. Why this exists
 
@@ -31,9 +31,11 @@ dropped, and the old one must not be dropped while `%cr3` still points at it.
 return value has been told that the image is unchanged — which is why the failure
 path is required to be cheap, complete and observable rather than "unlikely".
 
-The bootstrap exemption (D12) applies: there is no filesystem, so a path is
-resolved against the images compiled into the kernel. That table is temporary and
-the VFS replaces it; the ABI does not change when it does.
+A path is resolved in the flat namespace of [`ramfs.md`](ramfs.md), and only an
+entry marked executable can be loaded. The seeded images are those entries, which is
+the bootstrap exemption (D12) in its last form: the *bytes* are the kernel's, the
+*naming* is the filesystem's, and the VFS that replaces ramfs in P2 changes neither
+the ABI nor this requirement.
 
 ## 4. Requirements
 
@@ -88,8 +90,11 @@ E11. `path` MUST be a NUL-terminated string inside the user limit. `argv` and
 `envp` MUST be null-terminated arrays of pointers to NUL-terminated strings, or
 null, in which case they count as empty.
 
-E12. A path that names no image MUST fail with `-ENOENT`, before anything is
-allocated.
+E12. A path that names no entry MUST fail with `-ENOENT`, before anything is
+allocated. An entry that is not a file MUST fail with `-EISDIR`, a file that is not
+executable MUST fail with `-EACCES`, and a path that is not a name MUST fail with
+`-EINVAL` — the same answers, for the same strings, as `file_open` gives
+(`specs/ramfs.md` F2, F19).
 
 E13. A pointer that is not readable by the caller MUST fail with `-EFAULT`. A
 missing terminator, more than 8 arguments, or an argument longer than 63 bytes MUST
@@ -183,9 +188,11 @@ reason.
 
 ## 6. Deliberate limitations
 
-- Paths name entries in a compiled-in table (`/init`, `/rogue`, `/fork`, `/exec`,
-  `/exec-child`), not files. This is the D12 bootstrap exemption and it disappears
-  with the VFS in P2.
+- Paths name entries in the flat ramfs, which is seeded at boot with the images the
+  kernel carries (`/init`, `/rogue`, `/fork`, `/exec`, `/exec-child`). This is the
+  D12 bootstrap exemption and it disappears with the VFS in P2.
+- The image is not copied: the loader reads the entry's bytes where they are, which
+  is why an executable entry must be read-only (`specs/ramfs.md` F19).
 - No file descriptors, so nothing to close and no close-on-exec flags.
 - 8 arguments of at most 63 bytes. The limits exist because the kernel copies
   through a fixed buffer, and they are stated rather than implied.

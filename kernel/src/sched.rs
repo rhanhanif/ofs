@@ -23,6 +23,7 @@
 use core::arch::global_asm;
 
 use crate::console;
+use crate::fs::{OpenFile, MAX_HANDLES};
 use crate::cpu::gdt;
 use crate::cpu::idt::InterruptFrame;
 use crate::mem::address_space::{AddressSpace, WINDOW_SLOTS};
@@ -96,6 +97,10 @@ struct Process {
     kernel_top: u64,
     /// Saved interrupt frame, or saved kernel continuation, while not running.
     rsp: u64,
+    /// This process's open files. The handle owns the offset, the entry owns the
+    /// bytes, so `fork` copies the table and both processes keep reading where they
+    /// were (`specs/ramfs.md` F7).
+    handles: [OpenFile; MAX_HANDLES],
 }
 
 impl Process {
@@ -110,6 +115,7 @@ impl Process {
         space: None,
         kernel_top: 0,
         rsp: 0,
+        handles: [OpenFile::EMPTY; MAX_HANDLES],
     };
 }
 
@@ -430,6 +436,7 @@ pub fn create(image: &[u8], poison: bool) -> Option<u64> {
         process.resume = Resume::Frame;
         process.kernel_top = top;
         process.rsp = rsp;
+        process.handles = [OpenFile::EMPTY; MAX_HANDLES];
         process.space = Some(space);
     }
 
@@ -645,6 +652,11 @@ pub fn exit_current(value: u64, faulted: bool) -> ! {
         process.state = State::Dead;
         process.exit_value = value;
         process.exit_faulted = faulted;
+        // F9: a process that has ended holds nothing open. Nothing has to be freed
+        // -- an entry outlives its openers -- but the table belongs to the slot, and
+        // a slot that is reused with a handle still in it hands the next process
+        // somebody else's file.
+        process.handles = [OpenFile::EMPTY; MAX_HANDLES];
         (process.pid, process.parent, current)
     };
     record(pid, value, faulted);
@@ -690,6 +702,93 @@ pub fn exit_current(value: u64, faulted: bool) -> ! {
             }
         }
     }
+}
+
+/// The running process's open-file table.
+///
+/// Returned as `&'static mut` because there is one CPU and the file calls run to
+/// completion with interrupts off: no second caller can exist while the first holds
+/// it. The same reasoning as `process()` above, stated once per table instead of
+/// once per access.
+pub fn handles() -> &'static mut [OpenFile; MAX_HANDLES] {
+    // SAFETY: single-threaded; `CURRENT` names a running process.
+    unsafe { &mut (*process(CURRENT)).handles }
+}
+
+/// How many handles every process in the table currently holds open.
+pub fn open_handles() -> u64 {
+    let mut open = 0;
+    for index in 0..MAX_PROCESSES {
+        // SAFETY: single-threaded; `index` is in range.
+        let handles = unsafe { &(*process(index)).handles };
+        open += handles.iter().filter(|handle| handle.is_open()).count() as u64;
+    }
+    open
+}
+
+/// Runs the filesystem program and asserts what a program cannot.
+///
+/// Requirements: `specs/ramfs.md` F9, F20, F21, §5.
+pub fn fs_self_test() {
+    console::println("[ofs-kernel] fs self test");
+
+    // SAFETY: single-threaded, and the previous test has finished.
+    unsafe {
+        OUTCOME_COUNT = 0;
+    }
+
+    if create(user::FS_IMAGE, false).is_none() {
+        crate::panic::panic_now("cannot create the filesystem test process");
+    }
+
+    run();
+
+    let outcomes = outcomes();
+    for outcome in outcomes {
+        console::print("[ofs-kernel] fs: pid ");
+        console::print_dec(outcome.pid);
+        console::print(" exited with status ");
+        console::print_dec(outcome.value);
+        if outcome.faulted {
+            console::print(" (faulted)");
+        }
+        console::println("");
+        if outcome.faulted {
+            crate::panic::panic_now("the filesystem test process was killed by a fault");
+        }
+        if outcome.value != 0 {
+            crate::panic::panic_now("the filesystem test process reported a failed check");
+        }
+    }
+    if outcomes.is_empty() {
+        crate::panic::panic_now("the filesystem test process did not report an outcome");
+    }
+
+    // F9: a process that has ended holds nothing open. The table lives in the slot,
+    // and a slot reused with a handle still in it hands the next process a file it
+    // never opened.
+    let open = open_handles();
+    let (inodes, owned) = crate::fs::inode_stats();
+    console::print("[ofs-kernel] fs: ");
+    console::print_dec(open);
+    console::print(" handles open, ");
+    console::print_dec(inodes);
+    console::print(" inodes, ");
+    console::print_dec(owned);
+    console::println(" bytes owned");
+
+    if open != 0 {
+        crate::panic::panic_now("the filesystem test left a handle open");
+    }
+    // F20: the program filled the table, so sixteen inodes is the limit reached and
+    // not the limit assumed. F21: the bytes are exactly what it wrote -- eighteen
+    // for `hello.txt` and six for `shared.txt` -- so no failed call added any, and
+    // F22 says nothing will take them back.
+    if inodes != 16 || owned != 24 {
+        crate::panic::panic_now("the filesystem test did not fill the table as expected");
+    }
+
+    console::println("[ofs-kernel] fs self test passed");
 }
 
 /// One collected child: what the parent's `proc_wait` reports.
@@ -1083,6 +1182,9 @@ pub fn fork_current(args: &syscall::SyscallArgs) -> u64 {
         child.resume = Resume::Frame;
         child.kernel_top = top;
         child.rsp = rsp;
+        // L7a: the same entries at the same offsets, in the child's own table. The
+        // body is shared, the position in it is not.
+        child.handles = (*process(current)).handles;
         child.space = Some(space);
         FORKS += 1;
 

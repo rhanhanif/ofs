@@ -79,6 +79,11 @@ side, through any address.
 L7. `proc_fork` MUST fail with `-ENOMEM` rather than half-create a process. Every
 frame allocated before the failure MUST be returned.
 
+L7a. The child MUST inherit a copy of the parent's open-file table: the same
+entries, and each offset the parent's at the moment of the fork. A write either
+process makes through its own handle MUST be visible to the other, because the body
+is shared, and the offsets MUST NOT be (`specs/ramfs.md` F7).
+
 ### 4.2 Wait
 
 L8. `proc_wait(pid, status, flags)` MUST NOT return until the process named by

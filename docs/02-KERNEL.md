@@ -434,8 +434,9 @@ caller that sees a return value has been told the image is unchanged.
   old image go. A child that execs is still collectable by its parent, because it is
   still the same child.
 - **The arguments are read while they are still the caller's.** A path
-  (`/exec-child`) names an image compiled into the kernel — the D12 bootstrap
-  exemption, replaced by the VFS in P2 without changing the ABI — and `argv`/`envp`
+  (`/exec-child`) is looked up in the flat filesystem, and the entry it names holds
+  the bytes of an image the kernel carries — the D12 bootstrap exemption, replaced
+  by the VFS in P2 without changing the ABI — and `argv`/`envp`
   are copied into kernel buffers before anything is allocated. Reading them after
   the switch would read the *new* space's zeroed stack: a valid pointer to an empty
   string, which is the kind of bug that produces a program that runs with no
@@ -472,6 +473,58 @@ happened to be executable code: the test passed on one run and failed on another
 And breaking the argument copy by emptying the *path* failed with `ENOENT` before
 the arguments were read at all — the right answer for the wrong reason. Both breaks
 were rewritten until the failure was the one the requirement describes.
+
+#### 2.2.7 A namespace, so a path means something
+
+[`specs/ramfs.md`](../specs/ramfs.md) is the contract. `exec` had been resolving
+paths against a table compiled into the kernel, which proved the mechanism and was
+useless for anything else: nothing could list it, read it, or write it, and the
+first thing a shell needs is to read a file whose name a user typed.
+
+The slice is a flat namespace in kernel memory, seven calls, and one decision that
+everything else follows from: **the entry owns the bytes, the handle owns the
+offset.**
+
+- **Two handles on one file, two positions.** `open` twice and each handle starts
+  at 0 while the body is shared, so two programs can read the same file without
+  taking turns. `fork` copies the table — same entries, same offsets — which is
+  what makes a forked child start where its parent was, and a write by either one
+  visible to the other.
+- **A handle is an index into the process's own table**, not a capability that can
+  be passed around: eight slots, `1..=8`, `0` never valid, and a closed slot
+  answers `EBADF` instead of being reused by accident.
+- **The bytes cost nothing until they are written.** A seeded file is a slice of
+  the kernel image and is read-only by construction, which is also what makes
+  `exec` safe to point at it: the loader hands the entry's bytes to the page
+  mapper, and a body that a program could rewrite after the load would be an image
+  changing under the process running it.
+- **Every limit is a refusal, not a truncation**: 16 inodes, 8 handles, 64 KiB per
+  body, 23 bytes per name. The test fills both tables and requires `ENOSPC` from
+  the call that would have exceeded them, because a limit that silently truncates
+  is a limit nobody can rely on.
+- **Nothing is freed.** The bodies a program writes are never returned, because
+  nothing can delete a file in this slice; the ceiling and the inode count are what
+  bound the cost. That is stated in the spec rather than discovered later.
+
+Three things went wrong in the build, and each is a mistake worth its own line:
+
+- The table was allocated with room for sixteen entries and only ever had the root
+  pushed into it, so the third seed panicked with "the seed set does not fit". A
+  free slot has two shapes — one that exists and is unused, and one past the end —
+  and only the second can happen while nothing deletes.
+- `open` with `O_CREAT` made the entry and then looked for a handle slot. A call
+  that fails because the handle table is full would have left behind a file nobody
+  asked for, so the slot is found first and the entry made second.
+- The seeded names were stored with the leading `/` that the table used to have,
+  and lookups strip one leading `/`, so `exec` of `/exec-child` was `ENOENT` while
+  the entry sat there under a different spelling. The namespace stores names; a
+  path is normalised into one.
+
+The test had its own two, and they were the same shape: a read at the end of a file
+copies nothing, so the bad-pointer check never touched the pointer it was supposed
+to reject, and three string literals compared with `streq` were not
+NUL-terminated. Both were found by breaking the thing the check asserted and
+watching the check pass anyway.
 
 ### 2.3 Scheduler
 

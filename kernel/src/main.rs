@@ -38,6 +38,7 @@ mod bootinfo;
 mod console;
 mod cpu;
 mod font;
+mod fs;
 mod mem;
 mod panic;
 mod sched;
@@ -577,6 +578,11 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     mem::heap::init();
     mem::heap::self_test();
 
+    // --- 7b. the filesystem ------------------------------------------------
+    // After the heap (a writable seed file needs a `Vec`) and before any process,
+    // because `exec` resolves its path here.
+    fs::init();
+
     // --- 8. processes and the scheduler -----------------------------------
     sched::self_test();
 
@@ -585,6 +591,10 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
 
     // --- 8c. exec: replacing a process's image -----------------------------
     sched::exec_self_test();
+
+    // --- 8d. the filesystem, from ring 3 -----------------------------------
+    // After `exec`, because the filesystem's seed set is what `exec` resolves.
+    sched::fs_self_test();
 
     // --- 9. the screen really has text on it ------------------------------
     let ink = console::self_test();

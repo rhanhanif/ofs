@@ -1,0 +1,582 @@
+//! The first filesystem: a flat, in-memory namespace, and the handles that reach it.
+//!
+//! One root directory, entries with a name and a body, no nesting. A program reaches
+//! an entry through a *handle*, which is an index into its own process's table: the
+//! handle owns the offset, the entry owns the bytes, and that split is the whole
+//! difference between "two programs reading the same file" and "two programs
+//! fighting over one position in it".
+//!
+//! Requirements: `specs/ramfs.md` F1–F22, `specs/syscall-ofs.md` §7.3.
+
+use alloc::vec::Vec;
+
+use crate::console;
+
+// --- Limits (specs/ramfs.md F20) -------------------------------------------
+
+/// Entries the table holds, the root included. Sixteen, because a table that can be
+/// filled by a test is a table whose limit is tested.
+pub const MAX_INODES: usize = 16;
+/// Longest name, in bytes, without the terminator.
+pub const MAX_NAME: usize = 23;
+/// A record in a directory listing: `u32 ino`, `u32 kind`, `u8 name[24]`.
+pub const DIRENT_SIZE: usize = 32;
+/// Longest body a file may have.
+pub const MAX_FILE: usize = 64 * 1024;
+/// Handles a process may hold at once.
+pub const MAX_HANDLES: usize = 8;
+/// The metadata `file_stat` reports: `u64 size`, `u32 kind`, `u32 flags`.
+pub const STAT_SIZE: usize = 16;
+
+// --- Kinds and flags -------------------------------------------------------
+
+pub const KIND_FILE: u32 = 1;
+pub const KIND_DIR: u32 = 2;
+
+/// Written by nobody: the entry's bytes are a slice of the kernel image.
+pub const FLAG_READ_ONLY: u32 = 1 << 0;
+/// `proc_exec` accepts this entry (`specs/ramfs.md` F19).
+pub const FLAG_EXEC: u32 = 1 << 1;
+
+// --- Open flags (specs/syscall-ofs.md §7.3) --------------------------------
+
+pub const O_RDONLY: u32 = 0;
+pub const O_WRONLY: u32 = 1;
+pub const O_RDWR: u32 = 2;
+pub const O_ACC_MASK: u32 = 3;
+pub const O_CREAT: u32 = 0x40;
+pub const O_TRUNC: u32 = 0x200;
+const O_KNOWN: u32 = O_ACC_MASK | O_CREAT | O_TRUNC;
+
+// --- Errors ----------------------------------------------------------------
+//
+// The same numbers as `specs/syscall-ofs.md` §6. They live here as well because a
+// filesystem that returned "I failed" and left the reason to the caller would be a
+// filesystem whose failures cannot be tested.
+
+pub const ENOENT: i64 = -2;
+pub const EBADF: i64 = -3;
+pub const EACCES: i64 = -6;
+pub const ENOTDIR: i64 = -9;
+pub const EISDIR: i64 = -10;
+pub const EINVAL: i64 = -11;
+pub const ENOSPC: i64 = -12;
+
+// --- Entries ---------------------------------------------------------------
+
+/// Where an entry's bytes are.
+enum Data {
+    /// A slice of the kernel image: the seeded files. Costs no heap and cannot be
+    /// written, which is why `FLAG_READ_ONLY` goes with it.
+    Static(&'static [u8]),
+    /// A `Vec` that grows with `file_write`.
+    Owned(Vec<u8>),
+}
+
+struct Entry {
+    name: [u8; MAX_NAME],
+    name_len: usize,
+    kind: u32,
+    flags: u32,
+    data: Data,
+    /// False for a slot that has never been created.
+    used: bool,
+}
+
+impl Entry {
+    fn bytes(&self) -> &[u8] {
+        match &self.data {
+            Data::Static(bytes) => bytes,
+            Data::Owned(bytes) => bytes.as_slice(),
+        }
+    }
+
+    fn name(&self) -> &[u8] {
+        &self.name[..self.name_len]
+    }
+}
+
+/// One process's open file: which entry, how far into it, and what the caller may do.
+#[derive(Clone, Copy)]
+pub struct OpenFile {
+    /// Index of the entry, or `None` when the handle is free.
+    entry: Option<u8>,
+    offset: u64,
+    /// `O_RDONLY`, `O_WRONLY` or `O_RDWR`, kept because the file's own flags say
+    /// what the *entry* allows and this says what the *caller* asked for.
+    access: u32,
+}
+
+impl OpenFile {
+    pub const EMPTY: Self = Self { entry: None, offset: 0, access: 0 };
+
+    pub fn is_open(&self) -> bool {
+        self.entry.is_some()
+    }
+}
+
+// --- The namespace ---------------------------------------------------------
+
+struct Ramfs {
+    entries: Vec<Entry>,
+}
+
+static mut RAMFS: Option<Ramfs> = None;
+
+/// SAFETY: single-threaded; `init` runs before anything can open a file.
+fn ramfs() -> &'static mut Ramfs {
+    // Through a raw pointer rather than `&mut RAMFS`: a reference to a `static mut`
+    // is the thing the language is trying to stop, and this is the one place that
+    // has to have one, because the namespace is behind it.
+    let slot: *mut Option<Ramfs> = &raw mut RAMFS;
+    // SAFETY: single-threaded, as above.
+    match unsafe { (*slot).as_mut() } {
+        Some(ramfs) => ramfs,
+        None => crate::panic::panic_now("the filesystem was used before it was created"),
+    }
+}
+
+impl Ramfs {
+    fn find(&self, name: &[u8]) -> Option<usize> {
+        // The root is the one entry whose name is not a name: it is the directory
+        // every other entry is in (`specs/ramfs.md` F1).
+        if name == b"/" {
+            return Some(0);
+        }
+        self.entries
+            .iter()
+            .position(|entry| entry.used && entry.name() == name)
+    }
+
+    fn free_slot(&self) -> Option<usize> {
+        self.entries.iter().position(|entry| !entry.used)
+    }
+
+    /// Adds an entry, or `None` when the table is full.
+    ///
+    /// A slot is either one that exists and is unused, or one past the end while the
+    /// table is still short of `MAX_INODES`. Nothing can free an entry in this slice,
+    /// so the second case is the only one that happens -- which is why the first CI
+    /// run of this slice panicked on the third seeded file: the table was allocated
+    /// with room for sixteen and only ever had a root pushed into it.
+    fn create(&mut self, name: &[u8], kind: u32, flags: u32) -> Option<usize> {
+        if name.is_empty() || name.len() > MAX_NAME {
+            return None;
+        }
+        let slot = match self.free_slot() {
+            Some(slot) => slot,
+            None => {
+                if self.entries.len() >= MAX_INODES {
+                    return None;
+                }
+                self.entries.push(Entry {
+                    name: [0u8; MAX_NAME],
+                    name_len: 0,
+                    kind: 0,
+                    flags: 0,
+                    data: Data::Owned(Vec::new()),
+                    used: false,
+                });
+                self.entries.len() - 1
+            }
+        };
+        let entry = &mut self.entries[slot];
+        entry.name[..name.len()].copy_from_slice(name);
+        entry.name_len = name.len();
+        entry.kind = kind;
+        entry.flags = flags;
+        entry.data = Data::Owned(Vec::new());
+        entry.used = true;
+        Some(slot)
+    }
+}
+
+// --- Turning a path into a name --------------------------------------------
+
+/// Validates a path and returns the name it denotes, without allocating.
+///
+/// One leading `/` is allowed and means the same as no slash at all: there is one
+/// directory, so a relative path can only be relative to it (`specs/ramfs.md` F2).
+/// A path of exactly `/` is the root itself, which is the only name that comes back
+/// with a slash in it -- the root is the one entry whose name is a directory, and a
+/// program has to be able to open it to list it.
+fn path_name(path: &[u8]) -> Result<&[u8], i64> {
+    if path == b"/" {
+        return Ok(path);
+    }
+    let name = match path.first() {
+        Some(&b'/') => &path[1..],
+        _ => path,
+    };
+    if name.is_empty() || name.contains(&b'/') {
+        return Err(EINVAL);
+    }
+    name_only(name)
+}
+
+fn name_only(name: &[u8]) -> Result<&[u8], i64> {
+    if name.is_empty() || name == b"." || name == b".." || name.len() > MAX_NAME {
+        return Err(EINVAL);
+    }
+    Ok(name)
+}
+
+// --- Boot ------------------------------------------------------------------
+
+/// Creates the namespace and seeds it with the files the kernel carries.
+///
+/// Runs after the heap, because a writable seed file needs a `Vec`, and before any
+/// process, because the first thing a process may do is `exec` one of these names.
+pub fn init() {
+    let mut entries = Vec::with_capacity(MAX_INODES);
+    // The root. Its name is "/" so that a listing has something to call the
+    // directory it is listing (`specs/ramfs.md` F1).
+    entries.push(Entry {
+        name: {
+            let mut name = [0u8; MAX_NAME];
+            name[0] = b'/';
+            name
+        },
+        name_len: 1,
+        kind: KIND_DIR,
+        flags: 0,
+        data: Data::Owned(Vec::new()),
+        used: true,
+    });
+    // SAFETY: single-threaded bring-up, and nothing has opened a file yet.
+    unsafe {
+        RAMFS = Some(Ramfs { entries });
+    }
+
+    seed(
+        b"motd",
+        KIND_FILE,
+        FLAG_READ_ONLY,
+        Data::Static(b"OFS is a kernel, not a distribution.\n"),
+    );
+    // A seed file a program may write, so that "create a file" is not the only way
+    // to have one to write to.
+    seed(b"hello.txt", KIND_FILE, 0, Data::Owned(Vec::new()));
+
+    // The images, by name, in the namespace they will be `exec`ed from. This is the
+    // D12 bootstrap exemption in its last form: the bytes are the kernel's, the
+    // naming is the filesystem's (`specs/ramfs.md` §2, `specs/exec.md` §3).
+    for image in crate::user::IMAGES {
+        seed(image.name.as_bytes(), KIND_FILE, FLAG_READ_ONLY | FLAG_EXEC, Data::Static(image.bytes));
+    }
+
+    let (entries, images) = stats();
+    console::print("[ofs-kernel] fs: ");
+    console::print_dec(entries);
+    console::print(" entries, ");
+    console::print_dec(images);
+    console::println(" of them images");
+}
+
+fn seed(name: &[u8], kind: u32, flags: u32, data: Data) {
+    let ramfs = ramfs();
+    let Some(slot) = ramfs.create(name, kind, flags) else {
+        crate::panic::panic_now("the seed set does not fit in the inode table");
+    };
+    ramfs.entries[slot].data = data;
+}
+
+/// Entries in the table, and how many of them are executable.
+pub fn stats() -> (u64, u64) {
+    let ramfs = ramfs();
+    let mut entries = 0;
+    let mut images = 0;
+    for entry in &ramfs.entries {
+        if !entry.used || entry.kind == KIND_DIR {
+            continue;
+        }
+        entries += 1;
+        if entry.flags & FLAG_EXEC != 0 {
+            images += 1;
+        }
+    }
+    (entries, images)
+}
+
+/// Inodes in use, and bytes held in writable bodies.
+pub fn inode_stats() -> (u64, u64) {
+    let ramfs = ramfs();
+    let mut used = 0;
+    let mut owned = 0;
+    for entry in &ramfs.entries {
+        if !entry.used {
+            continue;
+        }
+        used += 1;
+        if let Data::Owned(bytes) = &entry.data {
+            owned += bytes.len() as u64;
+        }
+    }
+    (used, owned)
+}
+
+/// Looks a path up for `proc_exec`: a file, and marked executable.
+///
+/// The bytes come back as `&'static` because an executable entry is never writable
+/// (`specs/ramfs.md` F19), so the slice it returns cannot be changed under the
+/// loader's feet. A writable entry is refused rather than copied: loading an image
+/// that a program may rewrite after the load is a decision this slice does not make.
+pub fn executable(path: &[u8]) -> Result<&'static [u8], i64> {
+    let name = path_name(path)?;
+    let ramfs = ramfs();
+    let Some(index) = ramfs.find(name) else {
+        // The root has no bytes and is not a file, but "not found" would be a lie:
+        // it exists and is a directory.
+        return if name == b"/" { Err(EISDIR) } else { Err(ENOENT) };
+    };
+    let entry = &ramfs.entries[index];
+    if entry.kind != KIND_FILE {
+        return Err(EISDIR);
+    }
+    if entry.flags & FLAG_EXEC == 0 || entry.flags & FLAG_READ_ONLY == 0 {
+        return Err(EACCES);
+    }
+    match &entry.data {
+        Data::Static(bytes) => Ok(bytes),
+        // Unreachable while an executable entry is also read-only, which is checked
+        // above. Answering with an error rather than an unwrap keeps that a rule
+        // instead of an assumption.
+        Data::Owned(_) => Err(EACCES),
+    }
+}
+
+// --- Open, close -----------------------------------------------------------
+
+/// `file_open(path, flags, mode)`. Returns a handle in `1..=8`.
+pub fn open(handles: &mut [OpenFile], path: &[u8], flags: u32, _mode: u32) -> Result<u64, i64> {
+    if flags & !O_KNOWN != 0 {
+        return Err(EINVAL);
+    }
+    let access = flags & O_ACC_MASK;
+    if access > O_RDWR {
+        return Err(EINVAL);
+    }
+    let name = path_name(path)?;
+
+    // The handle slot first: `O_CREAT` makes an entry, and an entry made for a call
+    // that then fails is an entry nobody asked for (`specs/ramfs.md` F21). The slot
+    // is also what distinguishes "the table is full" from "the name is taken".
+    let Some(slot) = handles.iter().position(|handle| !handle.is_open()) else {
+        return Err(ENOSPC);
+    };
+
+    let ramfs = ramfs();
+    let index = match ramfs.find(name) {
+        Some(index) => {
+            let entry = &ramfs.entries[index];
+            // Truncating or writing an entry whose bytes are the kernel image would
+            // change the image for every process, so it is refused before the handle
+            // exists (`specs/ramfs.md` F13).
+            if entry.flags & FLAG_READ_ONLY != 0 && (access != O_RDONLY || flags & O_TRUNC != 0) {
+                return Err(EACCES);
+            }
+            if entry.kind == KIND_DIR && (access != O_RDONLY || flags & O_TRUNC != 0) {
+                return Err(EISDIR);
+            }
+            if flags & O_TRUNC != 0 {
+                match &mut ramfs.entries[index].data {
+                    Data::Owned(bytes) => {
+                        bytes.clear();
+                    }
+                    Data::Static(_) => return Err(EACCES),
+                }
+            }
+            index
+        }
+        None => {
+            // `O_CREAT` is the only way an entry comes into existence from ring 3.
+            if flags & O_CREAT == 0 {
+                return Err(ENOENT);
+            }
+            if access == O_RDONLY {
+                // Creating a file one may not write is a call whose only possible
+                // outcome is a file nothing can fill.
+                return Err(EACCES);
+            }
+            let Some(index) = ramfs.create(name, KIND_FILE, 0) else {
+                return Err(ENOSPC);
+            };
+            index
+        }
+    };
+
+    handles[slot] = OpenFile { entry: Some(index as u8), offset: 0, access };
+    // Handle 0 is never valid, so the first slot is handle 1 (`specs/ramfs.md` F5).
+    Ok(slot as u64 + 1)
+}
+
+/// `file_close(handle)`.
+pub fn close(handles: &mut [OpenFile], handle: u64) -> Result<u64, i64> {
+    let slot = slot_of(handles, handle)?;
+    handles[slot] = OpenFile::EMPTY;
+    Ok(0)
+}
+
+fn slot_of(handles: &[OpenFile], handle: u64) -> Result<usize, i64> {
+    if handle == 0 || handle as usize > handles.len() {
+        return Err(EBADF);
+    }
+    let slot = handle as usize - 1;
+    if !handles[slot].is_open() {
+        return Err(EBADF);
+    }
+    Ok(slot)
+}
+
+// --- Read, write, seek -----------------------------------------------------
+
+/// `file_read(handle, buf, n)`. Written into `dst`, which the caller has already
+/// checked belongs to the program asking.
+pub fn read(handles: &mut [OpenFile], handle: u64, dst: &mut [u8]) -> Result<u64, i64> {
+    let slot = slot_of(handles, handle)?;
+    let open = &mut handles[slot];
+    let entry = {
+        let index = open.entry.ok_or(EBADF)? as usize;
+        &ramfs().entries[index]
+    };
+    if entry.kind != KIND_FILE {
+        return Err(EISDIR);
+    }
+    // A handle opened write-only cannot read, and saying so is `EBADF` rather than
+    // an empty read: the caller asked the wrong question of the wrong handle.
+    if open.access == O_WRONLY {
+        return Err(EBADF);
+    }
+    let bytes = entry.bytes();
+    let offset = open.offset as usize;
+    if offset >= bytes.len() {
+        return Ok(0);
+    }
+    let count = core::cmp::min(dst.len(), bytes.len() - offset);
+    dst[..count].copy_from_slice(&bytes[offset..offset + count]);
+    open.offset += count as u64;
+    Ok(count as u64)
+}
+
+/// `file_write(handle, buf, n)`.
+pub fn write(handles: &mut [OpenFile], handle: u64, src: &[u8]) -> Result<u64, i64> {
+    let slot = slot_of(handles, handle)?;
+    let open = &mut handles[slot];
+    let index = open.entry.ok_or(EBADF)? as usize;
+    let access = open.access;
+    let offset = open.offset;
+
+    let ramfs = ramfs();
+    let entry = &mut ramfs.entries[index];
+    if entry.kind != KIND_FILE {
+        return Err(EISDIR);
+    }
+    if access == O_RDONLY {
+        return Err(EBADF);
+    }
+    if entry.flags & FLAG_READ_ONLY != 0 {
+        return Err(EACCES);
+    }
+    // Checked before the first byte moves, so a refusal leaves the body alone
+    // (`specs/ramfs.md` F14, F21).
+    let Some(end) = (offset as usize).checked_add(src.len()) else {
+        return Err(ENOSPC);
+    };
+    if end > MAX_FILE {
+        return Err(ENOSPC);
+    }
+    let Data::Owned(body) = &mut entry.data else {
+        return Err(EACCES);
+    };
+    // An offset past the end extends the file, and the gap is zeroes rather than
+    // whatever the allocator had there (`specs/ramfs.md` F12).
+    if offset as usize > body.len() {
+        body.resize(offset as usize, 0);
+    }
+    body.resize(end, 0);
+    body[offset as usize..end].copy_from_slice(src);
+    handles[slot].offset = end as u64;
+    Ok(src.len() as u64)
+}
+
+/// `file_seek(handle, offset, whence)`.
+pub fn seek(handles: &mut [OpenFile], handle: u64, offset: i64, whence: u32) -> Result<u64, i64> {
+    let slot = slot_of(handles, handle)?;
+    let current = handles[slot].offset as i64;
+    let index = handles[slot].entry.ok_or(EBADF)? as usize;
+    let size = ramfs().entries[index].bytes().len() as i64;
+    let base = match whence {
+        0 => 0,
+        1 => current,
+        2 => size,
+        _ => return Err(EINVAL),
+    };
+    let Some(target) = base.checked_add(offset) else {
+        return Err(EINVAL);
+    };
+    if target < 0 {
+        return Err(EINVAL);
+    }
+    handles[slot].offset = target as u64;
+    Ok(target as u64)
+}
+
+// --- Metadata --------------------------------------------------------------
+
+/// `file_stat(handle, buf)`: 16 bytes as `specs/syscall-ofs.md` §7.3 defines them.
+pub fn stat(handles: &[OpenFile], handle: u64) -> Result<[u8; STAT_SIZE], i64> {
+    let slot = slot_of(handles, handle)?;
+    let index = handles[slot].entry.ok_or(EBADF)? as usize;
+    let entry = &ramfs().entries[index];
+    let mut out = [0u8; STAT_SIZE];
+    out[0..8].copy_from_slice(&(entry.bytes().len() as u64).to_le_bytes());
+    out[8..12].copy_from_slice(&entry.kind.to_le_bytes());
+    out[12..16].copy_from_slice(&entry.flags.to_le_bytes());
+    Ok(out)
+}
+
+/// `file_readdir(handle, buf, n)`: whole 32-byte records from the root.
+///
+/// The handle's offset is the number of the record to return next, so a listing is
+/// a sequence of calls that each say "the next few", and 0 means the end
+/// (`specs/ramfs.md` F17).
+pub fn readdir(handles: &mut [OpenFile], handle: u64, dst: &mut [u8]) -> Result<u64, i64> {
+    let slot = slot_of(handles, handle)?;
+    let ramfs = ramfs();
+    let index = handles[slot].entry.ok_or(EBADF)? as usize;
+    if ramfs.entries[index].kind != KIND_DIR {
+        return Err(ENOTDIR);
+    }
+    if dst.len() < DIRENT_SIZE {
+        return Err(EINVAL);
+    }
+    let records = dst.len() / DIRENT_SIZE;
+    let mut written = 0;
+    let mut cursor = handles[slot].offset as usize;
+    // Each call starts at the record the handle names, counts the entries that are
+    // not the directory itself, and stops when the caller's buffer is full.
+    let mut seen = 0;
+    for (position, entry) in ramfs.entries.iter().enumerate() {
+        if !entry.used || position == 0 {
+            continue;
+        }
+        if seen < cursor {
+            seen += 1;
+            continue;
+        }
+        if written / DIRENT_SIZE == records {
+            break;
+        }
+        let at = written;
+        dst[at..at + 4].copy_from_slice(&(position as u32).to_le_bytes());
+        dst[at + 4..at + 8].copy_from_slice(&entry.kind.to_le_bytes());
+        let name = &mut dst[at + 8..at + DIRENT_SIZE];
+        name.fill(0);
+        name[..entry.name_len].copy_from_slice(entry.name());
+        written += DIRENT_SIZE;
+        seen += 1;
+        cursor += 1;
+    }
+    handles[slot].offset = cursor as u64;
+    Ok(written as u64)
+}

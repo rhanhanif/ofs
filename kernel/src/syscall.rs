@@ -12,6 +12,7 @@
 use core::arch::{asm, global_asm};
 
 use crate::console;
+use crate::fs;
 use crate::sched;
 use crate::user;
 
@@ -34,11 +35,22 @@ const SYS_PROC_FORK: u64 = 0x0002;
 const SYS_PROC_EXEC: u64 = 0x0003;
 const SYS_PROC_WAIT: u64 = 0x0004;
 const SYS_PROC_GETPID: u64 = 0x0005;
+const SYS_FILE_OPEN: u64 = 0x0100;
+const SYS_FILE_CLOSE: u64 = 0x0101;
+const SYS_FILE_READ: u64 = 0x0102;
+const SYS_FILE_WRITE: u64 = 0x0103;
+const SYS_FILE_SEEK: u64 = 0x0104;
+const SYS_FILE_STAT: u64 = 0x0105;
+const SYS_FILE_READDIR: u64 = 0x0107;
 const SYS_LOG_WRITE: u64 = 0x0900;
 
 // --- Error codes (specs/syscall-ofs.md §6) ---------------------------------
+//
+// Only the ones this file raises itself. The file calls answer with the numbers in
+// `crate::fs`, which is where the failure reasons live: a filesystem that said "I
+// failed" and left the reason to its caller would be a filesystem whose failures
+// cannot be tested.
 
-const ENOENT: i64 = -2;
 const EFAULT: i64 = -7;
 const EINVAL: i64 = -11;
 const ENOSYS: i64 = -16;
@@ -473,13 +485,15 @@ fn proc_exec(path: u64, argv: u64, envp: u64) -> u64 {
         Ok(length) => length,
         Err(error) => return error as u64,
     };
-    if length == 0 {
-        // An empty path names nothing. `ENOENT` rather than `EINVAL`: the argument
-        // is well formed, the name does not exist.
-        return ENOENT as u64;
-    }
-    let Some(image) = user::image_named(&name[..length]) else {
-        return ENOENT as u64;
+    // The namespace decides, and it decides the same way for `exec` as for
+    // `file_open`: `EINVAL` for a path that is not a name (the empty one included),
+    // `ENOENT` for a name it does not have, `EISDIR` for the root, `EACCES` for a
+    // file that is not executable (`specs/ramfs.md` F2, F19). Answering differently
+    // in the two calls would make the same string mean different things depending on
+    // which syscall received it.
+    let image = match crate::fs::executable(&name[..length]) {
+        Ok(image) => image,
+        Err(error) => return error as u64,
     };
 
     // The arguments are read out of the caller's memory here, while it is still the
@@ -543,7 +557,131 @@ pub extern "C" fn ofs_syscall_dispatch(args: *const SyscallArgs) -> u64 {
         SYS_PROC_EXEC => proc_exec(args.a1, args.a2, args.a3),
         SYS_PROC_WAIT => proc_wait(args.a1, args.a2, args.a3),
         SYS_PROC_GETPID => sched::current_pid(),
+        SYS_FILE_OPEN => file_open(args.a1, args.a2, args.a3),
+        SYS_FILE_CLOSE => file_close(args.a1),
+        SYS_FILE_READ => file_read(args.a1, args.a2, args.a3),
+        SYS_FILE_WRITE => file_write(args.a1, args.a2, args.a3),
+        SYS_FILE_SEEK => file_seek(args.a1, args.a2 as i64, args.a3 as u32),
+        SYS_FILE_STAT => file_stat(args.a1, args.a2),
+        SYS_FILE_READDIR => file_readdir(args.a1, args.a2, args.a3),
         SYS_LOG_WRITE => log_write(args.a1 as u32, args.a2, args.a3),
         _ => ENOSYS as u64,
+    }
+}
+
+/// Returns a user buffer the kernel may write, or `EFAULT`.
+///
+/// The same checks as `user_bytes`, with the writability this time: a read into a
+/// read-only page is a kernel page fault, so it has to be refused before the copy
+/// rather than after (`specs/ramfs.md` F11).
+fn user_bytes_mut(address: u64, length: u64) -> Result<&'static mut [u8], i64> {
+    if length == 0 {
+        return Ok(&mut []);
+    }
+    if address >= user::LIMIT {
+        return Err(EFAULT);
+    }
+    let Some(end) = address.checked_add(length) else {
+        return Err(EFAULT);
+    };
+    if end > user::LIMIT {
+        return Err(EFAULT);
+    }
+    if !crate::mem::paging::user_pages_writable(address, end) {
+        return Err(EFAULT);
+    }
+    // SAFETY: every page in the range is mapped and writable from ring 3, and no
+    // other process can reach this one's window. Handed back as `'static` for the
+    // same reason as `user_bytes`: the pages outlive the call, and the caller must
+    // not keep the slice.
+    Ok(unsafe { core::slice::from_raw_parts_mut(address as *mut u8, length as usize) })
+}
+
+/// The most bytes one `file_*` call moves. A program may ask for more; it is told
+/// no rather than given a copy that would block the kernel for a while.
+const MAX_FILE_IO: u64 = 64 * 1024;
+
+/// `file_open(path, flags, mode)`.
+fn file_open(path: u64, flags: u64, mode: u64) -> u64 {
+    let mut name = [0u8; 64];
+    let length = match user_cstring(path, &mut name) {
+        Ok(length) => length,
+        Err(error) => return error as u64,
+    };
+    match fs::open(sched::handles(), &name[..length], flags as u32, mode as u32) {
+        Ok(handle) => handle,
+        Err(error) => error as u64,
+    }
+}
+
+/// `file_close(handle)`.
+fn file_close(handle: u64) -> u64 {
+    match fs::close(sched::handles(), handle) {
+        Ok(value) => value,
+        Err(error) => error as u64,
+    }
+}
+
+/// `file_read(handle, buf, n)`.
+fn file_read(handle: u64, buffer: u64, count: u64) -> u64 {
+    if count > MAX_FILE_IO {
+        return EINVAL as u64;
+    }
+    let Ok(dst) = user_bytes_mut(buffer, count) else {
+        return EFAULT as u64;
+    };
+    match fs::read(sched::handles(), handle, dst) {
+        Ok(bytes) => bytes,
+        Err(error) => error as u64,
+    }
+}
+
+/// `file_write(handle, buf, n)`.
+fn file_write(handle: u64, buffer: u64, count: u64) -> u64 {
+    if count > MAX_FILE_IO {
+        return EINVAL as u64;
+    }
+    let Ok(src) = user_bytes(buffer, count) else {
+        return EFAULT as u64;
+    };
+    match fs::write(sched::handles(), handle, src) {
+        Ok(bytes) => bytes,
+        Err(error) => error as u64,
+    }
+}
+
+/// `file_seek(handle, offset, whence)`.
+fn file_seek(handle: u64, offset: i64, whence: u32) -> u64 {
+    match fs::seek(sched::handles(), handle, offset, whence) {
+        Ok(offset) => offset,
+        Err(error) => error as u64,
+    }
+}
+
+/// `file_stat(handle, buf)`.
+fn file_stat(handle: u64, buffer: u64) -> u64 {
+    let Ok(out) = user_bytes_mut(buffer, fs::STAT_SIZE as u64) else {
+        return EFAULT as u64;
+    };
+    match fs::stat(sched::handles(), handle) {
+        Ok(record) => {
+            out.copy_from_slice(&record);
+            0
+        }
+        Err(error) => error as u64,
+    }
+}
+
+/// `file_readdir(handle, buf, n)`.
+fn file_readdir(handle: u64, buffer: u64, count: u64) -> u64 {
+    if count > MAX_FILE_IO {
+        return EINVAL as u64;
+    }
+    let Ok(dst) = user_bytes_mut(buffer, count) else {
+        return EFAULT as u64;
+    };
+    match fs::readdir(sched::handles(), handle, dst) {
+        Ok(bytes) => bytes,
+        Err(error) => error as u64,
     }
 }

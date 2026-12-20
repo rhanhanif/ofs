@@ -148,6 +148,40 @@ check_kernel() {
     check_marker "$log" "[ofs-kernel] sched: pid 8 exited with status 66" || fail=1
     check_marker "$log" "[ofs-kernel] sched: exec self test passed" || fail=1
 
+    # --- ramfs: the namespace and the file calls ---------------------------
+    # specs/ramfs.md §5 maps each marker to the requirement it proves.
+    # F4: the boot seed set, in the order it was created.
+    check_marker "$log" "[ofs-kernel] fs: 8 entries, 6 of them images" || fail=1
+    # F10/F16: a name selected a file, and what was read was what it holds.
+    check_marker "$log" "[ofs-user pid 9] read the seeded file" || fail=1
+    # F15: the offset moved with the seek, not with something else.
+    check_marker "$log" "[ofs-user pid 9] seek moved the offset" || fail=1
+    # F5: a closed handle is `EBADF`, not a second life.
+    check_marker "$log" "[ofs-user pid 9] a closed handle is not a handle" || fail=1
+    # F12: a file the program wrote itself.
+    check_marker "$log" "[ofs-user pid 9] wrote and read back its own file" || fail=1
+    # F13: a read-only entry refused the write and kept its bytes.
+    check_marker "$log" "[ofs-user pid 9] a read-only entry kept its bytes" || fail=1
+    # F17: a buffer too small for a record is refused, and moves nothing.
+    check_marker "$log" "[ofs-user pid 9] a short buffer gets no half record" || fail=1
+    # F4/F17: the namespace lists what it has, in creation order.
+    check_marker "$log" "[ofs-user pid 9] the namespace lists what it has" || fail=1
+    # F18: a directory handle cannot be read and a file handle cannot be listed.
+    check_marker "$log" "[ofs-user pid 9] the wrong kind of handle is refused" || fail=1
+    # F11: the range is checked before the first byte is copied.
+    check_marker "$log" "[ofs-user pid 9] a bad pointer is not a buffer" || fail=1
+    # F19: exec takes a file, and only an executable one.
+    check_marker "$log" "[ofs-user pid 9] exec refuses what is not an image" || fail=1
+    # F2: a name longer than the namespace allows.
+    check_marker "$log" "[ofs-user pid 9] a long name is refused" || fail=1
+    # F7: the child has the same body and its own offset.
+    check_marker "$log" "[ofs-user pid 9] a forked child shares the body, not the offset" || fail=1
+    # F5/F14/F20: both tables are limits, and both refuse rather than truncate.
+    check_marker "$log" "[ofs-user pid 9] the tables fill and refuse" || fail=1
+    # F9: nothing is still open once the process that held it has ended.
+    check_marker "$log" "[ofs-kernel] fs: 0 handles open, 16 inodes, 24 bytes owned" || fail=1
+    check_marker "$log" "[ofs-kernel] fs self test passed" || fail=1
+
     check_marker "$log" "[ofs-kernel] P1 slice complete" || fail=1
 
     if grep -qF -- "[ofs-kernel] PANIC" "$log"; then

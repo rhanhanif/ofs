@@ -194,6 +194,29 @@ rules). In ABI terms:
 - The pid, the parent and the process-table slot survive; the kernel stack does
   too, and is empty when the new image starts.
 
+### 7.3 `file_*`
+
+[`ramfs.md`](ramfs.md) is normative for the namespace, the bodies and the offset
+rules. In ABI terms:
+
+- `file_open(path, flags, mode)` returns a handle in `1..=8`, or `ENOENT`,
+  `EACCES`, `EINVAL` or `ENOSPC`. `flags` is `O_RDONLY` (0), `O_WRONLY` (1),
+  `O_RDWR` (2), optionally `| O_CREAT` (0x40) and `| O_TRUNC` (0x200); any other bit
+  is `EINVAL`. `mode` is accepted and ignored in this slice.
+- `file_read` and `file_write` take `(handle, buf, n)` and return the number of
+  bytes moved, `0` at end of file, or `EBADF`, `EACCES`, `EISDIR`, `ENOSPC`,
+  `EFAULT`.
+- `file_seek(handle, offset, whence)` returns the new offset; `whence` is 0 (set),
+  1 (current) or 2 (end).
+- `file_stat(handle, buf)` writes 16 bytes: `u64 size`, `u32 kind`, `u32 flags`,
+  where kind is 1 for a file and 2 for a directory and flags is bit 0 read-only,
+  bit 1 executable.
+- `file_readdir(handle, buf, n)` writes 32-byte records — `u32 ino`, `u32 kind`,
+  `u8 name[24]` — and returns the number of bytes written, `0` at the end, or
+  `EINVAL` when `n` is smaller than one record.
+- `file_unlink`, `file_mkdir`, `file_rename`, `file_statat`, `file_ioctl`,
+  `file_sync`, `mount` and `umount` keep their numbers and return `ENOSYS`.
+
 ## 8. Compliance tests
 
 | ID | Test |
@@ -205,3 +228,4 @@ rules). In ABI terms:
 | `[syscall/7.3]` | `proc_wait` blocks on a live child, is resumed when it ends, and returns `ECHILD` for a pid that is not its child |
 | `[syscall/7.4]` | negative tests for all capability-gated calls |
 | `[syscall/7.2]` | `proc_exec` never returns on success; `ENOENT` for an unknown name, `EFAULT` for an unreadable pointer, `EINVAL` past the argument limits |
+| `[syscall/7.3]` | `file_*`: open/read/write/seek/stat/readdir round-trip, `EBADF` on a closed handle, `ENOENT`, `EACCES`, `EISDIR`, `ENOTDIR`, `EFAULT`, `ENOSPC` at the table and size limits |
