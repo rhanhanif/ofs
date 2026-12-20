@@ -131,12 +131,48 @@ The table above is the target. Today the kernel has, in its own code:
 - a bitmap physical frame allocator covering up to 8 GiB, safe against double
   free, feeding frames through the direct map;
 - a text console on the boot framebuffer, mirrored to serial, with a font stored
-  as an editable 5x7 grid.
+  as an editable 5x7 grid;
+- the 8259 pair remapped to `0x20..0x2F` and masked, so no legacy IRQ can arrive
+  on an exception vector;
+- the local APIC located through the ACPI MADT (RSDT or XSDT, checksummed),
+  enabled through `IA32_APIC_BASE`, with its MMIO window mapped into the direct
+  map first because it sits above the guaranteed region;
+- a 100 Hz periodic local APIC timer, calibrated against the PIT, driving a tick
+  counter through a real interrupt gate: the kernel now returns from asynchronous
+  interrupts, not only from faults it provoked.
 
 The layout and its invariants are normative in
 [`specs/address-space.md`](../specs/address-space.md). The buddy allocator, the
 heap, demand paging and the per-process VMA tree are P1 work and replace these
 pieces without changing that layout.
+
+#### 2.1.2 Interrupts and time
+
+[`specs/interrupts.md`](../specs/interrupts.md) is the contract. The short
+version:
+
+```
+0x00..0x1F   CPU exceptions
+0x20..0x2F   the 8259s live here and are always masked
+0x40..0x4F   APIC interrupt slots (16); 0x40 is the timer
+0xFF         catch-all, reported rather than silently ignored
+```
+
+Discovery goes RSDP → XSDT or RSDT → MADT, and every table is checksummed
+before its contents are used. The local APIC base comes from the MADT, not from
+the architectural default, and the MSR is read back and compared: firmware may
+move it, and the MSR is the authority. `CPUID.1:EDX[9]` is checked before any
+APIC register is touched, so a machine without one stops with a message instead
+of faulting on an unmapped MMIO page.
+
+The timer is calibrated rather than assumed, because the PIT frequency is a
+documented constant (1.193182 MHz) and the APIC bus frequency is not. A 10 ms
+PIT one-shot on channel 2 runs alongside an APIC one-shot from `0xFFFF_FFFF`;
+when the PIT output rises, the difference is the APIC count for 10 ms, which
+becomes the periodic reload value for 100 Hz. The result is checked against a
+plausible lower bound, and the self test then proves four separate things: the
+interrupt fires, it keeps firing, `cli` really stops the counter, and `sti`
+starts it again.
 
 ### 2.2 Memory management
 

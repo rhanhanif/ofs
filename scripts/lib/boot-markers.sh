@@ -49,6 +49,19 @@ check_kernel() {
     check_marker "$log" "page fault handler recovered" || fail=1
     check_marker "$log" "resuming after breakpoint" || fail=1
     check_marker "$log" "[ofs-kernel] console self test passed" || fail=1
+
+    # --- interrupts: the machine can now preempt the kernel ---------------
+    # specs/interrupts.md §5 maps each of these to the requirement it proves.
+    check_marker "$log" "[ofs-kernel] pic: remapped and masked" || fail=1
+    check_marker "$log" "[ofs-kernel] acpi: rsdp ok" || fail=1
+    check_marker "$log" "[ofs-kernel] acpi: madt lapic" || fail=1
+    check_marker "$log" "[ofs-kernel] apic: enabled at" || fail=1
+    check_marker "$log" "[ofs-kernel] timer: calibrated" || fail=1
+    check_marker "$log" "[ofs-kernel] timer: 100 Hz periodic" || fail=1
+    check_marker "$log" "[ofs-kernel] interrupts: enabling" || fail=1
+    check_marker "$log" "[ofs-kernel] timer self test: " || fail=1
+    check_marker "$log" "[ofs-kernel] timer self test passed" || fail=1
+
     check_marker "$log" "[ofs-kernel] P1 slice complete" || fail=1
 
     if grep -qF -- "[ofs-kernel] PANIC" "$log"; then

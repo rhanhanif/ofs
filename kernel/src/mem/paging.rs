@@ -323,6 +323,41 @@ fn out_of_tables() -> u64 {
     crate::panic::panic_now("out of static page tables")
 }
 
+/// Maps an MMIO window into the direct map so the kernel can reach it.
+///
+/// Memory-mapped devices are not described by the firmware memory map, so the
+/// direct map built in `init` stops below them: the local APIC, for instance,
+/// sits at 4.17 GiB while the guaranteed region is the first 4 GiB. Callers map
+/// the window they are about to touch and reach it through `phys_to_virt`.
+///
+/// Returns the number of 2 MiB pages added; a page that was already mapped is
+/// counted too, because the window is mapped either way.
+pub fn map_mmio(phys: u64, len: u64) -> u64 {
+    let pml4 = (&raw mut PML4) as *mut PageTable;
+    let start = align_down(phys, HUGE_PAGE_SIZE);
+    let end = phys.saturating_add(len);
+
+    let added = map_direct(pml4, start, end).unwrap_or_else(|_| out_of_tables());
+
+    // SAFETY: single-threaded bring-up; the counter is only read for reporting.
+    unsafe {
+        HHDM_ENTRIES += added;
+    }
+
+    // The new entries were written while the CPU was running with the old
+    // translations cached. A device register read right after this must not hit a
+    // stale "not present" entry, so reload CR3 rather than trying to be clever.
+    // SAFETY: reloading CR3 with its own value flushes the TLB and changes nothing
+    // else.
+    unsafe {
+        let cr3: u64;
+        asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+        asm!("mov cr3, {}", in(reg) cr3, options(nomem, nostack, preserves_flags));
+    }
+
+    added
+}
+
 /// Translates a physical address to the direct map.
 pub const fn phys_to_virt(phys: u64) -> u64 {
     HHDM_BASE + phys

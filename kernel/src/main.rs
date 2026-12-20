@@ -12,15 +12,18 @@
 //!    for physical memory;
 //! 5. the physical frame allocator hands out frames that survive a write-back
 //!    through the direct map, and takes them back;
-//! 6. text reaches the screen, not just the serial port.
+//! 6. text reaches the screen, not just the serial port;
+//! 7. the local APIC, found through ACPI, delivers a periodic timer interrupt and
+//!    the kernel returns from it with interrupts on.
 //!
-//! Specs: specs/boot-protocol.md, specs/syscall-ofs.md
+//! Specs: specs/boot-protocol.md, specs/address-space.md, specs/interrupts.md
 
 #![no_std]
 #![no_main]
 
 use core::arch::{asm, global_asm};
 
+mod acpi;
 mod bootinfo;
 mod console;
 mod cpu;
@@ -28,6 +31,7 @@ mod font;
 mod mem;
 mod panic;
 mod serial;
+mod time;
 
 use bootinfo::{BootInfo, BOOT_VERSION, BOOT_INFO_SIZE};
 use mem::frame;
@@ -121,6 +125,50 @@ fn print_kib(bytes: u64) {
 fn print_mib(bytes: u64) {
     console::print_dec(bytes / 1024 / 1024);
     console::print(" MiB");
+}
+
+// ---------------------------------------------------------------------------
+// Interrupts
+// ---------------------------------------------------------------------------
+
+/// Discovers the interrupt controllers, starts the timer, and turns interrupts on.
+///
+/// This is where the kernel stops being a program that runs to completion and
+/// becomes something that can be interrupted. Requirements:
+/// `specs/interrupts.md` R8–R17.
+fn interrupt_self_test(bi: &BootInfo) {
+    // --- the RSDP the loader found ----------------------------------------
+    let rsdp = bi.acpi_rsdp;
+    match acpi::apic_info(rsdp) {
+        Ok(info) => {
+            console::print("[ofs-kernel] acpi: rsdp ok at ");
+            console::print_hex(rsdp);
+            console::println("");
+            acpi::report(&info);
+
+            // --- the local APIC -------------------------------------------
+            cpu::apic::init(info.lapic_base);
+
+            // --- the timer, and its handler ------------------------------
+            time::register_handler();
+            cpu::apic::start_timer(cpu::irq::TIMER_VECTOR);
+
+            console::print("[ofs-kernel] interrupts: enabling, timer on vector ");
+            console::print_hex(cpu::irq::TIMER_VECTOR as u64);
+            console::println("");
+            time::enable_interrupts();
+
+            time::self_test();
+        }
+        Err(error) => {
+            // No fallback yet. The PIT/PIC path would have to be written for a
+            // machine this old, and pretending to have time when we do not would
+            // be worse than stopping: the scheduler in P1 depends on the tick.
+            console::print("[ofs-kernel] FATAL: ");
+            console::println(error.message());
+            halt(0x13);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -248,6 +296,15 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     // --- 5. exception self test ------------------------------------------
     cpu::idt::self_test();
 
+    // --- 6. hardware interrupts ------------------------------------------
+    // Order matters: the 8259s must be out of the way before any vector can
+    // arrive, the APIC must be enabled before its timer is programmed, and the
+    // timer's handler must be registered before `sti`.
+    cpu::pic::init();
+    interrupt_self_test(bi);
+
+    // --- 7. the screen really has text on it ------------------------------
+
     // --- 6. the screen really has text on it ------------------------------
     let ink = console::self_test();
     console::print("[ofs-kernel] console self test: ");
@@ -258,7 +315,7 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     }
     console::println("[ofs-kernel] console self test passed");
 
-    // --- 7. summary -------------------------------------------------------
+    // --- 8. summary -------------------------------------------------------
     let (total_frames, free_frames) = frame::stats();
     let (identity_pages, direct_pages) = mem::paging::stats();
 

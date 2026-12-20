@@ -51,6 +51,21 @@ Memory (paging, heap, demand paging, COW fork) · APIC, timers, SMP · scheduler
 native syscalls · ELF loader · user mode · early `ofs-libc` · shell · ramfs ·
 PS/2, serial and framebuffer console.
 
+**Progress**
+
+| Item | State |
+|---|---|
+| 8259 remap and mask; APIC vectors kept clear of the exception range | done |
+| ACPI RSDP → XSDT/RSDT → MADT, checksummed, MADT length validated | done |
+| Local APIC enable through the MSR, MMIO window mapped on demand | done |
+| 100 Hz periodic APIC timer calibrated against the PIT, tick counter | done |
+| Interrupt self test: fires, repeats, honours `cli`/`sti` | done |
+| IO APIC programming (no device interrupts needed yet) | not started |
+| SMP: AP trampoline, per-CPU data | not started |
+| Heap, demand paging, VMA tree | not started |
+| Scheduler, user mode, native syscalls | not started |
+| TSC/HPET timebase, tickless idle | not started |
+
 **Acceptance:** `fork`/`exec`/`wait`/`pipe` suite passes; shell provides `ls`,
 `cat`, `echo`, `ps`; one hour of stress without a crash; boot under 2 seconds.
 **Demo:** interactive shell on an old laptop.

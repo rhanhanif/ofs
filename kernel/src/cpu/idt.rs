@@ -12,6 +12,7 @@ use core::arch::{asm, global_asm};
 
 use crate::console;
 use crate::cpu::gdt;
+use crate::cpu::irq;
 
 /// Saved machine state, in the exact order the assembly stub pushes it.
 ///
@@ -106,6 +107,34 @@ isr_default:
     push 0
     push 0xFF
     jmp isr_common
+
+    /* APIC interrupt slots: one stub per slot, each pushing its own number so the
+       dispatcher knows which line fired. `specs/interrupts.md` §4 reserves
+       0x40..0x4F for this. */
+    .macro IRQ_STUB num
+    .global isr_irq\num
+isr_irq\num:
+    push 0
+    push 0x40 + \num
+    jmp isr_common
+    .endm
+
+    IRQ_STUB 0
+    IRQ_STUB 1
+    IRQ_STUB 2
+    IRQ_STUB 3
+    IRQ_STUB 4
+    IRQ_STUB 5
+    IRQ_STUB 6
+    IRQ_STUB 7
+    IRQ_STUB 8
+    IRQ_STUB 9
+    IRQ_STUB 10
+    IRQ_STUB 11
+    IRQ_STUB 12
+    IRQ_STUB 13
+    IRQ_STUB 14
+    IRQ_STUB 15
 
 isr_common:
     cli
@@ -208,6 +237,23 @@ extern "C" {
     fn isr31();
     fn isr_default();
 
+    fn isr_irq0();
+    fn isr_irq1();
+    fn isr_irq2();
+    fn isr_irq3();
+    fn isr_irq4();
+    fn isr_irq5();
+    fn isr_irq6();
+    fn isr_irq7();
+    fn isr_irq8();
+    fn isr_irq9();
+    fn isr_irq10();
+    fn isr_irq11();
+    fn isr_irq12();
+    fn isr_irq13();
+    fn isr_irq14();
+    fn isr_irq15();
+
     pub fn ofs_fault_probe() -> u64;
     fn ofs_fault_probe_fault();
     fn ofs_breakpoint_probe();
@@ -217,6 +263,12 @@ static EXCEPTION_STUBS: [unsafe extern "C" fn(); 32] = [
     isr0, isr1, isr2, isr3, isr4, isr5, isr6, isr7, isr8, isr9, isr10, isr11, isr12, isr13, isr14,
     isr15, isr16, isr17, isr18, isr19, isr20, isr21, isr22, isr23, isr24, isr25, isr26, isr27,
     isr28, isr29, isr30, isr31,
+];
+
+/// One stub per APIC interrupt slot, in vector order.
+static IRQ_STUBS: [unsafe extern "C" fn(); irq::IRQ_SLOTS] = [
+    isr_irq0, isr_irq1, isr_irq2, isr_irq3, isr_irq4, isr_irq5, isr_irq6, isr_irq7, isr_irq8,
+    isr_irq9, isr_irq10, isr_irq11, isr_irq12, isr_irq13, isr_irq14, isr_irq15,
 ];
 
 #[repr(C)]
@@ -278,8 +330,13 @@ pub fn init() {
         };
         set_gate(vector, *stub as u64, gdt::ist_for(vector), dpl);
     }
+    // Everything from 32 up starts as the reporting catch-all, then the APIC
+    // slots are replaced with their own stubs.
     for vector in 32..IDT_ENTRIES {
         set_gate(vector, isr_default as *const () as u64, 0, 0);
+    }
+    for (index, stub) in IRQ_STUBS.iter().enumerate() {
+        set_gate(irq::IRQ_BASE as usize + index, *stub as u64, 0, 0);
     }
 
     // SAFETY: the address of a static; it is never moved.
@@ -370,6 +427,16 @@ pub extern "C" fn ofs_exception_dispatch(frame: *mut InterruptFrame) {
     // SAFETY: the stub built this frame on the current stack and passed its
     // address directly.
     let f = unsafe { &mut *frame };
+
+    // Hardware interrupts share the frame layout and the return path with the
+    // exceptions, but not the handling: they are expected, frequent, and must not
+    // print anything.
+    if f.vector >= irq::IRQ_BASE as u64
+        && f.vector < (irq::IRQ_BASE as usize + irq::IRQ_SLOTS) as u64
+    {
+        irq::ofs_irq_dispatch(f.vector);
+        return;
+    }
 
     console::print("\n[ofs-kernel] exception ");
     console::print_dec(f.vector);
