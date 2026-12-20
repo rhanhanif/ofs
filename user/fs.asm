@@ -17,6 +17,8 @@ default rel
 %define SYS_PROC_FORK    0x0002
 %define SYS_PROC_EXEC    0x0003
 %define SYS_PROC_WAIT    0x0004
+%define SYS_PROC_GETPID  0x0005
+%define SYS_PROC_LIST    0x0007
 %define SYS_FILE_OPEN    0x0100
 %define SYS_FILE_CLOSE   0x0101
 %define SYS_FILE_READ    0x0102
@@ -71,6 +73,7 @@ default rel
 %define STATUS_SHORT_DIR     0x9A
 %define STATUS_EXEC_NOT_IMAGE 0x9B
 %define STATUS_HANDLE_FULL   0x9C
+%define STATUS_LIST          0x9D
 
 section .text
 global _start
@@ -392,6 +395,62 @@ _start:
     mov     rdx, message_efault_len
     syscall
 
+; --- the process table is a buffer like any other ---------------------------
+; `proc_list(buf, n)` fills a caller's buffer, so it has the two refusals a read
+; has and one of its own: a length that is not a whole record is refused rather
+; than rounded, because a truncated record is a number the caller would have to
+; guess about (`specs/shell.md` S11).
+    mov     rax, SYS_PROC_LIST
+    lea     rdi, [list_buffer]
+    mov     esi, 24                     ; one and a half records
+    syscall
+    cmp     rax, EINVAL
+    jne     .fail_list
+
+    mov     rax, SYS_PROC_LIST
+    mov     rdi, UNMAPPED
+    mov     esi, 16
+    syscall
+    cmp     rax, EFAULT
+    jne     .fail_list
+
+; A whole table, and one check that proves the records are records: this process
+; must be one of them, with its own pid in the first four bytes of its own record.
+    mov     rax, SYS_PROC_LIST
+    lea     rdi, [list_buffer]
+    mov     esi, 256
+    syscall
+    test    rax, rax
+    js      .fail_list
+    jz      .fail_list
+    test    al, 15                      ; whole records or nothing
+    jnz     .fail_list
+    mov     [list_bytes], rax
+
+    mov     rax, SYS_PROC_GETPID
+    syscall
+    mov     [list_pid], eax
+    xor     r10, r10
+.scan_table:
+    cmp     r10, [list_bytes]
+    jae     .fail_list                  ; not in the table it was given
+    mov     eax, [list_buffer + r10]
+    cmp     eax, [list_pid]
+    je      .found_self
+    add     r10, 16
+    jmp     .scan_table
+.found_self:
+; The state is a number the ABI names, and this process is running while it reads
+; its own record (`specs/shell.md` S10).
+    cmp     dword [list_buffer + r10 + 8], 2
+    jne     .fail_list
+
+    mov     rax, SYS_LOG_WRITE
+    xor     edi, edi
+    lea     rsi, [message_list]
+    mov     rdx, message_list_len
+    syscall
+
 ; --- exec takes only an executable file ------------------------------------
 ; `motd` is a file, and exec must still refuse it: what a name selects is not what
 ; `exec` accepts (`specs/ramfs.md` F19).
@@ -668,6 +727,9 @@ _start:
 .fail_enotdir:
     mov     edi, STATUS_ENOTDIR
     jmp     .die
+.fail_list:
+    mov     edi, STATUS_LIST
+    jmp     .die
 .fail_efault:
     mov     edi, STATUS_EFAULT
     jmp     .die
@@ -836,6 +898,9 @@ message_not_image_len equ $ - message_not_image
 message_efault:
     db "a bad pointer is not a buffer", 0x0A
 message_efault_len equ $ - message_efault
+message_list:
+    db "the process table arrives in whole records", 0x0A
+message_list_len equ $ - message_list
 message_long:
     db "a long name is refused", 0x0A
 message_long_len equ $ - message_long
@@ -857,5 +922,11 @@ stat:
     resb 16
 name:
     resb 32
+list_buffer:
+    resb 256
+list_bytes:
+    resb 8
+list_pid:
+    resb 4
 handle_slots:
     resb 56

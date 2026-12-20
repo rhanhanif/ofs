@@ -396,6 +396,52 @@ passed the bad pointer as the handle instead of the buffer, and the test caught 
 mistake with `STATUS_READ`. The empty-pipe wait of P6 had no case at all until the
 break of it passed — which is the version of "test the test" that matters most.
 
+### 2.1.6 The shell, and the one call it needed
+
+P1's acceptance line ends with "shell provides `ls`, `cat`, `echo`, `ps`", and the
+interesting word is *provides*. A command that needs a `PATH`, an argument
+convention shared between programs, and a child that inherits the console is three
+decisions that belong to the slice that adds a second executable. So `sh` runs its
+four commands itself, out of one line format: a command word, one space, and an
+argument taken literally. `ls  motd` — two spaces — asks for a file whose name
+begins with a space and is told there is none, which is the assertion that the
+shell trims nothing, and `bogus arg` is reported as `bogus: no such command`,
+which is the assertion that an unknown command is named by its first word.
+
+Three of the four commands needed nothing new from the kernel: `ls` is
+`file_readdir` in a loop, `cat` is `file_read` in 256-byte chunks, `echo` is
+`tty_write`. `ps` is the one that did. There was no way for a ring-3 program to
+*look* at the process table — `proc_getpid` tells a process only about itself — so
+this slice adds `proc_list(buf, n)` at `0x0007`, the smallest call that answers the
+question: 16-byte records of pid, parent and state, as many as fit, and the number
+of bytes written.
+
+`proc_list` is the first call whose buffer is written *into* without a handle or a
+name in front of it, and so the first place a length has to be validated against
+the record size. It refuses a length that is not a whole number of records with
+`-EINVAL` and a buffer the caller may not write with `-EFAULT`, both before a byte
+is written. Those two refusals are checked in `user/fs.asm` rather than through
+the shell, because the shell is typed at by a human who has no way to make a
+mistake on purpose: the filesystem test asks for 24 bytes and gets `-EINVAL`, asks
+for 16 bytes at an unmapped address and gets `-EFAULT`, and then asks for a whole
+table and finds its own pid in the running state. Breaking the buffer check
+produces `PANIC: unhandled cpu exception` — a kernel writing to a user address it
+never validated faults at CPL0 — which is the difference between an unchecked
+pointer here and a refused one.
+
+The state numbers are written into the ABI as `1..4` instead of being taken from
+the kernel's `State` enum's order. An enum's order is an implementation detail that
+any reordering would silently change; a number in `specs/syscall-ofs.md` is a
+decision that has to be changed on purpose.
+
+One assertion was written, broken, and removed. A command that opens a handle
+should close it, but `exit_current` closes everything a process leaves behind
+(`specs/pipe.md` P12), so a leak inside the shell is invisible from outside: the
+check happens after the process that would have leaked has ended, and eight
+handles are more than one session of four commands can exhaust. The requirement
+stays in the spec as an implementation rule; the break that showed it is
+unobservable is recorded in `specs/shell.md` §5.1 next to the ones that are not.
+
 ### 2.2 Memory management
 
 - Physical allocator: buddy plus per-CPU page cache.

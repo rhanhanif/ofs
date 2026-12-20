@@ -69,7 +69,7 @@ struct Keystroke {
     character: u8,
 }
 
-const MAX_KEYSTROKES: usize = 32;
+const MAX_KEYSTROKES: usize = 160;
 
 static mut KEYSTROKES: [Option<Keystroke>; MAX_KEYSTROKES] = [const { None }; MAX_KEYSTROKES];
 static mut ARMED: usize = 0;
@@ -130,7 +130,12 @@ pub fn self_test() {
     console::println("[ofs-kernel] tty self test passed");
 }
 
-/// Types `echo hi`, then `bogus`, then `exit`, and requires status 0.
+/// Types a session at the shell and requires status 0.
+///
+/// Every line is a check of `specs/shell.md`: the four commands, the two refusals
+/// that tell a missing name from a file, the double space that proves an argument
+/// is taken literally, and the two-word line that proves an unknown command is
+/// reported by its first word (`S2`, `S3`, `S4`–`S8`).
 fn shell_test() {
     sched::reset_outcomes();
     sched::reset_block_stats();
@@ -139,10 +144,11 @@ fn shell_test() {
         crate::panic::panic_now("cannot create the shell process");
     }
 
-    // Three lines: one the shell knows, one it must refuse, and the one that ends
-    // it. The spaces are in the middle because a shell that trims nothing should
-    // still see them, and `hi` must survive into its output.
-    const TYPED: &[u8] = b"echo hi\nbogus\nexit\n";
+    // `ls  motd` has two spaces on purpose: the argument is the bytes after the
+    // first one, so the name it tries is ` motd` and the answer is "no such file".
+    // A shell that trimmed would report `ls: motd: not a directory` instead, which
+    // is the marker this line exists to rule out.
+    const TYPED: &[u8] = b"echo hi\nls\ncat motd\nps\ncat nosuch\nls motd\nls  motd\ncat aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nhelp\nbogus arg\n \nexit\n";
     let base = time::ticks() + 30;
     for (index, character) in TYPED.iter().enumerate() {
         // Three ticks apart: enough for the handler to take each byte out of the

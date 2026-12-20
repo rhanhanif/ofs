@@ -35,6 +35,7 @@ const SYS_PROC_FORK: u64 = 0x0002;
 const SYS_PROC_EXEC: u64 = 0x0003;
 const SYS_PROC_WAIT: u64 = 0x0004;
 const SYS_PROC_GETPID: u64 = 0x0005;
+const SYS_PROC_LIST: u64 = 0x0007;
 const SYS_FILE_OPEN: u64 = 0x0100;
 const SYS_FILE_CLOSE: u64 = 0x0101;
 const SYS_FILE_READ: u64 = 0x0102;
@@ -585,6 +586,7 @@ pub extern "C" fn ofs_syscall_dispatch(args: *const SyscallArgs) -> u64 {
         SYS_PROC_EXEC => proc_exec(args.a1, args.a2, args.a3),
         SYS_PROC_WAIT => proc_wait(args.a1, args.a2, args.a3),
         SYS_PROC_GETPID => sched::current_pid(),
+        SYS_PROC_LIST => proc_list(args.a1, args.a2),
         SYS_FILE_OPEN => file_open(args.a1, args.a2, args.a3),
         SYS_FILE_CLOSE => file_close(args.a1),
         SYS_FILE_READ => file_read(args.a1, args.a2, args.a3),
@@ -679,6 +681,21 @@ fn file_write(handle: u64, buffer: u64, count: u64) -> u64 {
         Ok(bytes) => bytes,
         Err(error) => error as u64,
     }
+}
+
+/// `proc_list(buf, n)`: 16-byte records for the processes that exist.
+///
+/// The buffer is checked before anything is written, so a refused call leaves the
+/// caller's memory alone and returns a number it can distinguish from a short
+/// write (`specs/shell.md` S11).
+fn proc_list(buffer: u64, length: u64) -> u64 {
+    if length == 0 || length % 16 != 0 {
+        return EINVAL as u64;
+    }
+    let Ok(destination) = user_bytes_mut(buffer, length) else {
+        return EFAULT as u64;
+    };
+    sched::list_processes(destination) as u64
 }
 
 /// `pipe(pair)`: makes a pipe, and writes its two handles into `pair`.

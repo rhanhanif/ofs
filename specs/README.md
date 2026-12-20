@@ -30,6 +30,7 @@ document changes first.
 | [`exec.md`](exec.md) | `proc_exec`: replacing a process's image, argument passing | draft |
 | [`ramfs.md`](ramfs.md) | Flat in-memory namespace, handles, `file_*` calls | draft |
 | [`pipe.md`](pipe.md) | Anonymous pipes: the ring, the end counts, blocking and end of file | draft |
+| [`shell.md`](shell.md) | The shell's line, its four commands, and `proc_list` | draft |
 | [`higher-half.md`](higher-half.md) | Kernel at `0xFFFF_FFFF_8000_0000`, no identity map | draft |
 | [`syscall-ofs.md`](syscall-ofs.md) | Native syscall numbering and conventions | draft |
 | [`linux-abi.md`](linux-abi.md) | Linux syscall coverage, personality rules, vDSO | draft |

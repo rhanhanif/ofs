@@ -280,9 +280,8 @@ the firmware loads itself. For a BIOS USB stick, write `build/bios/ofs-bios.img`
   echoes nothing: what appears on screen is what the program prints, which is why
   the same slice adds `tty_write`, a raw byte channel with no pid prefix. And the
   shell is a real ring-3 program: it prompts, echoes as it reads, handles
-  backspace, runs `echo`, `help` and `exit`, and says `bogus: no such command` to
-  everything else — the boot test asserts the transcript, not the code that
-  produced it.
+  backspace, and says `bogus: no such command` to what it does not know — the boot
+  test asserts the transcript, not the code that produced it.
 - and two processes can **talk to each other** without naming each other: `pipe`
   makes one queue and two handles, the program forks, and 1025 bytes — one more
   than the queue holds — go from the writer to the reader without a single byte
@@ -293,6 +292,17 @@ the firmware loads itself. For a BIOS USB stick, write `build/bios/ofs-bios.img`
   it is `-EINVAL`, and a process that ends closes its ends — the test forks a child
   that dies without writing, and the read that was waiting for it returns zero
   instead of waiting for a process that no longer exists.
+- and the shell **shows what the kernel has**: `ls` lists the namespace one name per
+  line, `cat` prints a file and nothing else, `ps` prints the process table with the
+  pid, the parent and the state, and `echo`, `help` and `exit` are still there. The
+  line is a word, one space, and an argument taken literally — `ls  motd` asks for a
+  name with a leading space and is told `no such file`, which is how the boot test
+  knows the shell trims nothing. `ps` needs one call the kernel did not have, and it
+  is the smallest one that answers the question: `proc_list` fills a buffer with
+  16-byte records and says how many bytes it wrote, refusing a length that is not a
+  whole record and a buffer the caller may not write before it writes anything. That
+  refusal is checked from the other side of the boundary too: the filesystem test
+  asks for 24 bytes, gets `-EINVAL`, and then finds its own pid in a whole table.
 
 ![P1 boot slice console](docs/images/p1-console.png)
 
@@ -306,9 +316,10 @@ OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd make test
 ### Not there yet
 
 SMP, demand paging, threads, priorities, and the UEFI secure-boot/Ed25519 path.
-Those are the next slices. The shell still runs its commands itself: `ls`, `cat`,
-`echo` and `ps` are the last of the P1 acceptance line, and they want the filesystem
-to have a directory worth listing.
+Those are the next slices. The shell runs its commands itself, and that is now the
+end of the P1 acceptance line rather than a gap: there is no `PATH`, no running a
+program by name, no redirection and no pipeline, even though the kernel has a pipe
+that would carry one.
 The keyboard driver keeps no modifier state, so `Shift`+`a` is `a`; the layout is compiled in; `E0`
 keys produce nothing, and key repeat is not synthesized. The filesystem has one
 directory and no `unlink`, so a body a program writes is never returned: the 64
@@ -325,4 +336,5 @@ keyboard reaches a buffer the kernel can read, which
 [`specs/keyboard.md`](specs/keyboard.md) documents, and a process can wait for that
 key and be woken by it, which [`specs/tty.md`](specs/tty.md) documents, and two
 processes can pass bytes through a queue that belongs to neither of them, which
-[`specs/pipe.md`](specs/pipe.md) documents.
+[`specs/pipe.md`](specs/pipe.md) documents, and a person can list what the kernel
+has from the console, which [`specs/shell.md`](specs/shell.md) documents.

@@ -871,6 +871,38 @@ pub fn open_handles() -> u64 {
     open
 }
 
+/// Writes one 16-byte record per live process, and says how many bytes it wrote
+/// (`specs/shell.md` S10, S11).
+///
+/// The states are numbered here and not shared with `State`, so that the ABI's
+/// numbers are a decision written down rather than an enum's order that any
+/// reordering would silently change.
+pub fn list_processes(dst: &mut [u8]) -> usize {
+    const RECORD: usize = 16;
+    let mut written = 0;
+    for index in 0..MAX_PROCESSES {
+        if written + RECORD > dst.len() {
+            break;
+        }
+        // SAFETY: single-threaded; `index` is in range.
+        let process = unsafe { &*process(index) };
+        let state: u32 = match process.state {
+            State::Free => continue,
+            State::Ready => 1,
+            State::Running => 2,
+            State::Waiting => 3,
+            State::Dead | State::Zombie => 4,
+        };
+        let record = &mut dst[written..written + RECORD];
+        record[0..4].copy_from_slice(&(process.pid as u32).to_le_bytes());
+        record[4..8].copy_from_slice(&(process.parent as u32).to_le_bytes());
+        record[8..12].copy_from_slice(&state.to_le_bytes());
+        record[12..16].copy_from_slice(&0u32.to_le_bytes());
+        written += RECORD;
+    }
+    written
+}
+
 /// Runs the filesystem program and asserts what a program cannot.
 ///
 /// Requirements: `specs/ramfs.md` F9, F20, F21, §5.

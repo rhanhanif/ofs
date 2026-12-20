@@ -48,6 +48,23 @@ check_marker_count() {
     return 1
 }
 
+# check_line LOG TEXT
+#
+# Requires TEXT to be a whole line of the log, not a substring of one. The shell's
+# transcript is checked this way: `motd` as part of `cat motd` proves nothing about
+# what `ls` printed, and a substring test would pass on a shell that never named a
+# file at all.
+check_line() {
+    local log="$1"
+    local text="$2"
+    if grep -qxF -- "$text" "$log"; then
+        echo "  ok   $text"
+        return 0
+    fi
+    echo "  FAIL $text (not a line of its own)"
+    return 1
+}
+
 # check_kernel LOG QEMU_STATUS
 #
 # The kernel bring-up markers, the panic guard, and the exit status. QEMU is
@@ -259,6 +276,52 @@ check_kernel() {
     fi
     # ...and the one it does not know said so instead of doing something.
     check_marker "$log" "bogus: no such command" || fail=1
+
+    # --- specs/shell.md: the four commands and the one call they needed ---
+    # Every line below is the transcript itself: the boot test typed it through the
+    # keyboard controller, so a shell that printed nothing fails here even if the
+    # kernel is entirely correct.
+    #
+    # S5: `ls` with no argument listed the namespace. `ofs> ls` happens twice --
+    # once bare, once with `motd` after it as the not-a-directory case.
+    check_marker_count "$log" "ofs> ls" 3 || fail=1
+    # The entries are lines of their own, not substrings of the echo of the command.
+    check_line "$log" "motd" || fail=1
+    check_line "$log" "hello.txt" || fail=1
+    # S6: `cat` printed the file and nothing else, newline included.
+    check_marker "$log" "ofs> cat motd" || fail=1
+    check_line "$log" "OFS is a kernel, not a distribution." || fail=1
+    # S7/S10: `ps` printed a header and the shell's own row, in the running state.
+    check_marker "$log" "ofs> ps" || fail=1
+    check_line "$log" "PID  PPID STATE" || fail=1
+    if grep -qE '^[0-9]+ +[0-9]+ +running$' "$log"; then
+        echo "  ok   a ps row says running"
+    else
+        echo "  FAIL a ps row says running (no <pid> <ppid> running line)"
+        fail=1
+    fi
+    # S5/S6: a name that is not there, and one that is a file, are told apart.
+    check_marker "$log" "ls: motd: not a directory" || fail=1
+    check_marker "$log" "cat: nosuch: no such file" || fail=1
+    # S2: what follows the command word is the argument, spaces and all.
+    check_marker "$log" "ls:  motd: no such file" || fail=1
+    # S3: an unknown command is reported by its first word, not by the line.
+    check_marker_count "$log" "bogus: no such command" 1 || fail=1
+    # S2: a line of only spaces is an unknown command with an empty word, so the
+    # complaint starts at the colon.
+    check_line "$log" ": no such command" || fail=1
+    # S9: a name longer than the namespace allows is refused, not truncated.
+    check_marker "$log" "cat: the name is longer than the namespace allows" || fail=1
+    # S11: `proc_list` refuses a short count and a bad buffer, and its records are
+    # whole and about this process (`user/fs.asm` asks it what a program can).
+    check_marker "$log" "[ofs-user pid 9] the process table arrives in whole records" || fail=1
+    # S8: `help` listed all six commands.
+    check_line "$log" "echo <text>  print the rest of the line" || fail=1
+    check_line "$log" "ls [path]    list a directory" || fail=1
+    check_line "$log" "cat <path>   print a file" || fail=1
+    check_line "$log" "ps           list the processes" || fail=1
+    check_line "$log" "help         this list" || fail=1
+    check_line "$log" "exit         end the shell" || fail=1
     # T13: the shell ended by itself, with status 0.
     check_marker_count "$log" "tty: shell pid " 1 || fail=1
     check_marker "$log" "[ofs-kernel] tty: the shell ran, echoed and exited" || fail=1

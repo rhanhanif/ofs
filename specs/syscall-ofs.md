@@ -56,6 +56,7 @@ returns `ENOSYS`.
 | `0x0004` | `proc_wait` | `pid, int *status, u32 flags` | pid |
 | `0x0005` | `proc_getpid` | – | pid |
 | `0x0006` | `proc_spawn` | `const struct spawn_req *` | pid + handle |
+| `0x0007` | `proc_list` | `void *buf, size_t n` | bytes written |
 | `0x0010` | `mem_map` | `void *hint, size_t len, u32 prot, u32 flags, handle fd, u64 off` | addr |
 | `0x0011` | `mem_unmap` | `void *addr, size_t len` | 0 |
 | `0x0012` | `mem_protect` | `void *addr, size_t len, u32 prot` | 0 |
@@ -245,6 +246,26 @@ The call lives in the IPC group (`0x0204`) and not with `file_*`, because the ob
 is a conversation between two processes rather than an entry in the namespace. Its
 handles, deliberately, are the file handles.
 
+### 7.5 `proc_list`
+
+[`shell.md`](shell.md) S10 and S11 are normative for the record layout. In ABI terms:
+
+- `proc_list(buf, n)` writes one 16-byte record per process whose slot is in use, in
+  table order: `u32 pid`, `u32 parent`, `u32 state`, `u32 reserved`. A free slot
+  produces nothing.
+- `state` is `1` ready, `2` running, `3` waiting, `4` zombie (a process that has
+  ended and is waiting to be collected). The numbers are written down here rather
+  than taken from an enum's order, so reordering the kernel's `State` cannot change
+  the ABI.
+- It returns the number of bytes written, which is a multiple of 16 and never more
+  than `n`. A buffer that is smaller than the table is filled and the count says so;
+  a caller that wants the rest asks again with the same buffer.
+- `EINVAL` when `n` is not a whole number of records, `EFAULT` when the caller may
+  not write `n` bytes at `buf`. Both refusals come before any byte is written.
+- It takes no arguments beyond the buffer: the table is the caller's to filter, and
+  a call that returned one process would need a cursor in the kernel that nothing
+  else would use.
+
 ## 8. Compliance tests
 
 | ID | Test |
@@ -258,3 +279,4 @@ handles, deliberately, are the file handles.
 | `[syscall/7.2]` | `proc_exec` never returns on success; `ENOENT` for an unknown name, `EFAULT` for an unreadable pointer, `EINVAL` past the argument limits |
 | `[syscall/7.3]` | `file_*`: open/read/write/seek/stat/readdir round-trip, `EBADF` on a closed handle, `ENOENT`, `EACCES`, `EISDIR`, `ENOTDIR`, `EFAULT`, `ENOSPC` at the table and size limits |
 | `[syscall/7.4]` | `pipe`: a pipe and two handles, a byte stream across a `fork` that is longer than the ring, `EBADF` on the wrong end, `EPIPE` with no reader, end of file after the last writer, `EINVAL` on `seek`, `EFAULT` on the pair, `ENOSPC` at eight pipes |
+| `[syscall/7.5]` | `proc_list`: whole records for the live processes, this process among them with its own pid and the running state, `EINVAL` on a length that is not a whole record, `EFAULT` on a buffer the caller may not write |

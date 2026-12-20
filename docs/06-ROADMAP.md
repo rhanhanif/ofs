@@ -76,6 +76,7 @@ PS/2, serial and framebuffer console.
 | `exec`: new address space, Linux argument block, pid and slot preserved | done |
 | ramfs: flat namespace, 8 handles per process, `file_*`, `exec` through it | done |
 | `pipe`: 1024-byte ring, end counts, blocking read/write, end of file, `-EPIPE` | done |
+| shell commands `ls`, `cat`, `echo`, `ps`, `help`, `exit`; `proc_list` at `0x0007` | done |
 | Threads | not started |
 | Native syscall table beyond the calls above | not started |
 | TSC/HPET timebase, tickless idle | not started |
