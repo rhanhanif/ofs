@@ -7,8 +7,9 @@
 > own IDT with exception recovery, own page tables with a direct map, a physical
 > frame allocator, a framebuffer console, interrupts — the local APIC found
 > through ACPI, with a 100 Hz timer the kernel returns from — a kernel heap, so
-> `Box` and `Vec` work, and programs that run at privilege level 3 in address
-> spaces of their own, preempted by the timer. See
+> `Box` and `Vec` work, programs that run at privilege level 3 in address spaces
+> of their own, preempted by the timer, and a kernel that runs in the top 2 GiB
+> with no identity map below it. See
 > [`docs/06-ROADMAP.md`](docs/06-ROADMAP.md) for the build order.
 >
 > `OFS` stands for **Operating System From Scratch**.
@@ -194,6 +195,11 @@ the firmware loads itself. For a BIOS USB stick, write `build/bios/ofs-bios.img`
   breakpoint, proving the `iretq` path restores the interrupted context;
 - the kernel builds its own page tables, enables `NX` and `CR0.WP`, switches
   `CR3`, and keeps running — the firmware's identity map is no longer used;
+- the kernel then moves into the top 2 GiB, at `0xFFFF_FFFF_8000_0000`: a boot
+  stub builds a first table, identity-maps the image for the single instruction
+  after the switch, and jumps high, and `paging::init` finishes the job and drops
+  the identity map. A read of `0x0020_0000` — the address the kernel used to live
+  at — must fault, and the self test asserts that it does;
 - a direct map at `0xFFFF_8000_0000_0000` reaches physical memory, verified by
   reading it back;
 - the physical frame allocator hands out three frames, the writes survive
@@ -240,6 +246,5 @@ OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd make test
 The IO APIC (nothing needs device interrupts yet), SMP, demand paging, `fork`/`exec`,
 threads, blocking waits, priorities, and the UEFI secure-boot/Ed25519 path. Those are
 the next slices. The scheduler is round-robin over a fixed table on one CPU, and a
-process is still a static image the kernel starts; the kernel still runs from a
-temporary identity map, which [`specs/address-space.md`](specs/address-space.md)
-documents as such.
+process is still a static image the kernel starts. The kernel now runs entirely in
+the top 2 GiB, which [`specs/higher-half.md`](specs/higher-half.md) documents.

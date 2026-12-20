@@ -44,6 +44,11 @@ check_kernel() {
     check_marker "$log" "[ofs-kernel] gdt loaded" || fail=1
     check_marker "$log" "[ofs-kernel] idt loaded" || fail=1
     check_marker "$log" "[ofs-kernel] paging: own tables" || fail=1
+    # specs/higher-half.md §5: the kernel runs in the top 2 GiB, and the low half
+    # it used to run in is gone — the probe below has to fault, which is the one
+    # assertion a passing boot cannot fake.
+    check_marker "$log" "[ofs-kernel] higher half: kernel linked at" || fail=1
+    check_marker "$log" "[ofs-kernel] paging: low memory unmapped" || fail=1
     check_marker "$log" "[ofs-kernel] direct map probe at" || fail=1
     check_marker "$log" "[ofs-kernel] frame allocator self test passed" || fail=1
     check_marker "$log" "page fault handler recovered" || fail=1

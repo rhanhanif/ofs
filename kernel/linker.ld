@@ -1,38 +1,50 @@
 /* OFS kernel link script.
  *
- * Physical load address is 1 MiB, which keeps the image clear of the real-mode
- * and VGA regions and inside the first 4 GiB identity map that the firmware
- * leaves behind. The bootloader copies PT_LOAD segments to p_paddr, so the
- * image must be non-PIE and its virtual addresses must equal its physical
- * addresses for now (see specs/boot-protocol.md).
+ * The kernel is linked in the top 2 GiB of the address space and loaded at a
+ * 2 MiB-aligned physical address. Both ends are 2 MiB aligned on purpose: the
+ * kernel is mapped with 2 MiB pages, and a mapping is only congruent if the
+ * virtual and physical bases agree modulo the page size.
+ *
+ * The entry point is the *physical* address of the first byte, not its linked
+ * address, because at that moment nothing maps the linked one. The boot stub that
+ * lives there builds the first page table and jumps to the high half; see
+ * specs/higher-half.md.
+ *
+ * `AT(...)` on every output section keeps the physical layout contiguous while the
+ * virtual addresses are in the top half.
  */
 
-ENTRY(_start)
+ENTRY(_start_physical)
+
+KERNEL_BASE   = 0xFFFFFFFF80000000;
+KERNEL_LMA    = 0x0000000000200000;
+KERNEL_OFFSET = KERNEL_BASE - KERNEL_LMA;
 
 SECTIONS
 {
-    . = 0x100000;
+    . = KERNEL_BASE;
 
-    .text : ALIGN(4096)
+    .text : AT(ADDR(.text) - KERNEL_OFFSET)
     {
-        KEEP(*(.text.entry))
+        KEEP(*(.text.boot))
         *(.text .text.*)
     }
 
-    .rodata : ALIGN(4096)
+    .rodata : AT(ADDR(.rodata) - KERNEL_OFFSET)
     {
         *(.rodata .rodata.*)
     }
 
-    .data : ALIGN(4096)
+    .data : AT(ADDR(.data) - KERNEL_OFFSET)
     {
         *(.data .data.*)
     }
 
-    .bss : ALIGN(4096)
+    .bss : AT(ADDR(.bss) - KERNEL_OFFSET)
     {
         *(COMMON)
         *(.bss .bss.*)
+        . = ALIGN(4096);
     }
 
     /DISCARD/ :
@@ -44,3 +56,6 @@ SECTIONS
 
     _kernel_end = .;
 }
+
+/* What the ELF header must name: the loaders copy to p_paddr and jump to e_entry. */
+_start_physical = KERNEL_LMA;

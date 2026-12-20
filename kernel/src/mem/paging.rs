@@ -9,16 +9,18 @@
 //! rely on it):
 //!
 //! ```text
-//! 0x0000_0000_0000_0000 .. 0x0000_0000_0040_0000   identity map (kernel image)
-//! plus identity windows for the boot info block, the memory map and the stack
-//! 0xFFFF_8000_0000_0000 .. +physical_top           direct map of all RAM (HHDM)
+//! 0xFFFF_FFFF_8000_0000 .. _kernel_end   the kernel image        RW, executable
+//! 0xFFFF_8000_0000_0000 .. +physical_top direct map of all RAM   RW, NX
 //! ```
 //!
-//! The identity map is temporary: the kernel is linked at 1 MiB physical and the
-//! loader jumps to that physical address, so the first instructions after
-//! `mov cr3` must still find code and stack where they are. Moving the kernel to
-//! the higher half needs a relocation stub and is scheduled for P2; the comment
-//! stays here because the constraint is real, not incidental.
+//! There is no identity map and no window for the boot info block, the memory map
+//! or the loader's stack. Those were needed only while the kernel executed at its
+//! physical address; the boot stub builds a direct map before it switches, and
+//! everything the kernel reads from the firmware it reads through that
+//! (`specs/higher-half.md` H10, H11).
+//!
+//! The consequence worth stating: nothing low is mapped, so a physical address used
+//! as a pointer faults here instead of quietly working.
 //!
 //! All mappings are 2 MiB pages. That is coarse, but it keeps the table walk
 //! short (three levels instead of four) and 2 MiB granularity is enough for a
@@ -32,7 +34,6 @@ use crate::console;
 /// Base of the direct physical map ("higher half direct map").
 pub const HHDM_BASE: u64 = 0xFFFF_8000_0000_0000;
 
-const PAGE_SIZE: u64 = 4096;
 const HUGE_PAGE_SIZE: u64 = 2 * 1024 * 1024;
 const ENTRIES: usize = 512;
 
@@ -76,7 +77,7 @@ static mut PDPTS: [PageTable; PDPT_POOL] = [ZERO_TABLE; PDPT_POOL];
 static mut PDS: [PageTable; PD_POOL] = [ZERO_TABLE; PD_POOL];
 static mut PDPT_USED: usize = 0;
 static mut PD_USED: usize = 0;
-static mut IDENTITY_ENTRIES: u64 = 0;
+static mut KERNEL_ENTRIES: u64 = 0;
 static mut HHDM_ENTRIES: u64 = 0;
 
 #[derive(Debug)]
@@ -94,12 +95,11 @@ fn align_up(value: u64, align: u64) -> u64 {
 
 /// Turns a present page-table entry into a pointer to the table it names.
 ///
-/// Every table is reached through the direct map. Until processes existed all
-/// tables were statics in the kernel image, where the physical address and the
-/// virtual address are the same number and dereferencing the entry by accident
-/// worked; a table allocated from the frame allocator lives above the identity map,
-/// and the mistake becomes a page fault in ring 0 with a physical address in
-/// `%rdi` that means nothing to a reader.
+/// Every table is reached through the direct map, because an entry holds a
+/// physical address and a pointer needs a virtual one. This used to be invisible:
+/// the kernel ran at its physical address, so dereferencing an entry happened to
+/// work until a table came from the frame allocator. Now it is the only way, and
+/// the difference shows up as a page fault in ring 0 rather than as silence.
 fn table_at(entry: u64) -> *mut PageTable {
     phys_to_virt(entry & ADDR_MASK) as *mut PageTable
 }
@@ -124,11 +124,12 @@ enum Depth {
 unsafe fn ensure_table(slot: *mut u64, depth: Depth) -> Result<*mut PageTable, MapError> {
     let existing = *slot;
     if existing & PRESENT != 0 {
-        // The static pools are inside the kernel image and identity mapped, and
-        // this function runs during `init` before the direct map exists — so this
-        // one walk uses the identity mapping on purpose. Tables allocated at
-        // runtime are reached with `table_at` instead.
-        return Ok((existing & ADDR_MASK) as *mut PageTable);
+        // The entry holds a physical address; the table it names is reached
+        // through the direct map, which the boot stub installed before this code
+        // could run. Dereferencing the entry directly used to work because the
+        // pools were at their own physical addresses, and that coincidence is
+        // exactly what `specs/higher-half.md` H12 removes.
+        return Ok(table_at(existing));
     }
 
     let base: *mut PageTable = unsafe {
@@ -156,8 +157,13 @@ unsafe fn ensure_table(slot: *mut u64, depth: Depth) -> Result<*mut PageTable, M
 
     // USER on the intermediate levels is a gate, not a permission: the CPU
     // requires it at every level for a ring 3 access, but a leaf without it is
-    // still kernel-only. Setting it here is what lets `map_user_2m` work at all.
-    *slot = base as u64 | PRESENT | WRITABLE | USER;
+    // still kernel-only. Setting it here is what lets a user window reach its
+    // leaves at all.
+    //
+    // The entry gets the pool page's *physical* address. The pools are statics in
+    // the kernel image, whose virtual addresses are in the top half; writing one of
+    // those into an entry would make the CPU translate a nonsense address.
+    *slot = kernel_to_phys(base as u64) | PRESENT | WRITABLE | USER;
     Ok(base)
 }
 
@@ -186,14 +192,21 @@ fn map_huge(pml4: *mut PageTable, virt: u64, phys: u64, flags: u64) -> Result<()
     Ok(())
 }
 
-/// Maps `[start, end)` at the same virtual address, 2 MiB at a time.
-fn identity_map(pml4: *mut PageTable, start: u64, end: u64) -> Result<u64, MapError> {
-    let start = align_down(start, HUGE_PAGE_SIZE);
-    let mut addr = start;
+/// Maps the kernel image: `[KERNEL_BASE + k]` for every `k` in `[0, size)`, at
+/// `KERNEL_LMA + k`.
+///
+/// The image is executable, so unlike the direct map these pages are not `NX`.
+fn map_kernel(pml4: *mut PageTable, size: u64) -> Result<u64, MapError> {
+    let mut offset = 0;
     let mut count = 0;
-    while addr < end {
-        map_huge(pml4, addr, addr, PRESENT | WRITABLE | HUGE | NX_TEXT)?;
-        addr += HUGE_PAGE_SIZE;
+    while offset < size {
+        map_huge(
+            pml4,
+            crate::KERNEL_BASE + offset,
+            crate::KERNEL_LMA + offset,
+            PRESENT | WRITABLE | HUGE,
+        )?;
+        offset += HUGE_PAGE_SIZE;
         count += 1;
     }
     Ok(count)
@@ -216,9 +229,6 @@ fn map_direct(pml4: *mut PageTable, start: u64, end: u64) -> Result<u64, MapErro
     }
     Ok(count)
 }
-
-/// Executable pages need the NX bit clear on x86_64; `NX_TEXT` is "no NX".
-const NX_TEXT: u64 = 0;
 
 fn enable_nx() {
     const EFER: u32 = 0xC000_0080;
@@ -259,44 +269,32 @@ fn physical_top(bi: &BootInfo) -> u64 {
     top
 }
 
-/// Builds and installs the kernel page tables. `stack_pointer` is the current
-/// stack top, needed because the boot info does not describe the loader stack.
-pub fn init(bi: &BootInfo, stack_pointer: u64) {
+/// Builds and installs the kernel page tables.
+///
+/// Two mappings and nothing else: the image in the top half, and the direct map of
+/// physical memory. The boot info block, the memory map and the loader's stack are
+/// reachable through the direct map like everything else, so they need no mapping
+/// of their own (`specs/higher-half.md` H10, H11).
+pub fn init(bi: &BootInfo) {
     let pml4 = (&raw mut PML4) as *mut PageTable;
 
     enable_nx();
     enable_write_protect();
 
-    // --- identity map -----------------------------------------------------
-    // Kernel image, plus the boot info block, the memory map and the stack the
-    // loader is still using. Everything else is reachable through the direct
-    // map, so most of low memory stays unmapped and NULL dereferences fault.
-    let image_end = bi.kernel_phys_end.max(kernel_end());
-    let mut identity = 0u64;
-    identity += identity_map(pml4, 0, image_end).unwrap_or_else(|_| out_of_tables());
+    // --- the kernel image --------------------------------------------------
+    // From KERNEL_BASE to the end of the loaded image, at the physical addresses
+    // the loader used. The boot stub mapped a fixed 64 MiB of this; the real size
+    // comes from the linker, so a kernel that grows is mapped without anybody
+    // editing a constant.
+    let size = kernel_end() - crate::KERNEL_BASE;
+    let kernel_entries = map_kernel(pml4, size).unwrap_or_else(|_| out_of_tables());
 
-    let boot_info_start = align_down(bi as *const BootInfo as u64, PAGE_SIZE);
-    identity += identity_map(
-        pml4,
-        boot_info_start,
-        boot_info_start + core::mem::size_of::<BootInfo>() as u64,
-    )
-    .unwrap_or_else(|_| out_of_tables());
-
-    let map_start = align_down(bi.mmap_ptr, PAGE_SIZE);
-    let map_len = (bi.mmap_count as u64).saturating_mul(bi.mmap_entry_size as u64);
-    identity += identity_map(pml4, map_start, map_start + map_len).unwrap_or_else(|_| out_of_tables());
-
-    // The loader stack: map the window around the current stack pointer with a
-    // one-slot margin on both sides, since the 16 KiB stack may straddle a
-    // 2 MiB boundary.
-    let stack_slot = align_down(stack_pointer, HUGE_PAGE_SIZE);
-    identity += identity_map(
-        pml4,
-        stack_slot.saturating_sub(HUGE_PAGE_SIZE),
-        stack_slot + 2 * HUGE_PAGE_SIZE,
-    )
-    .unwrap_or_else(|_| out_of_tables());
+    // The boot stub's guess must have covered the image, or the instructions that
+    // got here would not have been mapped. Checking it names the problem instead of
+    // leaving a silent dependency on a constant in another file.
+    if size > crate::BOOT_MAPPED_BYTES {
+        crate::panic::panic_now("the kernel image outgrew the boot stub's mapping");
+    }
 
     // --- direct map -------------------------------------------------------
     let top = physical_top(bi)
@@ -315,21 +313,23 @@ pub fn init(bi: &BootInfo, stack_pointer: u64) {
 
     // SAFETY: single-threaded bring-up.
     unsafe {
-        IDENTITY_ENTRIES = identity;
+        KERNEL_ENTRIES = kernel_entries;
         HHDM_ENTRIES = direct;
     }
 
     // --- switch -----------------------------------------------------------
+    // `%cr3` wants the physical address of the top-level table. The table is a
+    // static in the kernel image, whose virtual address is in the top half.
     // SAFETY: the new tables map the running code, the current stack and this
     // very function; every address used after the write is mapped.
     unsafe {
-        asm!("mov cr3, {}", in(reg) pml4 as u64, options(nostack, preserves_flags));
+        asm!("mov cr3, {}", in(reg) kernel_to_phys(pml4 as u64), options(nostack, preserves_flags));
     }
 
     console::print("[ofs-kernel] paging: own tables at ");
-    console::print_hex(pml4 as u64);
-    console::print(", identity 2m pages ");
-    console::print_dec(identity);
+    console::print_hex(kernel_to_phys(pml4 as u64));
+    console::print(", kernel 2m pages ");
+    console::print_dec(kernel_entries);
     console::print(", direct ");
     console::print_hex(HHDM_BASE);
     console::print("..");
@@ -487,14 +487,17 @@ pub const ENTRY_USER: u64 = USER;
 pub const ENTRY_TABLE: u64 = PRESENT | WRITABLE | USER;
 
 /// Physical address of the kernel's own top-level table.
+///
+/// Physical, not virtual: every caller either loads it into `%cr3` or walks it with
+/// [`table_get`], and both want the number the CPU wants.
 pub fn kernel_pml4() -> u64 {
-    (&raw mut PML4) as u64
+    kernel_to_phys((&raw mut PML4) as u64)
 }
 
 /// Reads entry `index` of the table at physical address `table`.
 ///
-/// The table may be the kernel's (also identity mapped) or a process's (mapped
-/// only through the direct map), so the direct map is used for both.
+/// Both the kernel's tables and a process's are reached the same way: the argument
+/// is physical and the direct map turns it into something a load can use.
 pub fn table_get(table: u64, index: usize) -> u64 {
     assert!(index < ENTRIES, "page-table index out of range");
     // SAFETY: the direct map covers every frame the allocator hands out, and the
@@ -517,11 +520,6 @@ pub fn huge_entry(phys: u64, flags: u64) -> u64 {
 /// Index into the page directory of the 2 MiB page containing `virt`.
 pub const fn pd_index(virt: u64) -> usize {
     ((virt >> 21) & 0x1FF) as usize
-}
-
-/// Physical address an entry points at, for an entry known to be present.
-pub fn entry_address(entry: u64) -> u64 {
-    entry & ADDR_MASK
 }
 
 /// Loads `cr3`, which switches address space and flushes the TLB.
@@ -555,7 +553,17 @@ pub const fn virt_to_phys(virt: u64) -> u64 {
     virt - HHDM_BASE
 }
 
+/// Translates a kernel-image address back to physical memory.
+///
+/// The kernel is not in the direct map: it is linked at `KERNEL_BASE` and loaded
+/// at `KERNEL_LMA`, a fixed distance apart. Two translations exist because the two
+/// mappings exist, and mixing them is the mistake this slice is about.
+pub const fn kernel_to_phys(virt: u64) -> u64 {
+    virt - crate::KERNEL_OFFSET
+}
+
+/// Kernel-image pages mapped, and direct-map pages mapped.
 pub fn stats() -> (u64, u64) {
     // SAFETY: plain reads of counters written once during init.
-    unsafe { (IDENTITY_ENTRIES, HHDM_ENTRIES) }
+    unsafe { (KERNEL_ENTRIES, HHDM_ENTRIES) }
 }

@@ -52,26 +52,251 @@ use mem::frame;
 // ---------------------------------------------------------------------------
 // Entry
 // ---------------------------------------------------------------------------
+//
+// The kernel is linked in the top 2 GiB and loaded at a 2 MiB-aligned physical
+// address (`specs/higher-half.md`). Those two facts are the whole reason this
+// stub exists: the ELF entry point is the *physical* address of the byte below,
+// because nothing maps the linked address yet, and the first thing the stub does
+// is build a page table that maps it.
+//
+// Everything here runs at an address that is deliberately not the one it was
+// assembled for, so it may use only rip-relative references and immediates. A
+// `[rip + symbol]` reached at the physical address yields that symbol's physical
+// address — which is exactly what a page-table entry wants and exactly what the
+// high-half code can never accidentally rely on.
+
+/// Virtual address the kernel is linked at: the top 2 GiB of the address space.
+pub const KERNEL_BASE: u64 = 0xFFFF_FFFF_8000_0000;
+/// Physical address the kernel is loaded at. 2 MiB aligned on purpose: the image
+/// is mapped with 2 MiB pages, and a page is only congruent if both ends line up
+/// with the page size.
+pub const KERNEL_LMA: u64 = 0x0020_0000;
+/// `phys = virt - KERNEL_OFFSET`, and the other way round.
+pub const KERNEL_OFFSET: u64 = KERNEL_BASE - KERNEL_LMA;
+
+/// How much of the image the boot stub maps before `paging::init` takes over.
+/// 32 × 2 MiB. The image is under a megabyte, so this is room to grow; the real
+/// mapping is built from `_kernel_end` a few instructions later.
+const BOOT_MAPPED_PAGES: u64 = 32;
+/// The same number in bytes, for the check in `paging::init`.
+pub const BOOT_MAPPED_BYTES: u64 = BOOT_MAPPED_PAGES * 2 * 1024 * 1024;
+
+/// The boot stub's page tables. They live in the kernel's own `.bss`, so the
+/// bytes are the same whether they are reached rip-relative (physical, before the
+/// switch) or through `KERNEL_BASE` (after it).
+///
+/// One struct, not five statics, because the stub zeroes them with a single
+/// `rep stosq` and the layout of separate statics is not something a linker
+/// promises to keep in declaration order. `repr(C, align(4096))` makes the block
+/// a contiguous, page-aligned run: the stub can then address each table by its
+/// offset from the block, and `BOOT_TABLE_BYTES` is the whole thing.
+#[repr(C, align(4096))]
+struct BootTables {
+    pml4: [u64; 512],
+    pdpt_kernel: [u64; 512],
+    pdpt_hhdm: [u64; 512],
+    pdpt_ident: [u64; 512],
+    pd_kernel: [u64; 512],
+    pd_ident: [u64; 512],
+    pd_hhdm: [[u64; 512]; 4],
+}
+#[no_mangle]
+static mut BOOT_TABLES: BootTables = BootTables {
+    pml4: [0; 512],
+    pdpt_kernel: [0; 512],
+    pdpt_hhdm: [0; 512],
+    pdpt_ident: [0; 512],
+    pd_kernel: [0; 512],
+    pd_ident: [0; 512],
+    pd_hhdm: [[0; 512]; 4],
+};
+
+/// Size of [`BOOT_TABLES`] in bytes; the stub zeroes exactly this much.
+const BOOT_TABLE_BYTES: u64 = 10 * 4096;
+/// Offset of each table inside [`BOOT_TABLES`], so the stub never hard-codes a
+/// number that a change to the struct would silently invalidate.
+const BOOT_PML4_OFFSET: u64 = 0;
+const BOOT_PDPT_KERNEL_OFFSET: u64 = 1 * 4096;
+const BOOT_PDPT_HHDM_OFFSET: u64 = 2 * 4096;
+const BOOT_PDPT_IDENT_OFFSET: u64 = 3 * 4096;
+const BOOT_PD_KERNEL_OFFSET: u64 = 4 * 4096;
+const BOOT_PD_IDENT_OFFSET: u64 = 5 * 4096;
+const BOOT_PD_HHDM_OFFSET: u64 = 6 * 4096;
+
+/// The kernel's own stack, 16 KiB. It is part of the image, so every address
+/// space maps it, and the kernel never runs on a stack the loader chose.
+///
+/// The bytes are never read by name: the stub takes the address of the static and
+/// sets `%rsp` to its top (`BOOT_STACK + {stack_size}`). Only the address matters,
+/// which is why the field has no readers.
+#[repr(align(16))]
+#[allow(dead_code)]
+struct BootStack([u8; 16 * 1024]);
+#[no_mangle]
+static mut BOOT_STACK: BootStack = BootStack([0; 16 * 1024]);
 
 global_asm!(
     r#"
-    .section .text.entry, "ax", @progbits
+    .section .text.boot, "ax", @progbits
     .global _start
     .globl _start
 _start:
     cli
     xor ebp, ebp
-    /* The bootloader sets %rsp and passes the boot info pointer in %rdi. */
-    test rdi, rdi
-    jz 2f
-    call kmain
-2:
-    /* No boot info: report and stop rather than executing garbage. */
-    call kmain_no_boot_info
+
+    /* The loader passes the boot info block as a physical address. It is the only
+       thing passed in a register that has to survive the table construction, so
+       it is parked in a callee-saved one. */
+    mov r15, rdi
+
+    /* --- an empty table of its own ------------------------------------ */
+    /* One `rep stosq` over the whole block, because `BootTables` is a single
+       contiguous, page-aligned run: 10 pages, 5120 qwords. */
+    lea rdi, [rip + BOOT_TABLES]
+    mov ecx, {table_qwords}
+    xor eax, eax
+    rep stosq
+
+    /* --- the kernel image, at KERNEL_BASE ----------------------------- */
+    /* pml4[511] -> pdpt[510] -> pd_kernel, one 1 GiB window. 511 because
+       KERNEL_BASE is the top 2 GiB: bits 47..39 of 0xFFFFFFFF80000000 are all
+       ones. */
+    lea rax, [rip + BOOT_TABLES + {pdpt_kernel}]
+    or rax, 3
+    lea rbx, [rip + BOOT_TABLES + {pml4}]
+    mov qword ptr [rbx + 511 * 8], rax
+
+    lea rax, [rip + BOOT_TABLES + {pd_kernel}]
+    or rax, 3
+    lea rbx, [rip + BOOT_TABLES + {pdpt_kernel}]
+    mov qword ptr [rbx + 510 * 8], rax
+
+    /* Entry i covers KERNEL_BASE + i*2MiB at KERNEL_LMA + i*2MiB. Both are 2 MiB
+       aligned, so the same index works on both sides with no correction. */
+    lea rdi, [rip + BOOT_TABLES + {pd_kernel}]
+    mov rdx, {lma}
+    mov ecx, {boot_pages}
 1:
+    mov rax, rdx
+    or rax, 0x83               /* present, writable, 2 MiB */
+    mov qword ptr [rdi], rax
+    add rdi, 8
+    add rdx, 0x200000
+    dec ecx
+    jnz 1b
+
+    /* --- the same image again, identity mapped ------------------------- */
+    /* The instruction after `mov cr3` is fetched at its *physical* address,
+       because that is where `%rip` still points. Without this the first fetch
+       after the switch faults in ring 0 and the machine triple faults with no
+       message — which is exactly how this slice first failed. The stack lives in
+       the image too, so this one mapping covers both. `paging::init` deletes it
+       later, once the kernel is committed to the high half. */
+    lea rax, [rip + BOOT_TABLES + {pdpt_ident}]
+    or rax, 3
+    lea rbx, [rip + BOOT_TABLES + {pml4}]
+    mov qword ptr [rbx], rax
+
+    lea rax, [rip + BOOT_TABLES + {pd_ident}]
+    or rax, 3
+    lea rbx, [rip + BOOT_TABLES + {pdpt_ident}]
+    mov qword ptr [rbx], rax
+
+    lea rdi, [rip + BOOT_TABLES + {pd_ident}]
+    xor rdx, rdx               /* virtual 0 == physical 0 */
+    mov ecx, {boot_pages}
+11:
+    mov rax, rdx
+    or rax, 0x83
+    mov qword ptr [rdi], rax
+    add rdi, 8
+    add rdx, 0x200000
+    dec ecx
+    jnz 11b
+
+    /* --- the first 4 GiB of physical memory, at HHDM_BASE -------------- */
+    /* pml4[256] -> pdpt_hhdm, four 1 GiB windows, four page directories. The
+       direct map is what the kernel reaches every frame through, and it is
+       needed before anything can read the memory map that would say how much
+       RAM there really is. */
+    lea rax, [rip + BOOT_TABLES + {pdpt_hhdm}]
+    or rax, 3
+    lea rbx, [rip + BOOT_TABLES + {pml4}]
+    mov qword ptr [rbx + 256 * 8], rax
+
+    lea rax, [rip + BOOT_TABLES + {pd_hhdm}]
+    lea rbx, [rip + BOOT_TABLES + {pdpt_hhdm}]
+    mov ecx, 4
+    mov rdx, rax
+2:
+    mov rax, rdx
+    or rax, 3
+    mov qword ptr [rbx], rax
+    add rbx, 8
+    add rdx, 4096
+    dec ecx
+    jnz 2b
+
+    lea rdi, [rip + BOOT_TABLES + {pd_hhdm}]
+    xor rdx, rdx               /* physical 0 */
+    mov ecx, 512 * 4
+3:
+    mov rax, rdx
+    or rax, 0x83
+    mov qword ptr [rdi], rax
+    add rdi, 8
+    add rdx, 0x200000
+    dec ecx
+    jnz 3b
+
+    /* --- the switch --------------------------------------------------- */
+    /* The stack has to move first. The loader's stack is at a physical address
+       the new tables do not map, so the first push after `mov cr3` would fault
+       in ring 0 with no way back. */
+    lea rax, [rip + BOOT_STACK]
+    mov rcx, {offset}
+    add rax, rcx
+    add rax, {stack_size}
+    mov rsp, rax
+
+    /* The boot info block is physical. Convert it once, here, so the rest of the
+       kernel sees an ordinary pointer. */
+    mov rdx, {hhdm}
+    add r15, rdx
+    mov rdi, r15
+
+    lea rax, [rip + BOOT_TABLES + {pml4}]
+    mov cr3, rax
+
+    lea rax, [rip + ofs_kernel_high]
+    add rax, rcx
+    jmp rax
+
+    .section .text, "ax", @progbits
+    .global ofs_kernel_high
+ofs_kernel_high:
+    test rdi, rdi
+    jz 4f
+    call kmain
+4:
+    call kmain_no_boot_info
+5:
     hlt
-    jmp 1b
-"#
+    jmp 5b
+"#,
+    lma = const KERNEL_LMA,
+    offset = const KERNEL_OFFSET,
+    hhdm = const mem::paging::HHDM_BASE,
+    boot_pages = const BOOT_MAPPED_PAGES,
+    stack_size = const 16 * 1024u64,
+    table_qwords = const BOOT_TABLE_BYTES / 8,
+    pml4 = const BOOT_PML4_OFFSET,
+    pdpt_kernel = const BOOT_PDPT_KERNEL_OFFSET,
+    pdpt_hhdm = const BOOT_PDPT_HHDM_OFFSET,
+    pdpt_ident = const BOOT_PDPT_IDENT_OFFSET,
+    pd_kernel = const BOOT_PD_KERNEL_OFFSET,
+    pd_ident = const BOOT_PD_IDENT_OFFSET,
+    pd_hhdm = const BOOT_PD_HHDM_OFFSET,
 );
 
 // ---------------------------------------------------------------------------
@@ -112,6 +337,18 @@ fn current_stack_pointer() -> u64 {
     // SAFETY: reading %rsp has no side effects.
     unsafe {
         asm!("mov {}, rsp", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+/// The address of the instruction after this call, as a way to print where the
+/// kernel is actually executing. If the higher-half move worked this is above
+/// `KERNEL_BASE`; if it did not, the kernel is not running this code at all.
+fn current_rip() -> u64 {
+    let value: u64;
+    // SAFETY: `lea` of a label has no side effects.
+    unsafe {
+        asm!("lea {}, [rip]", out(reg) value, options(nomem, nostack, preserves_flags));
     }
     value
 }
@@ -184,10 +421,6 @@ fn interrupt_self_test(bi: &BootInfo) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Kernel entry
-// ---------------------------------------------------------------------------
-
 #[no_mangle]
 pub extern "C" fn kmain_no_boot_info() -> ! {
     serial::init();
@@ -202,8 +435,9 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     serial::println("");
     serial::println("[ofs-kernel] entry reached in long mode");
 
-    // Capture the stack before anything can move it: the page tables need to
-    // know where the loader put us.
+    // The stack is the kernel's own, in `.bss`: the boot stub switched to it
+    // before loading `%cr3`, because the loader's stack is at a physical address
+    // the new tables do not map. The value is captured here only to report it.
     let stack_pointer = current_stack_pointer();
 
     // SAFETY: the loader guarantees a readable block at this address and we
@@ -223,7 +457,9 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
 
     serial::println("[ofs-kernel] boot info checksum ok");
 
-    panic::set_kernel_range(bi.kernel_phys_base, mem::paging::kernel_end());
+    // The panic dump decides "is this a kernel address" by asking whether it is in
+    // this range, so the range must be the virtual one the kernel actually runs in.
+    panic::set_kernel_range(KERNEL_BASE, mem::paging::kernel_end());
 
     // --- 1. descriptor tables ---------------------------------------------
     cpu::gdt::init();
@@ -232,8 +468,27 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
 
     // --- 2. our own address space -----------------------------------------
     // The console needs the direct map, so it is set up afterwards.
-    mem::paging::init(bi, stack_pointer);
+    mem::paging::init(bi);
     console::init(bi);
+
+    // --- 2b. the low half is gone -----------------------------------------
+    // The kernel now runs in the top 2 GiB and nothing low is mapped. That is a
+    // claim a passing boot can fake unless something tries to read low memory and
+    // *fails*, so this reads the address the kernel used to be loaded at and
+    // asserts that the fault handler had to skip it.
+    console::print("[ofs-kernel] higher half: kernel linked at ");
+    console::print_hex(KERNEL_BASE);
+    console::print(", running at ");
+    console::print_hex(current_rip());
+    console::println("");
+
+    let before = cpu::idt::recoveries();
+    cpu::idt::low_memory_probe();
+    cpu::idt::disarm_recovery();
+    if cpu::idt::recoveries() == before {
+        panic::panic_now("the identity map survived: low memory is still readable");
+    }
+    console::println("[ofs-kernel] paging: low memory unmapped");
 
     // --- 3. banner -------------------------------------------------------
     console::print("\nOFS kernel - P1: descriptors, interrupts, paging, frames\n");
@@ -250,14 +505,16 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     console::println(")");
 
     console::print("  kernel      ");
-    console::print_hex(bi.kernel_phys_base);
+    console::print_hex(KERNEL_BASE);
     console::print(" .. ");
     console::print_hex(mem::paging::kernel_end());
     console::print(" (");
-    print_kib(mem::paging::kernel_end() - bi.kernel_phys_base);
+    print_kib(mem::paging::kernel_end() - KERNEL_BASE);
     console::print(", ");
-    console::print_dec(mem::paging::kernel_end() - bi.kernel_phys_base);
-    console::println(" bytes)");
+    console::print_dec(mem::paging::kernel_end() - KERNEL_BASE);
+    console::print(" bytes) at physical ");
+    console::print_hex(KERNEL_LMA);
+    console::println("");
 
     console::print("  memory      ");
     console::print_dec(bi.mmap_count as u64);

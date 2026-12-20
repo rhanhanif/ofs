@@ -34,20 +34,24 @@ system is supposed to prevent.
 Every process has its own top-level page table. Its contents are:
 
 ```
-0x0000_0000_0000_0000 ..   identity map        shared with the kernel, not user
+0x0000_0000_0000_0000 ..   the low half         private to this process, empty at first
 0x0000_0000_0040_0000 ..   code               private to this process, user, X
 0x0000_0000_0060_0000 ..   data               private to this process, user, RW, NX
 0x0000_0000_0080_0000 ..   stack              private to this process, user, RW, NX
 0xFFFF_8000_0000_0000 ..   direct map         shared with the kernel, not user
+0xFFFF_FFFF_8000_0000 ..   kernel image       shared with the kernel, not user
 0xFFFF_A000_0000_0000 ..   kernel heap        shared with the kernel, not user
 ```
 
 The kernel part is a copy, not a second implementation: an address space is built
-by copying the kernel's own top-level entries and then replacing the single
-page-directory that holds the user window. Everything the kernel executes, reads or
-writes — its code, its stack, the direct map, the heap — is therefore present and
-identical in every address space, which is what makes it legal to load `%cr3`
-anywhere in the kernel, including in the middle of the scheduler.
+by copying the kernel's own top-level entries and then supplying its own low half —
+a fresh page-directory-pointer table and page directory. Everything the kernel
+executes, reads or writes — its code in the top 2 GiB, its stack, the direct map,
+the heap — is therefore present and identical in every address space, which is what
+makes it legal to load `%cr3` anywhere in the kernel, including in the middle of the
+scheduler. The low half is empty because the kernel keeps nothing down there
+(`specs/higher-half.md`); before the move it copied the kernel's own low page
+directory, which held the identity map the kernel used to run from.
 
 The virtual addresses of the window do not change between processes. Two processes
 use the same `0x0040_0000` and reach different physical memory; that is the whole
@@ -61,9 +65,10 @@ S1. Each process MUST have its own top-level page table, and switching to a proc
 MUST load `%cr3` with it. Two processes MUST NOT run with the same table.
 
 S2. A process's address space MUST contain every kernel mapping the kernel's own
-tables contain, with the same permissions. A kernel that switches `%cr3` and then
-touches an address it did not map has faulted in ring 0 through no fault of a
-program.
+tables contain, with the same permissions, and MUST NOT inherit any low mapping from
+the kernel. A kernel that switches `%cr3` and then touches an address it did not map
+has faulted in ring 0 through no fault of a program; a process that inherits a
+kernel low mapping could read memory that is not its own.
 
 S3. The user window MUST be private: no physical frame in one process's window MAY
 also appear in another process's window.

@@ -142,12 +142,15 @@ impl<'a> Iterator for MmapIter<'a> {
         let stride = self.info.mmap_entry_size as usize;
         let offset = self.index * stride;
         self.index += 1;
+        // `mmap_ptr` is a physical address the loader wrote; the kernel has no
+        // identity map any more, so it is reached through the direct map like
+        // every other physical address (`specs/higher-half.md` H9, H10).
+        //
         // SAFETY: the loader guarantees mmap_count descriptors of
-        // mmap_entry_size bytes at mmap_ptr.
+        // mmap_entry_size bytes at mmap_ptr, and the direct map covers that RAM.
         Some(unsafe {
-            core::ptr::read_unaligned(
-                (self.info.mmap_ptr as *const u8).add(offset) as *const MmapEntry
-            )
+            let base = crate::mem::paging::phys_to_virt(self.info.mmap_ptr) as *const u8;
+            core::ptr::read_unaligned(base.add(offset) as *const MmapEntry)
         })
     }
 }

@@ -43,7 +43,7 @@ LBA 2048 ..           partition 1 (unused by the boot path)
 2. **Stage 2** (`stage2.asm`) runs in real mode and:
    - opens A20 through port `0x92` and verifies it by probing `FFFF:0010`;
    - enters unreal mode so a flat `FS` gives 32-bit offsets to the first 4 GiB,
-     which is what lets the kernel be copied to its 1 MiB link address, and then
+     which is what lets the kernel be copied to its 2 MiB load address, and then
      restores the firmware's `GDTR` so later BIOS calls see the descriptor table
      they installed;
    - collects the E820 map (24-byte entries, `int 15h`, `EAX=0xE820`);
@@ -118,16 +118,20 @@ userspace servers).
 
 The table above is the target. Today the kernel has, in its own code:
 
-- `_start`: `cli`, stack already set by the loader, boot info pointer in `%rdi`;
+- `_start`: `cli`, then a boot stub that builds a page table mapping the kernel in
+  the top 2 GiB, identity-maps the image just long enough to survive the switch,
+  moves to the kernel's own stack, converts the boot info pointer to a direct-map
+  address and jumps high;
 - a GDT with ring 0/ring 3 code and data, plus a TSS carrying three IST stacks
   (double fault, NMI, machine check);
 - an IDT with a stub for every vector: faults that carry an error code and
   faults that do not are normalised to one frame layout, all general purpose
   registers are saved, and the Rust handler can either panic with a full dump or
   return through `iretq`;
-- page tables built by the kernel itself: a temporary identity map for the image
-  and the loader's data, plus a direct map of RAM at `0xFFFF_8000_0000_0000`,
-  with `NX` and `CR0.WP` enabled;
+- page tables built by the kernel itself: the image at `0xFFFF_FFFF_8000_0000`
+  and a direct map of RAM at `0xFFFF_8000_0000_0000`, with `NX` and `CR0.WP`
+  enabled. There is no identity map: nothing the kernel owns is below the direct
+  map, so a physical address used as a pointer faults instead of working;
 - a bitmap physical frame allocator covering up to 8 GiB, safe against double
   free, feeding frames through the direct map;
 - a text console on the boot framebuffer, mirrored to serial, with a font stored
@@ -272,15 +276,15 @@ instruction would succeed and the kernel would see nothing.
 single fixed window with one address space per process, and the single
 run-to-completion task with preemptive round-robin.
 
-- **An address space is the kernel's own tables with one page directory replaced.**
-  The kernel runs from an identity map and reaches everything else through the
-  direct map, so every address space has to contain the kernel exactly as the
-  kernel's tables do. Copying the top-level entries and then giving the process a
-  private page directory for the user window means the kernel is present and
-  identical in all of them — which is what makes it legal to load `%cr3` anywhere
-  in the kernel, including in the middle of a switch. The alternative, a second set
-  of kernel tables per process, would mean the kernel could only run in the space
-  it happened to be built for.
+- **An address space is the kernel's own tables with the low half replaced.** The
+  kernel runs in the top 2 GiB and reaches everything else through the direct map,
+  so every address space has to contain the kernel exactly as the kernel's tables
+  do. Copying the top-level entries and then giving the process its own low half —
+  a fresh page-directory-pointer table and page directory — means the kernel is
+  present and identical in all of them, which is what makes it legal to load `%cr3`
+  anywhere in the kernel, including in the middle of a switch. The alternative, a
+  second set of kernel tables per process, would mean the kernel could only run in
+  the space it happened to be built for.
 - **The virtual addresses of the window do not change between processes.** Two
   processes both use `0x0040_0000` and reach different physical memory. That is the
   whole mechanism of isolation, and it is why the loader now takes an address space
@@ -317,6 +321,50 @@ reads back its own pid from its own data page after the others have run at the s
 virtual address; the timer preempted them without any of them asking; the rogue was
 killed while the rest finished; and every frame the four held is back in the
 allocator.
+
+#### 2.2.4 The higher half
+
+[`specs/higher-half.md`](../specs/higher-half.md) is the contract. The kernel used
+to run at the physical address the loader copied it to, on a long-mode identity map
+the firmware happened to leave behind. That worked, and it was the source of three
+separate bugs in the scheduler slice: on an identity map a physical address and a
+virtual address are the same number, so using one where the other belongs *works*
+until the day a table comes from the frame allocator and it does not.
+
+The kernel is now linked at `0xFFFF_FFFF_8000_0000` and loaded at physical 2 MiB.
+The distance between the two is a constant, so an address is translated by
+subtracting it — `kernel_to_phys` — and nothing else in the kernel is low.
+
+- **The boot stub does the move.** It is the first bytes of the image, at its
+  physical address, and runs before any of the kernel's own tables exist. It builds
+  a page table with two mappings: the image at `KERNEL_BASE`, and the first 4 GiB of
+  RAM at the direct-map base. It also identity-maps the image for exactly as long as
+  it takes to execute the instruction after `mov cr3` — that instruction is fetched
+  at its physical address, because `%rip` still points there. It then switches to the
+  kernel's own stack (the loader's stack is above the direct map's low window), adds
+  the direct-map base to the boot info pointer so the rest of the kernel sees an
+  ordinary pointer, loads `%cr3`, and jumps high.
+- **`paging::init` finishes the job.** It rebuilds the tables from the pools at the
+  real image size, maps the direct map to the top of physical memory, and reloads
+  `%cr3` — which deletes the stub's identity window for good. After this there is no
+  mapping below the direct map that is not a user window, so a physical address used
+  as a pointer is a page fault with a name on it.
+- **The assertion is a read that must fail.** `paging: low memory unmapped` comes
+  from reading `0x0020_0000` in the kernel's own high-half context and requiring the
+  fault handler to skip it. A kernel that still had the identity map would read the
+  bytes and say so; that is the one assertion a passing boot cannot fake.
+- **A process's space has no kernel low half to copy.** Before the move, a process
+  address space copied the kernel's own page directory for the first GiB, because
+  the user window and the identity map shared it. There is nothing to share now, so
+  `mem::address_space` builds an empty page directory for the low half and the whole
+  first GiB belongs to the process.
+
+The move was verified by breaking each claim, as the spec's §5.1 records: the
+identity map back in `paging::init` makes the probe read instead of fault; a 1 MiB
+load address puts a reserved bit into a huge-page entry and the jump triple faults;
+writing a pool's virtual address into a table entry faults in ring 0 on the next walk;
+skipping the stack switch, or dropping the stub's identity window, triple faults
+before a single serial byte.
 
 ### 2.3 Scheduler
 

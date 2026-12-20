@@ -1,18 +1,17 @@
 //! Per-process address spaces.
 //!
-//! An address space is the kernel's own tables with one page directory replaced.
-//! That sounds like a trick, and it is: the kernel runs from an identity map and
-//! reaches everything else through the direct map, so every address space has to
-//! contain the kernel exactly as the kernel's own tables do. Copying the top-level
-//! entries and then giving the process a private page directory for the user
-//! window means the kernel is present, identical, in all of them, and loading
-//! `%cr3` anywhere in the kernel is legal.
+//! An address space is the kernel's own tables with the low half replaced. That
+//! sounds like a trick, and it is: the kernel runs from the top 2 GiB and reaches
+//! everything else through the direct map, so every address space has to contain
+//! the kernel exactly as the kernel's own tables do. Copying the top-level entries
+//! and then giving the process its own low half means the kernel is present,
+//! identical, in all of them, and loading `%cr3` anywhere in the kernel is legal.
 //!
 //! The alternative — a second set of kernel tables, per process — would mean the
 //! kernel could only run in the address space it happened to be built for, and
 //! every entry into the kernel would have to switch tables first.
 //!
-//! Requirements: `specs/scheduler.md` S1–S6, S19.
+//! Requirements: `specs/scheduler.md` S1–S6, S19; `specs/higher-half.md`.
 
 use crate::mem::frame;
 use crate::mem::paging;
@@ -67,28 +66,14 @@ impl AddressSpace {
             paging::table_set(pml4, index, paging::table_get(kernel, index));
         }
 
-        // 2. The page-directory-pointer table that covers the first GiB, which is
-        //    where both the identity map and the user window live (S2).
-        let kernel_pdpt = paging::entry_address(paging::table_get(kernel, 0));
-        for index in 0..512 {
-            paging::table_set(pdpt, index, paging::table_get(kernel_pdpt, index));
-        }
+        // 2. The low half. The kernel keeps nothing down here any more, so the
+        //    whole first GiB is the process's own: a fresh page-directory-pointer
+        //    table and a fresh page directory, both empty except for the link
+        //    between them. Before the move to the higher half this step copied the
+        //    kernel's own low tables, because the user window and the identity map
+        //    used to share a page directory; there is no identity map to share now.
         paging::table_set(pml4, 0, pdpt | paging::ENTRY_TABLE);
-
-        // 3. The page directory that holds the user window. This is the one table
-        //    that is not shared: from here on, this process's window is its own.
-        let kernel_pd = paging::entry_address(paging::table_get(kernel_pdpt, 0));
-        for index in 0..512 {
-            paging::table_set(pd, index, paging::table_get(kernel_pd, index));
-        }
         paging::table_set(pdpt, 0, pd | paging::ENTRY_TABLE);
-
-        // 4. An empty window. The kernel's own tables map the window too, because
-        //    that is how the first slice worked; copying them would hand every
-        //    process the same pages, which is exactly S3.
-        for base in WINDOW {
-            paging::table_set(pd, paging::pd_index(base), 0);
-        }
 
         Some(Self {
             pml4,

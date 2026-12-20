@@ -69,6 +69,7 @@ PS/2, serial and framebuffer console.
 | `syscall`/`sysretq` path, `proc_exit`/`proc_getpid`/`log_write` | done |
 | Ring 3 fault termination without a kernel panic | done |
 | Preemptive round-robin, one address space + kernel stack per process | done |
+| Kernel in the top 2 GiB, boot stub relocation, no identity map | done |
 | `fork`/`exec`/`wait`, threads | not started |
 | Native syscall table beyond the three above | not started |
 | TSC/HPET timebase, tickless idle | not started |

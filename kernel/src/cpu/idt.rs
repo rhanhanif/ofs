@@ -243,6 +243,17 @@ ofs_fault_probe_fault:
     mov rax, [rax]
     ret
 
+    /* Reads 0x0020_0000, where the kernel itself is loaded on physical media. If
+       the identity map is gone this must fault; a run where it is readable means
+       the low half was never really released (`specs/higher-half.md` H15). */
+    .global ofs_low_probe
+ofs_low_probe:
+    mov rax, 0x0000000000200000
+    .global ofs_low_probe_fault
+ofs_low_probe_fault:
+    mov rax, [rax]
+    ret
+
     .global ofs_breakpoint_probe
 ofs_breakpoint_probe:
     int3
@@ -304,6 +315,8 @@ extern "C" {
 
     pub fn ofs_fault_probe() -> u64;
     fn ofs_fault_probe_fault();
+    fn ofs_low_probe() -> u64;
+    fn ofs_low_probe_fault();
     fn ofs_breakpoint_probe();
 }
 
@@ -461,6 +474,36 @@ fn user_fault(frame: &InterruptFrame) -> ! {
 static mut RECOVER_RIP: u64 = 0;
 /// Number of bytes to advance past the faulting instruction.
 static mut RECOVER_LEN: u64 = 0;
+/// How many faults have been recovered from. A caller that arms a probe can read
+/// this before and after and learn whether the fault actually happened, which is
+/// the only way to tell "it faulted" from "it returned".
+static mut RECOVERIES: u64 = 0;
+
+/// Arms recovery for a specific faulting instruction, `len` bytes long.
+pub fn arm_page_fault_recovery_at(rip: u64, len: u64) {
+    // SAFETY: single-threaded bring-up.
+    unsafe {
+        RECOVER_RIP = rip;
+        RECOVER_LEN = len;
+    }
+}
+
+/// Number of page faults the handler has skipped over so far.
+pub fn recoveries() -> u64 {
+    // SAFETY: plain read of a counter.
+    unsafe { RECOVERIES }
+}
+
+/// Reads `0x0020_0000`, the address the kernel image is loaded at, and is expected
+/// to fault. Returns whatever `%rax` holds afterwards, which is not the point: the
+/// caller compares [`recoveries`] before and after.
+pub fn low_memory_probe() -> u64 {
+    // `mov rax, [rax]` is three bytes.
+    arm_page_fault_recovery_at(ofs_low_probe_fault as *const () as u64, 3);
+    // SAFETY: the probe is a load from an address that the caller believes is
+    // unmapped, and recovery is armed for exactly that instruction.
+    unsafe { ofs_low_probe() }
+}
 
 /// Arms the recovery path for the page-fault self test and returns the address
 /// the probe faults at.
@@ -573,6 +616,8 @@ pub extern "C" fn ofs_exception_dispatch(frame: *mut InterruptFrame) -> u64 {
     // SAFETY: single-threaded bring-up.
     let (recover_rip, recover_len) = unsafe { (RECOVER_RIP, RECOVER_LEN) };
     if recover_rip != 0 && f.rip == recover_rip {
+        // SAFETY: single-threaded, and the counter is only read after.
+        unsafe { RECOVERIES += 1 };
         console::print("[ofs-kernel] recovering: skipping ");
         console::print_dec(recover_len);
         console::println(" bytes past the faulting instruction");
