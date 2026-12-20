@@ -1392,11 +1392,19 @@ pub fn exec_self_test() {
     // SAFETY: single-threaded, and the previous test has finished.
     unsafe {
         OUTCOME_COUNT = 0;
-        BLOCKS = 0;
         FORKS = 0;
         EXECS = 0;
         EXEC_ATTEMPTS = 0;
     }
+
+    // Nothing here asserts that the parent blocked. Whether it did is timing: this
+    // child has no reason to run long, so on a fast machine it has already ended
+    // when its parent reaches `proc_wait`, and the wait returns without giving up
+    // the CPU. That is a correct wait, not a missed one, and asserting otherwise
+    // fails on the machine that is faster than the one it was written on -- which
+    // is exactly what the first CI run of this slice did. Blocking is asserted
+    // where it is deterministic: `fork_self_test`, whose child spins for several
+    // timer ticks on purpose.
 
     // E16: the count before the first process exists. Every frame the test uses --
     // the parent's, the child's, and every frame of both address spaces -- has to be
@@ -1412,7 +1420,6 @@ pub fn exec_self_test() {
     let outcomes = outcomes();
     let execs = unsafe { EXECS };
     let attempts = unsafe { EXEC_ATTEMPTS };
-    let blocks = unsafe { BLOCKS };
 
     // E1 and E12: one image replaced, one attempt that named nothing refused. The
     // total is what a reader of the log can check against the program's own output.
@@ -1463,9 +1470,6 @@ pub fn exec_self_test() {
     // still be missing from the final count.
     if attempts != 2 {
         crate::panic::panic_now("the exec test did not report exactly two exec attempts");
-    }
-    if blocks == 0 {
-        crate::panic::panic_now("the exec test parent collected its child without blocking");
     }
 
     let free_after = frame::stats().1;

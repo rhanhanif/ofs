@@ -142,8 +142,16 @@ Two images and one process that forks:
 | `sched: exec self test passed` | all of the above together |
 
 The kernel side asserts what a program cannot: exactly one image was replaced, two
-calls were attempted, the parent blocked instead of spinning, and the frame count is
-back where it started after both processes have been collected (`E16`).
+calls were attempted, and the frame count is back where it started after both
+processes have been collected (`E16`).
+
+Nothing here asserts that the parent blocked. Whether it did is timing: this child
+has no reason to run long, so on a fast machine it has already ended when its
+parent reaches `proc_wait` and the wait returns without giving up the CPU. That is
+a correct wait, not a missed one. Blocking is asserted where it is deterministic —
+[`process-lifecycle.md`](process-lifecycle.md)'s test, whose child spins for several
+timer ticks on purpose. The first CI run of this slice did assert it and failed on
+the faster machine, which is the recording of that mistake.
 
 The pid travels to the new image as an argument string, not as a register or a
 global: a register does not survive `exec` by design, and the address the argument
