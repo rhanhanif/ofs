@@ -301,6 +301,23 @@ pub fn print_hex(value: u64) {
     print(core::str::from_utf8(&buf).unwrap_or("?"));
 }
 
+/// Prints one byte as two lower-case hex digits, with no prefix.
+///
+/// The GUID and checksum printers need a field width the sixteen-digit form would
+/// get wrong: a UUID read back as `0x0000002d` is a different number to a reader
+/// than `2d`.
+pub fn print_hex_byte(value: u8) {
+    let mut buf = [0u8; 2];
+    for (index, nibble) in [value >> 4, value & 0xF].iter().enumerate() {
+        buf[index] = if *nibble < 10 {
+            b'0' + *nibble
+        } else {
+            b'a' + (nibble - 10)
+        };
+    }
+    print(core::str::from_utf8(&buf).unwrap_or("?"));
+}
+
 pub fn print_dec(mut value: u64) {
     if value == 0 {
         print("0");

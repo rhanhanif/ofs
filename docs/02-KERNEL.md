@@ -1244,6 +1244,66 @@ noticed while the clock was an interrupt count, because the idle interval was st
 silent and still had zero interrupts — only its length was wrong. The idle test
 prints the length, and asserts it, and the conversion is now `TICK_MILLIS`.
 
+### 2.2.13 A disk, before there is a filesystem
+
+The layer under OFSFS is three things and no more: numbered sectors, a way to know
+that a write is durable, and a partition as a device with an offset. Everything a
+filesystem needs and nothing it does not (`specs/block.md`).
+
+**virtio-blk, one request at a time.** The driver walks the PCI capability list for
+four memory-mapped areas — common configuration, notifications, interrupt status,
+device configuration — offers an empty feature set except `VIRTIO_F_VERSION_1`,
+brings up one eight-descriptor queue, and polls the used ring after every request.
+A request is three descriptors: header, data, status. `flush` is a fourth request
+type and never a write of zeroes; a write that returns `OK` means the device has
+the bytes, and only a flush says the medium does.
+
+Three things only a boot could teach, all of them in the spec's break table now:
+
+- **A 64-bit BAR is not a 32-bit one.** Bits 2:1 of a memory BAR's first dword read
+  `00` for 32-bit and `10` for 64-bit. q35 puts the modern virtio control area above
+  4 GiB, so a driver that reads `10` as "32-bit below 4 GiB" finds base zero and
+  reports a device with no control areas at all.
+- **The direct map is RAM, not MMIO.** A BAR at `0x00000080_00000000` is not mapped
+  by it, and touching it is a page fault inside a driver that has not printed
+  anything yet. The window the capability declares is mapped first; SeaBIOS places
+  the same BAR below 4 GiB, so this is a fault the UEFI path takes and the BIOS path
+  cannot demonstrate — one of the few places the two firmwares differ in behaviour
+  and not only in timing.
+- **A request bigger than the frame is split.** The GPT entry array is 16 KiB and
+  the data frame is 4 KiB, so the driver carries eight sectors per request and
+  loops. Refusing the larger request made every table on every disk unreadable while
+  the arithmetic was perfect.
+
+**The table, checked in the contract's order.** The protective MBR first, then the
+primary header: signature, size 92, its own CRC over the header with the CRC field
+zeroed, then the entry array's CRC. A header that fails any of those is replaced by
+the backup at the last LBA, checked the same way, and the log says which one was
+used. An entry that runs past the device is reported and skipped, never clamped: a
+clamp turns a wrong table into a partition that looks plausible.
+
+**What a damaged disk proves.** `scripts/test-storage.sh` boots seven of them, one
+per refusal — bad header CRC, bad array CRC, missing signature, no primary header at
+all, an ordinary MBR, an entry past the end — and asserts both halves each time: the
+line that names the problem, and that the boot went on to finish. This is where the
+slice found that **EDK2 repairs a corrupt primary GPT before the kernel runs**, so an
+earlier version of that test was reading a disk the firmware had already fixed. The
+refusal test boots SeaBIOS, which does not touch the disk; the coverage of the damaged
+cases is a property of the firmware and had to be discovered, not designed.
+
+**The disk test sits behind the boot budget line, and that is a statement about what
+the number is for.** Every request here waits on the host's disk — the table read is
+a seek, the scratch write's flush is another — and inside a two-second budget that
+wait pushed the boot over the clause three runs in a row (1.96, 1.97, 2.03 s). The
+number stays P1's, measured where it was earned. The debt is named rather than
+hidden: when the first mount lands, a product boot really does read its root
+filesystem, and that read belongs inside the number.
+
+**A machine with no disk still boots**, which is what a live image needs: the self
+test prints `storage: no virtio-blk device` and the boot proceeds. The stress run is
+the one that asserts it, because every other boot carries a disk and therefore proves
+the present branch.
+
 ### 2.3 Scheduler
 
 What ships in P1 is above: round-robin over one shared table, every CPU pulling

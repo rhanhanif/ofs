@@ -24,6 +24,7 @@ OUT="$ROOT/build/iso"
 ISO="$ROOT/build/ofs.iso"
 LOG_BIOS="$OUT/serial-bios.log"
 LOG_UEFI="$OUT/serial-uefi.log"
+DISK="$OUT/disk.img"
 
 OVMF_CODE="${OVMF_CODE:-/usr/share/edk2/x64/OVMF_CODE.4m.fd}"
 OVMF_VARS="${OVMF_VARS:-/usr/share/edk2/x64/OVMF_VARS.4m.fd}"
@@ -41,6 +42,12 @@ echo "[1/4] building kernel and UEFI loader" >&2
 echo "[2/4] building the ISO" >&2
 "$ROOT/scripts/build-iso.sh"
 
+# The disk both firmware paths are given. An optical medium is read-only, so a
+# machine that boots from it still needs somewhere for the block layer to write, and
+# the self test exercises exactly that (`specs/block.md` §7).
+mkdir -p "$OUT"
+"$ROOT/scripts/mkdisk.py" --path "$DISK" >/dev/null
+
 fail=0
 
 boot_bios() {
@@ -53,6 +60,8 @@ boot_bios() {
         -m 512 \
         -cpu qemu64 \
         -cdrom "$ISO" \
+        -drive format=raw,file="$DISK",if=none,id=disk0 \
+        -device virtio-blk-pci,drive=disk0,disable-legacy=on \
         -boot order=d \
         -device isa-debug-exit,iobase=0x501,iosize=0x04 \
         -net none \
@@ -78,6 +87,8 @@ boot_uefi() {
         -cpu qemu64 \
         -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
         -drive if=pflash,format=raw,file="$OUT/OVMF_VARS.fd" \
+        -drive format=raw,file="$DISK",if=none,id=disk0 \
+        -device virtio-blk-pci,drive=disk0,disable-legacy=on \
         -cdrom "$ISO" \
         -boot order=d \
         -device isa-debug-exit,iobase=0x501,iosize=0x04 \

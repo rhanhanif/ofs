@@ -24,6 +24,7 @@ source "$ROOT/scripts/lib/boot-markers.sh"
 OUT="$ROOT/build/p0"
 LOG="$OUT/serial.log"
 ESP="$OUT/esp"
+DISK="$OUT/disk.img"
 
 OVMF_CODE="${OVMF_CODE:-/usr/share/edk2/x64/OVMF_CODE.4m.fd}"
 OVMF_VARS="${OVMF_VARS:-/usr/share/edk2/x64/OVMF_VARS.4m.fd}"
@@ -56,6 +57,11 @@ cp "$OVMF_VARS" "$OUT/OVMF_VARS.fd"
 # once here keeps that out of the run (`specs/resilience.md` §5.4).
 cat "$ESP/EFI/BOOT/BOOTX64.EFI" "$ESP/EFI/OFS/KERNEL.ELF" >/dev/null
 
+# The disk the kernel reads its partition table from, written by the host-side
+# implementation of the format (`scripts/mkdisk.py`). It is regenerated every run, so
+# the scratch write the self test makes never accumulates.
+"$ROOT/scripts/mkdisk.py" --path "$DISK" >/dev/null
+
 echo "[4/5] booting QEMU (UEFI, headless)"
 set +e
 timeout 60 qemu-system-x86_64 \
@@ -66,6 +72,8 @@ timeout 60 qemu-system-x86_64 \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
     -drive if=pflash,format=raw,file="$OUT/OVMF_VARS.fd" \
     -drive format=raw,file=fat:rw:"$ESP" \
+    -drive format=raw,file="$DISK",if=none,id=disk0 \
+    -device virtio-blk-pci,drive=disk0,disable-legacy=on \
     -device isa-debug-exit,iobase=0x501,iosize=0x04 \
     -net none \
     -display none \

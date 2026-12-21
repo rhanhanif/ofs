@@ -48,6 +48,15 @@ jobs:
           OVMF_VARS: /usr/share/OVMF/OVMF_VARS_4M.fd
         run: ./scripts/test-iso.sh
 
+      # The refusals are as much a part of the contract as the successes: a checker
+      # no run has ever tripped is a branch whose behaviour nobody knows
+      # (`specs/block.md` §7.1). This one boots SeaBIOS, so it needs no firmware
+      # images: under OVMF, EDK2 repairs a corrupt primary GPT before the kernel runs
+      # and the damaged cases would prove nothing.
+      - name: Storage refusals (seven damaged disks)
+        if: matrix.firmware == 'uefi'
+        run: ./scripts/test-storage.sh
+
       - name: Upload serial log
         if: always()
         uses: actions/upload-artifact@v5

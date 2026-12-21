@@ -27,6 +27,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="$ROOT/build/budget"
 LOG="$OUT/serial.log"
 ESP="$OUT/esp"
+DISK="$OUT/disk.img"
 
 OVMF_CODE="${OVMF_CODE:-/usr/share/edk2/x64/OVMF_CODE.4m.fd}"
 OVMF_VARS="${OVMF_VARS:-/usr/share/edk2/x64/OVMF_VARS.4m.fd}"
@@ -65,6 +66,11 @@ cp "$OVMF_VARS" "$OUT/OVMF_VARS.fd"
 # the kernel.
 cat "$ESP/EFI/BOOT/BOOTX64.EFI" "$ESP/EFI/OFS/KERNEL.ELF" "$OUT/OVMF_VARS.fd" >/dev/null
 
+# A disk is attached because the budget is what a product boot costs, and a product
+# boot finds its disk. A measurement taken without the driver would be a number for
+# a machine nobody will use (`specs/block.md` §7).
+"$ROOT/scripts/mkdisk.py" --path "$DISK" >/dev/null
+
 # KVM is used when this user can open it. Writing to /dev/kvm is the permission that
 # matters, so the test is `-w`, not `-r`.
 ACCEL_ARGS=()
@@ -95,6 +101,8 @@ timeout 120 qemu-system-x86_64 \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
     -drive if=pflash,format=raw,file="$OUT/OVMF_VARS.fd" \
     -drive format=raw,file=fat:rw:"$ESP" \
+    -drive format=raw,file="$DISK",if=none,id=disk0 \
+    -device virtio-blk-pci,drive=disk0,disable-legacy=on \
     -device isa-debug-exit,iobase=0x501,iosize=0x04 \
     -net none \
     -display none \
@@ -108,6 +116,11 @@ fail=0
 
 if [[ ! -s "$LOG" ]]; then
     echo "  FAIL no serial output captured"
+    exit 1
+fi
+
+if ! grep -qF -- "[ofs-kernel] storage self test passed" "$LOG"; then
+    echo "  FAIL the boot did not pass the storage self test"
     exit 1
 fi
 

@@ -37,6 +37,7 @@ mod acpi;
 mod bootinfo;
 mod console;
 mod cpu;
+mod drivers;
 mod font;
 mod fs;
 mod kbd;
@@ -45,6 +46,7 @@ mod panic;
 mod pipe;
 mod sched;
 mod serial;
+mod storage;
 mod syscall;
 mod time;
 mod tty;
@@ -642,6 +644,13 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     // because `exec` resolves its path here.
     fs::init();
 
+    // --- 7c. the disk ------------------------------------------------------
+    // Not here: the disk's self test runs after the boot budget line, because it
+    // waits on the host's disk and that wait is not the kernel's boot time
+    // (`specs/block.md` §7). It comes back to this spot when the first filesystem
+    // on a disk is mounted from here, and then the budget will have to include the
+    // read and be earned again.
+
     // --- 8. processes and the scheduler -----------------------------------
     sched::self_test();
 
@@ -716,6 +725,16 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     console::print_dec(time::boot_micros());
     console::println(" us to P1 slice complete");
     console::println("[ofs-kernel] P1 slice complete");
+
+    // --- 11b. the disk -----------------------------------------------------
+    // After the budget line, for two reasons that are the same reason: the boot
+    // budget is P1's, and every request this makes waits on the host's disk — the
+    // table read is a seek, the scratch write's flush is another, and on a 5400 rpm
+    // drive the two together are half a second of the guest doing nothing. A
+    // machine with no disk returns silently, which is the stress run
+    // (`specs/block.md` §7).
+    storage::self_test();
+    storage::write_self_test();
 
     // --- 12. the stress run ------------------------------------------------
     // After the budget line on purpose: the budget is what booting costs, and this

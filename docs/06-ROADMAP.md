@@ -95,10 +95,10 @@ Each of those four is now a number rather than a claim (`specs/resilience.md` §
 
 | Clause | Evidence |
 |---|---|
-| the `fork`/`exec`/`wait`/`pipe` suite | 251 boot assertions on UEFI, 259 on BIOS, 498 from the hybrid ISO |
+| the `fork`/`exec`/`wait`/`pipe` suite | 262 boot assertions on UEFI, 270 on BIOS, 521 from the hybrid ISO, plus seven damaged disks refused by name in `scripts/test-storage.sh` |
 | the shell | `ls`, `cat`, `echo`, `ps`, `help`, `exit`, and a session that echoes and exits cleanly |
 | one hour without a crash | `168 726 iterations, no failure` in 3 600 s, plus `69 754` in 1500 s and `70 680` on the committed pre-tickless tree; `frames 126475 -> 126475`, `heap 4/2096016 -> 4/2096016`, `slots 0/0`, `zombies 0/0` |
-| boot under 2 seconds | 1 590 164–1 955 589 µs under KVM, host load printed with it; TCG reports and does not assert. The upper end includes the idle test's deliberate sleep — 140 ms of a machine with nothing to run, which is the measurement the tickless slice makes — so the headroom is now 2.3 % rather than 6 %; if it ever fails, the idle window is what to shorten and `specs/tickless.md` §5 says which assertions depend on its length |
+| boot under 2 seconds | 1 930 208–1 949 992 µs under KVM over the six runs of the storage slice, and 1 590 164–1 955 589 over the P1 slice, host load printed with every number; TCG reports and does not assert. The range includes the idle test's deliberate sleep — 140 ms of a machine with nothing to run, which is the measurement the tickless slice makes — so the headroom is 2.5 %; if it ever fails, the idle window is what to shorten and `specs/tickless.md` §5 says which assertions depend on its length. One run this slice came out at 2 063 705 µs while the host load was 1.50 and three other QEMU suites were around it: that is contention and it was written down rather than averaged away. The disk is not in this number yet, and `specs/block.md` §7 names that debt |
 
 The one owed check from P0 is still owed here: the boot has been proven on QEMU on
 both firmwares and from both media paths, not yet on the physical laptop.
@@ -112,6 +112,25 @@ OFSFS v1 (COW, checksums, snapshots) · VFS · AHCI/NVMe/virtio-blk · GPT ·
 **Acceptance:** install a package, reboot, still present; instant snapshot and
 rollback; clean fsck after 100 simulated power losses.
 **Demo:** installable OS with update and rollback.
+
+Started. The layer below the filesystem is in and asserted: virtio-blk over modern
+PCI (one queue, one request at a time, read/write/flush), the protective MBR, both
+GPT headers with their CRCs, the entry array, and a partition as a block device.
+`scripts/mkdisk.py` is the host-side writer of both formats, and
+`scripts/test-storage.sh` boots seven deliberately damaged disks under SeaBIOS so
+that every refusal is a case a run has reached — including the discovery that
+**OVMF repairs a corrupt primary GPT before the kernel runs**, which is why the
+refusals can only be observed on the BIOS path (`specs/block.md` §8).
+
+Two contract decisions came from the hardware rather than the design:
+q35 puts the modern virtio control area in a **64-bit BAR above 4 GiB**
+(`0x00000080_00000000`), so the driver reads BAR widths properly and maps the
+capability's own window before it touches a register; and a 16 KiB entry array does
+not fit the driver's 4 KiB data frame, so a request larger than a frame is split
+instead of refused.
+
+Still to come in P2: the superblock mount, the tree walk, files, the commit path,
+snapshots, the VFS, the store, `ofs-init`.
 
 ### P3 — System services and core Linux ABI (4–6 months)
 

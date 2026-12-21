@@ -25,6 +25,7 @@ source "$ROOT/scripts/lib/boot-markers.sh"
 OUT="$ROOT/build/bios"
 LOG="$OUT/serial.log"
 IMG="$OUT/ofs-bios.img"
+DISK="$OUT/disk.img"
 
 KEEP=0
 if [[ "${1:-}" == "--keep" ]]; then KEEP=1; fi
@@ -41,6 +42,10 @@ echo "[2/4] building BIOS image"
 
 echo "[3/4] booting QEMU (SeaBIOS, headless)"
 rm -f "$LOG"
+# The same disk image the UEFI path boots with, so both firmwares hand the kernel
+# the same bytes and a difference between the logs is the firmware's and not the
+# image's (`scripts/mkdisk.py`).
+"$ROOT/scripts/mkdisk.py" --path "$DISK" >/dev/null
 set +e
 timeout 120 qemu-system-x86_64 \
     -machine q35 \
@@ -48,6 +53,8 @@ timeout 120 qemu-system-x86_64 \
     -m 512 \
     -cpu qemu64 \
     -drive format=raw,file="$IMG",if=ide \
+    -drive format=raw,file="$DISK",if=none,id=disk0 \
+    -device virtio-blk-pci,drive=disk0,disable-legacy=on \
     -boot order=c \
     -device isa-debug-exit,iobase=0x501,iosize=0x04 \
     -net none \

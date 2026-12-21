@@ -1126,6 +1126,54 @@ check_kernel() {
     fi
     check_marker "$log" "[ofs-kernel] stress self test passed" || fail=1
 
+    # --- storage: specs/block.md, on the disk `scripts/mkdisk.py` wrote -----
+    # Every line below is a requirement: B7 (a device named once, with capacity and
+    # sector size), T4 (one queue of a size both sides accept), T5 (both numbers read
+    # from the device), P1 (the MBR is protective), P2 (the header's own CRC).
+    check_marker "$log" "[ofs-kernel] blk: virtio-blk at " || fail=1
+    check_marker "$log" "[ofs-kernel] blk: features " || fail=1
+    queue_line=$(grep -oE '^\[ofs-kernel\] blk: queue [0-9]+ descriptors, [0-9]+ sectors of [0-9]+ bytes' "$log" | head -1)
+    if [[ "$queue_line" =~ queue\ ([0-9]+)\ descriptors,\ ([0-9]+)\ sectors\ of\ ([0-9]+)\ bytes ]]; then
+        if [[ "${BASH_REMATCH[1]}" -eq 8 && "${BASH_REMATCH[2]}" -gt 0 && "${BASH_REMATCH[3]}" -eq 512 ]]; then
+            echo "  ok   blk: ${BASH_REMATCH[1]} descriptors, ${BASH_REMATCH[2]} sectors of ${BASH_REMATCH[3]} bytes"
+        else
+            echo "  FAIL blk: unexpected queue size or geometry"
+            fail=1
+        fi
+    else
+        echo "  FAIL no virtio-blk geometry marker"
+        fail=1
+    fi
+    check_marker "$log" "[ofs-kernel] gpt: primary header, crc ok" || fail=1
+    # P3: the header's own numbers are used, so the line proves the array was read
+    # where the header said and not at LBA 2 out of habit.
+    table_line=$(grep -oE '^\[ofs-kernel\] gpt: vda has [0-9]+ entries of [0-9]+ bytes at lba [0-9]+, header at 1, [0-9]+ in use$' "$log" | head -1)
+    if [[ "$table_line" =~ has\ ([0-9]+)\ entries\ of\ ([0-9]+)\ bytes\ at\ lba\ ([0-9]+),\ header\ at\ 1,\ ([0-9]+)\ in\ use ]]; then
+        if [[ "${BASH_REMATCH[1]}" -eq 128 && "${BASH_REMATCH[2]}" -eq 128 && "${BASH_REMATCH[4]}" -ge 1 ]]; then
+            echo "  ok   gpt: ${BASH_REMATCH[1]} entries of ${BASH_REMATCH[2]} bytes at lba ${BASH_REMATCH[3]}, ${BASH_REMATCH[4]} in use"
+        else
+            echo "  FAIL gpt: unexpected entry count, entry size or used entries"
+            fail=1
+        fi
+    else
+        echo "  FAIL no gpt table marker"
+        fail=1
+    fi
+    # P7: found by type GUID, and the GUID is printed in the text form the image
+    # tool wrote, so the host and the kernel agree about what is on the disk.
+    check_marker "$log" "[ofs-kernel] gpt: partition 0 [34..16417] 8 MiB type 6f66732d-6673-7631-0000-000000000001" || fail=1
+    check_marker "$log" "[ofs-kernel] gpt: ofsfs on partition 0, 16384 sectors" || fail=1
+    # B4: the offset is real. A read that forgot it would return the MBR's zeroes,
+    # so four bytes of the filesystem's magic are the proof that it did not.
+    check_marker "$log" "[ofs-kernel] blk: partition block 0 reads 4f465346 (OFSF)" || fail=1
+    check_marker "$log" "[ofs-kernel] storage self test passed" || fail=1
+    # B5: a write is not a commit and a flush is, so the write path is exercised in
+    # both steps and the bytes are read back instead of trusted. It runs after the
+    # budget line, because a flush waits for the host's disk and that wait is not
+    # the kernel's boot time (`specs/block.md` §7).
+    check_marker "$log" "[ofs-kernel] blk: sector 32 written, flushed and read back, " || fail=1
+    check_marker "$log" "[ofs-kernel] storage write test passed" || fail=1
+
     check_marker "$log" "[ofs-kernel] P1 slice complete" || fail=1
 
     if grep -qF -- "[ofs-kernel] PANIC" "$log"; then

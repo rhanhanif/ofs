@@ -81,7 +81,7 @@ Both copies have the same layout; little-endian throughout.
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 16 | checksum (truncated BLAKE3 over the block with these bytes zeroed, F5) |
-| 16 | 8 | magic: `OFSFS\r\n\x00\x01` |
+| 16 | 8 | magic: `4F 46 53 46 53 0D 0A 00` (`OFSFS` and a newline, the last byte zero) |
 | 24 | 4 | version: 1 |
 | 28 | 4 | block size: 65536 |
 | 32 | 8 | block count |

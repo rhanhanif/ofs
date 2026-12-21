@@ -20,3 +20,6 @@ target/
 *.swp
 .DS_Store
 *~
+
+# Python bytecode from the host-side tools (scripts/mkdisk.py).
+__pycache__/

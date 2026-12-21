@@ -103,6 +103,16 @@ if [[ ! -s "$LOG" ]]; then
     exit 1
 fi
 
+# No disk is attached to this run, on purpose: `specs/block.md` B6 wants a machine
+# with no block device to boot, and every other boot test carries a disk and
+# therefore proves the present branch. This line is the other half.
+if grep -qF -- "[ofs-kernel] storage: no virtio-blk device" "$LOG"; then
+    echo "  ok   storage: a machine with no block device booted anyway"
+else
+    echo "  FAIL the diskless boot did not take the absent-device path"
+    fail=1
+fi
+
 # R13: the image the log describes is the image that was asked for.
 target=$(grep -oE '^\[ofs-kernel\] stress: target [0-9]+ s$' "$LOG" | head -1 || true)
 if [[ "$target" =~ stress:\ target\ ([0-9]+)\ s ]]; then
