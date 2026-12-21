@@ -120,6 +120,21 @@ check_kernel() {
     check_marker "$log" "[ofs-kernel] timer: 100 Hz periodic" || fail=1
     check_marker "$log" "[ofs-kernel] interrupts: enabling" || fail=1
     check_marker "$log" "[ofs-kernel] timer self test: " || fail=1
+    # T1/T16: the clock is the TSC, so a CPU that masked interrupts still spends
+    # time. The number is the host's, so what is asserted is the shape and the two
+    # facts a break would move: the clock advanced, and nothing was preempted.
+    masked=$(grep -oE 'timer: clock [0-9]+ tick\(s\) with interrupts off, [0-9]+ preemption\(s\)' "$log" | head -1)
+    if [[ "$masked" =~ timer:\ clock\ ([0-9]+)\ tick\(s\)\ with\ interrupts\ off,\ ([0-9]+)\ preemption\(s\) ]]; then
+        if [[ "${BASH_REMATCH[1]}" -gt 0 && "${BASH_REMATCH[2]}" -eq 0 ]]; then
+            echo "  ok   the clock advanced ${BASH_REMATCH[1]} tick(s) with interrupts off and preempted nothing"
+        else
+            echo "  FAIL with interrupts off the clock moved ${BASH_REMATCH[1]} and preempted ${BASH_REMATCH[2]}"
+            fail=1
+        fi
+    else
+        echo "  FAIL no masked-clock line"
+        fail=1
+    fi
     check_marker "$log" "[ofs-kernel] timer self test passed" || fail=1
 
     # --- the IO APIC, and a key from the controller into a buffer ----------
@@ -670,6 +685,42 @@ check_kernel() {
     # announced itself online as a line of its own.
     check_marker "$log" "[ofs-kernel] smp: 4 cpu(s) enumerated, starting 3" || fail=1
     check_marker "$log" "[ofs-kernel] smp: 4 cpu(s) online" || fail=1
+    # T5/T6/T7: every application processor measured its TSC against the marker the
+    # boot CPU wrote before its SIPI. The marker is written before the SIPI and the
+    # AP reads its TSC after the trampoline, so the offset is *behind* by the time
+    # the SIPI and the trampoline took: strictly positive (a trampoline is not
+    # instantaneous) and small (not a clock at a different origin). A zero offset
+    # is what a CPU that never measured anything reports, and it passed here before
+    # the sign was asserted -- QEMU synchronises its TSCs, so `0` was plausible.
+    offsets=0
+    offsets_bad=0
+    clock_min=""
+    clock_max=""
+    while IFS= read -r line; do
+        if [[ "$line" =~ timer:\ cpu\ ([1-3])\ offset\ ([0-9]+)\ us\ (behind|ahead),\ clock\ ([0-9]+)\ us\ at\ bring-up ]]; then
+            offsets=$((offsets + 1))
+            if [[ "${BASH_REMATCH[2]}" -lt 1 || "${BASH_REMATCH[2]}" -gt 200000 || "${BASH_REMATCH[3]}" != "behind" ]]; then
+                offsets_bad=$((offsets_bad + 1))
+            fi
+            # T19: the AP read the clock, and the number is a plausible one. It is
+            # not compared with the boot's total -- under TCG the guest's clocks are
+            # the host's, and a boot that takes 18 s of host time takes 18 s of guest
+            # time too. What must hold is that the three APs, brought up one after
+            # another within the same second, read the same clock to within that
+            # second: a clock that started at a different origin would not.
+            if [[ "${BASH_REMATCH[4]}" -lt 1 ]]; then
+                offsets_bad=$((offsets_bad + 1))
+            fi
+            if [[ -z "$clock_min" || "${BASH_REMATCH[4]}" -lt "$clock_min" ]]; then clock_min=${BASH_REMATCH[4]}; fi
+            if [[ -z "$clock_max" || "${BASH_REMATCH[4]}" -gt "$clock_max" ]]; then clock_max=${BASH_REMATCH[4]}; fi
+        fi
+    done < <(grep -E '^\[ofs-kernel\] timer: cpu [1-3] offset [0-9]+ us (behind|ahead), clock [0-9]+ us at bring-up$' "$log")
+    if [[ "$offsets" -eq 3 && "$offsets_bad" -eq 0 && $(( clock_max - clock_min )) -lt 1000000 ]]; then
+        echo "  ok   3 application processors measured a TSC offset behind by 1 us..200 ms and read one clock (${clock_min}..${clock_max} us)"
+    else
+        echo "  FAIL $offsets offset line(s), $offsets_bad implausible, clocks ${clock_min}..${clock_max} us"
+        fail=1
+    fi
     online_apics=("" "" "" "")
     while IFS= read -r line; do
         if [[ "$line" =~ ^\[ofs-kernel\]\ smp:\ cpu\ ([1-3])\ online,\ apic\ id\ ([0-9]+)$ ]]; then
@@ -719,6 +770,24 @@ check_kernel() {
     # as a wrong count here rather than as a hang.
     # The pid follows the vm test's six: the smp program is created after it, so a
     # test that adds processes moves this number and nothing else.
+    # T2/T10/T17: twenty ticks of wall time are twenty of CPU 0's timer interrupts,
+    # give or take the deadline's overshoot and the calibrated period's rounding.
+    # Before this slice this compared a number with itself; now it compares two
+    # independent clocks.
+    wall=$(grep -oE 'timer: [0-9]+ tick\(s\) of wall time, [0-9]+ timer interrupt\(s\) on cpu 0' "$log" | head -1)
+    if [[ "$wall" =~ timer:\ ([0-9]+)\ tick\(s\)\ of\ wall\ time,\ ([0-9]+)\ timer\ interrupt\(s\)\ on\ cpu\ 0 ]]; then
+        wall_ticks=${BASH_REMATCH[1]}
+        wall_timer=${BASH_REMATCH[2]}
+        if [[ "$wall_ticks" -ge 20 && $(( wall_timer - wall_ticks )) -le 2 && $(( wall_ticks - wall_timer )) -le 2 ]]; then
+            echo "  ok   $wall_ticks tick(s) of wall time against $wall_timer timer interrupt(s)"
+        else
+            echo "  FAIL $wall_ticks tick(s) of wall time but $wall_timer timer interrupt(s)"
+            fail=1
+        fi
+    else
+        echo "  FAIL no wall-time-versus-timer line"
+        fail=1
+    fi
     check_marker "$log" "[ofs-user pid 37] smp: counts 0x11 0x22 0x33 0x44 total 0x00c0 00c0 00c0 00c0 0300" || fail=1
     check_marker "$log" "[ofs-user pid 37] smp: every writer's byte arrived exactly as often as it was sent" || fail=1
     check_marker "$log" "[ofs-kernel] sched: pid 31 exited with status 0" || fail=1
@@ -822,17 +891,17 @@ check_kernel() {
     fi
     # M7: nested takes counted depth 3 -> 2 -> 1 -> 0 and the last release freed it.
     check_marker "$log" "[ofs-kernel] smp: nested lock depth 3 -> 2 -> 1 -> 0, last release unlocked" || fail=1
-    # M17: wall time advanced by exactly CPU 0's timer delta while all four
-    # CPUs' timers were firing: neither multiplied by four nor lost.
-    tickline=$(grep -oE 'smp: ticks [0-9]+ wall, [0-9]+ on cpu 0, timers on [0-9]+ cpu\(s\), no tick lost' "$log" | head -1)
-    if [[ "$tickline" =~ smp:\ ticks\ ([0-9]+)\ wall,\ ([0-9]+)\ on\ cpu\ 0,\ timers\ on\ ([0-9]+)\ cpu\(s\),\ no\ tick\ lost ]]; then
-        wall=${BASH_REMATCH[1]}
-        on_cpu0=${BASH_REMATCH[2]}
-        timers=${BASH_REMATCH[3]}
-        if [[ "$wall" -eq "$on_cpu0" && "$wall" -ge 20 && "$timers" -eq 4 ]]; then
-            echo "  ok   ticks +$wall wall == +$on_cpu0 cpu0, $timers timers running"
+    # M17: every CPU's timer fired during the window. Wall time no longer comes
+    # from a timer at all -- the TSC clock and the APIC period are compared by the
+    # `timer: N tick(s) of wall time` line below, which replaced the old "the wall
+    # delta equals CPU 0's delta" assertion, a comparison of a number with itself.
+    tickline=$(grep -oE 'smp: timer\(s\) fired on [0-9]+ cpu\(s\) during the tick window' "$log" | head -1)
+    if [[ "$tickline" =~ smp:\ timer\(s\)\ fired\ on\ ([0-9]+)\ cpu\(s\)\ during\ the\ tick\ window ]]; then
+        timers=${BASH_REMATCH[1]}
+        if [[ "$timers" -eq 4 ]]; then
+            echo "  ok   all $timers timers fired during the tick window"
         else
-            echo "  FAIL ticks wall $wall, cpu0 $on_cpu0, timers $timers"
+            echo "  FAIL only $timers timer(s) fired during the tick window"
             fail=1
         fi
     else

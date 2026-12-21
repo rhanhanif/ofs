@@ -1,15 +1,20 @@
-//! The tick counter.
+//! The clock.
 //!
-//! One source of time, incremented by the boot CPU's local APIC timer at 100 Hz.
-//! Every CPU starts a timer at the same period so it can be preempted, but only
-//! CPU 0 advances the wall clock: summing four CPUs' 100 Hz interrupts would make
-//! a second last a quarter of one (`specs/smp.md` M17). Each CPU counts its own
-//! timer interrupts separately, for the test that shows all four timers run.
+//! One source of time: the time-stamp counter, calibrated against the PIT's 10 ms
+//! window at boot and offset per CPU so that every CPU reads the boot CPU's
+//! timeline (`specs/tickless.md` §3). No interrupt advances it, so time passes the
+//! same way with interrupts enabled and disabled, and an idle CPU's clock does not
+//! depend on a handler being reachable.
 //!
-//! The counter is read by anything that needs to know how much time passed, so it
-//! has to be readable with interrupts enabled and it must not go backwards.
+//! `ticks()` is that clock divided into 10 ms units. It is derived, not counted:
+//! the ABI, the log lines and every deadline already speak in ticks, and the only
+//! thing this slice changes is where the number comes from.
 //!
-//! Requirements: `specs/interrupts.md` R15, R17, `specs/smp.md` M17.
+//! The APIC timer keeps one job — interrupting a running context — and its period
+//! is a scheduling parameter, not a unit of time (`specs/smp.md` M17 is satisfied
+//! structurally now: one TSC, one rate, whatever the number of CPUs).
+//!
+//! Requirements: `specs/tickless.md` T1–T18, `specs/resilience.md` R2–R4.
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -20,8 +25,6 @@ use crate::cpu::irq;
 pub const TICK_HZ: u64 = 100;
 /// Duration of one tick, in microseconds.
 pub const TICK_MICROS: u64 = 1_000_000 / TICK_HZ;
-
-static TICKS: AtomicU64 = AtomicU64::new(0);
 
 /// TSC cycles in 10 ms, or 0 before the PIT window has measured them.
 static TSC_PER_10MS: AtomicU64 = AtomicU64::new(0);
@@ -93,11 +96,39 @@ pub fn calibrate_tsc() {
     set_tsc_rate(cycles);
 }
 
-/// Microseconds since the first instruction of `_start`.
+/// Microseconds since the first instruction of `_start`, on any CPU.
 ///
-/// R4: read on the boot CPU only — the TSC is per CPU, so a number measured here and
-/// read elsewhere would be a different number with a different zero — and never
-/// smaller than the previous reading.
+/// The TSC is per CPU, so this adds the offset the CPU measured for itself when it
+/// came up (`specs/tickless.md` §3.3). An AP's clock reads behind the boot CPU's by
+/// its own trampoline time, which is bounded and does not grow; nothing in the
+/// kernel needs better agreement than that, and saying so is more useful than a
+/// correction nobody can measure.
+///
+/// # Panics
+///
+/// Before the TSC rate is known, or on a CPU whose offset was never measured. Both
+/// are steps out of order: a raw TSC here would be a plausible-looking number with
+/// no meaning (`specs/tickless.md` T3).
+pub fn monotonic_micros() -> u64 {
+    let rate = tsc_rate();
+    if rate == 0 {
+        crate::panic::panic_now("the clock was read before the TSC rate was measured");
+    }
+    let elapsed = rdtsc()
+        .wrapping_add(crate::cpu::percpu::tsc_offset())
+        .wrapping_sub(boot_tsc());
+    // u128 because an hour of 3 GHz cycles times 10^4 does not fit an hour's worth
+    // of anything else.
+    ((elapsed as u128) * 10_000 / rate as u128) as u64
+}
+
+/// Microseconds since the first instruction of `_start`, on the boot CPU.
+///
+/// R4: read on the boot CPU only — a boot budget measured on an application
+/// processor would be an offset guess — and never smaller than the previous
+/// reading. It is the same arithmetic as [`monotonic_micros`] with the monotonic
+/// guard the boot budget wants, which is also why it is not merely that function
+/// with a check in front.
 pub fn boot_micros() -> u64 {
     if crate::cpu::percpu::this() != 0 {
         crate::panic::panic_now("the boot clock was read on a CPU that is not the boot CPU");
@@ -119,15 +150,12 @@ pub fn boot_micros() -> u64 {
 
 /// The interrupt handler. Runs on every CPU's timer, 100 times a second on each.
 ///
-/// The per-CPU count says this CPU's timer fired. Only CPU 0 advances `TICKS`,
-/// so wall time stays 100 Hz however many CPUs are online; the atomic increment
-/// is kept because it is the one counter every tick reader shares and an
-/// interrupt handler must not need the kernel lock to update it.
+/// It counts this CPU's timer interrupts and nothing else. It used to advance the
+/// wall clock, which made time a function of interrupt delivery and made the number
+/// one CPU's private counter; the clock is the TSC now (`specs/tickless.md` T9), so
+/// this handler has no shared state to touch and needs no lock.
 fn on_tick() {
     crate::cpu::percpu::count_timer_tick();
-    if crate::cpu::percpu::this() == 0 {
-        TICKS.fetch_add(1, Ordering::Relaxed);
-    }
 }
 
 /// Installs the tick handler on the timer vector.
@@ -135,14 +163,17 @@ pub fn register_handler() {
     irq::register((irq::TIMER_VECTOR - irq::IRQ_BASE) as usize, on_tick);
 }
 
-/// Number of ticks since the timer started.
+/// The clock in 10 ms units, since the first instruction of `_start`.
+///
+/// Derived from the TSC rather than counted, so it advances between two reads that
+/// no interrupt separates and it answers on every CPU (`specs/tickless.md` T1, T2).
 pub fn ticks() -> u64 {
-    TICKS.load(Ordering::Relaxed)
+    monotonic_micros() / TICK_MICROS
 }
 
-/// Milliseconds since the timer started.
+/// Milliseconds since the first instruction of `_start`, on any CPU.
 pub fn uptime_millis() -> u64 {
-    ticks() * TICK_MICROS / 1000
+    monotonic_micros() / 1000
 }
 
 /// Spins until the tick counter reaches `target`.
@@ -244,16 +275,30 @@ pub fn self_test() {
     crate::console::print_dec(TICK_HZ);
     crate::console::println(" Hz");
 
-    // Masking works: with interrupts off the counter must not move. This is the
-    // one assertion that would catch an interrupt arriving through a path that
-    // ignores `RFLAGS.IF`.
+    // Masking proves two opposite things now, and the pair is the point of the
+    // slice. Before the TSC clock, interrupts off meant the clock stopped, and this
+    // test asserted that; asserting it today would assert the bug. The clock must
+    // advance while interrupts are disabled (`T1`, `T16`), because it is a counter
+    // being read and not a handler being reached -- and nothing may preempt a CPU
+    // that asked not to be interrupted.
+    let cpu = crate::cpu::percpu::this() as usize;
+    let preemptions_before = crate::cpu::percpu::preemptions_of(cpu);
+    let masked_at = ticks();
     disable_interrupts();
-    let frozen = ticks();
     busy_wait_millis(30);
-    let still_frozen = ticks();
+    let unmasked_after = ticks();
+    let preemptions_masked = crate::cpu::percpu::preemptions_of(cpu);
     enable_interrupts();
-    if still_frozen != frozen {
-        crate::panic::panic_now("the tick advanced while interrupts were disabled");
+    crate::console::print("[ofs-kernel] timer: clock ");
+    crate::console::print_dec((unmasked_after - masked_at) as u64);
+    crate::console::print(" tick(s) with interrupts off, ");
+    crate::console::print_dec(preemptions_masked - preemptions_before);
+    crate::console::println(" preemption(s)");
+    if unmasked_after <= masked_at {
+        crate::panic::panic_now("the clock stopped when interrupts were disabled");
+    }
+    if preemptions_masked != preemptions_before {
+        crate::panic::panic_now("a context was preempted while interrupts were disabled");
     }
 
     // And they come back afterwards.

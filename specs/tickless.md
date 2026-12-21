@@ -3,9 +3,12 @@
 **Version:** 0.1 · **Status:** draft · **Applies to:** `ofs-kernel` (`time`,
 `cpu::apic`, `cpu::percpu`, `sched`, `kbd`), `ofs-libc`
 
-**Implementation state:** not started. This document is written before the code,
-as D16 requires; §5 and §6 name the markers and the breaks the slice owes, and
-they are filled in as each stage lands.
+**Implementation state:** stage A landed — the clock is the TSC, per CPU, and no
+interrupt advances it; `TICKS` and the "only CPU 0 advances the clock" rule are
+gone. Stage B — the one-shot, deadline-driven timer and a silent idle — is not
+started: the APIC timer is still periodic, so a CPU that has nothing to run still
+takes 100 interrupts a second. §5 and §6 carry stage A's markers and breaks;
+stage B's rows are marked as its own.
 
 ## 1. Scope
 
@@ -213,16 +216,21 @@ opposite of the truth. What must not advance while interrupts are disabled is th
 Planned, in the order the stages land. Each marker belongs to the stage that can
 produce it; a marker the boot cannot reach yet is listed with that stage.
 
-**Stage A — the clock leaves the interrupt.**
+**Stage A — the clock leaves the interrupt.** Landed. The markers below are in
+`scripts/lib/boot-markers.sh` and each one is checked, not just printed.
 
 | Marker | What it proves |
 |---|---|
-| `timer: clock N us with interrupts off, preemptions 0` | T1, T16: a busyloop with `cli` advances the clock and preempts nothing |
-| `timer: clock N us with interrupts on, preemptions K` | T16's other half: the same wait with interrupts enabled is interruptible |
-| `timer: rate M cycles per 10 ms, one clock on N cpu(s)` | T2, T9: `ticks()` is the same number on CPU 0 and on an AP, and no per-CPU counter is involved |
-| `timer: cpu N offset D cycles` | T5, T6, T7: the measured offset per CPU, printed once at bring-up |
-| `timer self test passed` | the existing line, now behind the replaced assertions |
-| the boot budget line | T8: `boot: N us to P1 slice complete` is unchanged in meaning, so the 2 s claim still holds |
+| `timer: clock N tick(s) with interrupts off, M preemption(s)` | T1, T16: a 30 ms `hlt`-free busy wait with `cli` advances the clock and preempts nothing. `N > 0` and `M == 0` are both asserted |
+| `timer: cpu N offset D us behind, clock C us at bring-up` | T5, T6, T7, T19: each AP measured its own offset against the boot CPU's marker, reads the clock, and is behind by 1 µs..200 ms. All three readings are the same clock to within a second |
+| `timer: 20 tick(s) of wall time, 20 timer interrupt(s) on cpu 0` | T2, T10, T17: two independent clocks — the TSC and the 100 Hz APIC timer — agree to within two ticks over twenty. Before this slice this compared a number with itself |
+| `smp: timer(s) fired on 4 cpu(s) during the tick window` | T17's other half: every CPU's timer ran, so the agreement above is not one CPU's |
+| `timer self test passed` | T16, behind the replaced assertion |
+| `boot: N us to P1 slice complete` | T8: unchanged in meaning, still under 2 s under KVM |
+
+The old `timer: clock N us` and `one clock on N cpu(s)` markers were dropped
+while writing the stage: both described numbers nothing compared. The offset line
+carries the clock reading instead, and the wall-time line carries the comparison.
 
 **Stage B — the timer follows the deadline.**
 
@@ -239,14 +247,19 @@ produce it; a marker the boot cannot reach yet is listed with that stage.
 To be filled stage by stage, with the observed run for each break, and with the
 rows a boot test cannot reach saying so.
 
+Stage A is complete. Each row is a break that was applied, built, booted and
+reverted.
+
 | Requirement | Break | Result |
 |---|---|---|
-| T1 | (planned) leave `monotonic_micros` reading `TICKS` | |
-| T9 | (planned) keep counting a tick in the handler and add it to the clock | |
-| T10 | (planned) restore the periodic `LVT` write | |
-| T11 | (planned) always arm the timer at a fixed 10 ms | |
-| T13 | (planned) arm the idle timer even when no deadline exists | |
-| T5 | (planned) give every CPU offset zero | |
+| T1, T9 | `ticks()` counts a per-CPU interrupt counter again, as it did before the slice, with a `static` beside the TSC rate | `timer: clock 0 tick(s) with interrupts off, 0 preemption(s)` and `PANIC: the clock stopped when interrupts were disabled`. 207 assertions failed — nearly the whole boot, because every deadline in the kernel reads this clock. This is the break the slice exists to make impossible, and it fails on the assertion that used to *assert* the opposite |
+| T2, T10, T17 | the APIC timer is started at 200 Hz instead of 100 | `timer: 20 tick(s) of wall time, 39 timer interrupt(s) on cpu 0` and `PANIC: the APIC timer and the TSC clock disagree: the timer is not running at 100 Hz`. 16 assertions failed. Before the clock moved to the TSC this break was invisible by construction: the wall clock *was* the timer count, so 200 Hz just made seconds shorter |
+| T5 | `set_tsc_offset(index, 0)` — every CPU pretends its TSC is the boot CPU's | `timer: cpu 1 offset 0 us ahead, clock 18894972 us at bring-up` (×3), 1 assertion failed: `3 offset line(s), 3 implausible`. **The clock reading itself stayed plausible**, because QEMU synchronises its vCPUs' TSCs; the witness is the sign and magnitude of the offset, which the assertion demands be strictly behind by 1 µs..200 ms. On hardware whose TSCs start apart the same break would move every AP's clock by the difference, which is why the number is printed and not just checked |
+| T6 | the marker is written *after* the SIPI instead of before it | **No difference**: `offset 557 us behind`, `518`, `555` — the same shape as the unbroken run. The write after `send_sipi` happens nanoseconds later, and the offset is dominated by the AP's own start-up latency, not by where the marker sits around a single register write. Recorded rather than claimed: what T6 actually requires — that the offset exists before the first read — is the next row |
+| T3, T19 | the AP measures nothing, and the first reader finds out | `PANIC: the clock was read on a CPU whose TSC offset was never measured`, 23 assertions failed, boot stopped at 221 `ok`. The AP's clock reading at bring-up is the reader that catches it, which is why that reading is in the log |
+| T4 | not reachable from a boot test | The requirement is that cycles-to-microseconds is exact for any interval a test measures. Every interval the boot measures is compared against *another* clock (the PIT's 10 ms window at calibration, the APIC timer at 100 Hz, the boot budget against the wall) and none of them is exact enough to see a rounding error in the conversion. A break that truncates the `u128` square would be invisible here and visible only at uptime measured in days |
+| T7 | not reachable on this machine | Two CPUs' clocks agreeing over an uptime is a hardware property. QEMU's vCPUs share a synchronised TSC, so an offset that drifted would not drift here; the row above records the same blindness from the other side |
+| T8 | `boot_micros` rewritten to use the per-CPU offset | invisible: the boot budget is measured on CPU 0, whose offset is zero, so the two arithmetic paths are the same expression. The boot-CPU-only rule is a panic on the wrong CPU, which nothing in the boot reaches |
 
 ## 7. Deliberate limitations
 
@@ -267,6 +280,12 @@ rows a boot test cannot reach saying so.
   critical section. That is what makes the lock simple; a kernel that needed
   sub-microsecond wake-up precision would have to interrupt its own critical
   sections.
+- **A synchronised-TSC emulator hides a missing offset.** QEMU's vCPUs read the
+  same counter, so an offset of zero is arithmetically correct there and the boot
+  cannot see it (stage A's T5 row records exactly that). The offset is real on
+  hardware whose counters start apart, and the assertion demands its sign and
+  magnitude rather than its existence, because only the former is falsifiable on
+  this machine.
 - **The boot CPU is the reference.** An AP's clock is behind by its own bring-up,
   and nothing corrects for it afterwards. The error is bounded by the trampoline
   and does not grow, so it is a constant offset between CPUs, not a drifting one.

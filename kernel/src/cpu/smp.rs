@@ -137,6 +137,10 @@ pub fn start_aps(info: &ApicInfo) -> u32 {
         // this kernel wants to reason about (`specs/smp.md` M10).
         apic::send_init(apic_id);
         delay(10_000);
+        // The instant this CPU starts, as the boot CPU's TSC sees it. The AP turns
+        // the difference into its own offset, so the trampoline's duration is part
+        // of the offset instead of a gap in the timeline (`specs/tickless.md` §3.3).
+        percpu::set_tsc_marker(index, crate::time::rdtsc());
         apic::send_sipi(apic_id, vector);
         delay(200);
         if !percpu::is_online(index) {
@@ -209,6 +213,14 @@ fn wait_online(index: usize) -> bool {
 extern "C" fn ap_main(cpu_index: u64) -> ! {
     let index = cpu_index as usize;
 
+    // The clock, before anything else can ask what time it is: this CPU's TSC
+    // against the instant the boot CPU marked it started. It is the first thing
+    // because it is the cheapest thing to get wrong -- the offset has to exist
+    // before the first reader, and a reader that finds it missing panics rather
+    // than guessing (`specs/tickless.md` T5, T6, T19).
+    let marker = percpu::tsc_marker(index);
+    percpu::set_tsc_offset(index, marker.wrapping_sub(crate::time::rdtsc()));
+
     // Its own descriptor tables, before it can take an interrupt. The call also
     // loads this CPU's `%gs` base -- after the segment reload, because loading
     // the selector clears the base -- so everything below can read the per-CPU
@@ -258,6 +270,24 @@ extern "C" fn ap_main(cpu_index: u64) -> ! {
     console::print(" online, apic id ");
     console::print_dec(percpu::apic_id(index) as u64);
     console::println("");
+    // The offset this CPU measured, in microseconds and signed: on an emulator that
+    // synchronises the TSC it is just the trampoline's duration, and on a machine
+    // that does not, it is the whole difference (`specs/tickless.md` T5, T7).
+    //
+    // Reading the clock here is also the first proof that this CPU can: it panics
+    // if the offset above was never measured, so the line below cannot be printed
+    // by a CPU reading a raw counter (`specs/tickless.md` T3, T19).
+    let clock = crate::time::monotonic_micros();
+    let offset = percpu::tsc_offset() as i64;
+    let micros = (offset as i128 * 10_000 / crate::time::tsc_rate() as i128) as i64;
+    console::print("[ofs-kernel] timer: cpu ");
+    console::print_dec(index as u64);
+    console::print(" offset ");
+    console::print_dec(micros.unsigned_abs());
+    console::print(if micros < 0 { " us behind" } else { " us ahead" });
+    console::print(", clock ");
+    console::print_dec(clock);
+    console::println(" us at bring-up");
     percpu::KERNEL_LOCK.leave();
 
     // Take work from the shared table. This only returns if the scheduler stops

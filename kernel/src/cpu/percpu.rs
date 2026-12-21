@@ -89,10 +89,58 @@ static mut CPUS: [PerCpu; MAX_CPUS] = [PerCpu {
     k_r15: 0,
 }; MAX_CPUS];
 
+/// Records the boot CPU's TSC just before CPU `index` is started. Called by the
+/// boot CPU: the marker is the only thing an AP needs from it
+/// (`specs/tickless.md` §3.3).
+pub fn set_tsc_marker(index: usize, value: u64) {
+    TSC_MARKERS[index].store(value, Ordering::Release);
+}
+
+/// The marker CPU `index` was started at.
+pub fn tsc_marker(index: usize) -> u64 {
+    TSC_MARKERS[index].load(Ordering::Acquire)
+}
+
+/// Stores the offset CPU `index` measured for itself and marks it measured.
+pub fn set_tsc_offset(index: usize, offset: u64) {
+    TSC_OFFSETS[index].store(offset, Ordering::Release);
+    TSC_MEASURED.fetch_or(1 << index, Ordering::Release);
+}
+
+/// This CPU's TSC offset.
+///
+/// # Panics
+///
+/// If this CPU never measured one. The alternative -- returning the raw TSC --
+/// would be a plausible-looking number that is wrong by the difference between two
+/// CPUs' counters, which is exactly the bug the offset exists to remove
+/// (`specs/tickless.md` T3).
+pub fn tsc_offset() -> u64 {
+    let index = this() as usize;
+    if index >= MAX_CPUS || TSC_MEASURED.load(Ordering::Acquire) & (1 << index) == 0 {
+        crate::panic::panic_now("the clock was read on a CPU whose TSC offset was never measured");
+    }
+    TSC_OFFSETS[index].load(Ordering::Acquire)
+}
+
 /// Bit `n` is set once CPU `n` is online. One atomic word, so the boot CPU's
 /// bounded wait and the AP's own announcement agree on one fact instead of two
 /// writers touching a plain byte (`specs/smp.md` M13).
 static ONLINE_MASK: AtomicU64 = AtomicU64::new(0);
+
+/// Cycles to add to CPU `n`'s time-stamp counter to put it on the boot CPU's
+/// timeline (`specs/tickless.md` §3.3). Written once by CPU `n` itself before it
+/// announces itself; read on every clock reading afterwards.
+static TSC_OFFSETS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// The boot CPU's `rdtsc()` taken immediately before the SIPI that started CPU
+/// `n`. The AP subtracts its own reading from this to get its offset, so the
+/// trampoline's duration becomes part of the offset rather than a gap in time.
+static TSC_MARKERS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Bit `n`: CPU `n` has measured its offset. A CPU whose bit is clear must not be
+/// asked for the time — its raw TSC is a number in the set of wrong answers.
+static TSC_MEASURED: AtomicU64 = AtomicU64::new(0);
 
 /// Per-CPU event counters read by the boot CPU after the run. Atomics because
 /// another CPU writes them while the boot CPU reads: an aligned plain read is
@@ -217,6 +265,10 @@ pub fn init_bsp() {
         cpu.lock_depth = 0;
         cpu.running = false;
     }
+    // CPU 0 is the reference every other CPU's offset is measured against, so its
+    // offset is zero by definition and it is usable as soon as it exists
+    // (`specs/tickless.md` §3.3).
+    set_tsc_offset(0, 0);
     ONLINE_MASK.store(1, Ordering::SeqCst);
 }
 

@@ -1139,6 +1139,67 @@ seventh attempt changed nothing at all: preserving only `Promise` pages across
 `Private` by then. That is recorded in the spec, because a break that does nothing
 is a fact about the test.
 
+#### 2.2.12 A clock an interrupt cannot stop
+
+Until this slice the kernel had one clock, and it was an interrupt count. `TICKS`
+was incremented by the boot CPU's timer handler a hundred times a second, every
+deadline in the kernel was a number of those ticks, and the timer self test
+asserted — as a **feature** — that disabling interrupts stopped time. That is a
+faithful description of what the code did, and it was wrong: a deadline met inside
+a critical section was a deadline the kernel could not see until it left.
+
+The clock is now the time-stamp counter. It was already there: `calibrate_tsc`
+measures it against the PIT's 10 ms window at boot so the budget in
+§2.2.10 has something to measure a boot with. `monotonic_micros()` reads it,
+adds this CPU's offset, subtracts the reading taken at the first instruction of
+`_start`, and multiplies in `u128` before dividing by that rate. `ticks()` is
+that number over 10 000 — still 100 Hz, because the ABI, the log lines and every
+existing deadline speak in ticks, and the unit was never the problem.
+
+**The offset, and why it is measured the way it is.** The TSC is per CPU and two
+CPUs' counters need not start together. The boot CPU writes its own `rdtsc()` into
+a per-CPU slot immediately before the SIPI that starts an AP; the AP's first act,
+before its GDT and before anything that might ask the time, is
+`offset = marker - rdtsc()`. The trampoline's duration lands in the offset instead
+of in a gap, so an AP's clock reads *behind* the boot CPU's by a few hundred
+microseconds and never drifts. The AP prints the offset and its first clock reading
+at the moment it announces itself online, inside the lock, and the boot asserts
+that the offset is behind by 1 µs to 200 ms and that the three readings are the
+same clock to within a second.
+
+**What the timer kept.** Its remaining job is to interrupt a running ring-3
+context, which on this hardware nothing else can do. It no longer advances
+anything: `on_tick` counts this CPU's interrupts for the SMP test and returns.
+`TICKS` is gone, and with it `specs/smp.md` M17's rule that only CPU 0 may advance
+the clock — a rule that existed to stop four timers making a second last a quarter
+of one. One TSC and one rate make that structural. The old assertion, "the wall
+delta equals CPU 0's timer delta", compared a number with itself; the new one
+compares two independent clocks, the TSC and the 100 Hz APIC timer, over twenty
+ticks and allows two ticks of slack for the deadline's overshoot and the
+calibrated period's rounding.
+
+**Five breaks, and what each bought.** Counting interrupts again (the code the
+slice deleted) turned the masked-wait assertion into `clock 0 tick(s)` and a panic,
+207 assertions failing — every deadline in the kernel broke at once. Running the
+timer at 200 Hz produced `20 tick(s) of wall time, 39 timer interrupt(s)` and a
+panic; that break used to be invisible, because the wall clock *was* the timer
+count. Giving every CPU offset zero produced `offset 0 us ahead` three times and
+one failed assertion — while the clock readings stayed plausible, because QEMU
+synchronises its vCPUs' TSCs, which is exactly why the assertion checks the sign
+and magnitude of the offset rather than its existence. Writing the marker after
+the SIPI instead of before it changed nothing at all: the offset is dominated by
+the AP's start-up latency, not by where the marker sits around one register write,
+and that is recorded as a break that does nothing rather than dropped. Finally,
+measuring no offset at all made the AP's first clock reading panic with its own
+name, 23 assertions in.
+
+**What is left.** The timer is still periodic: a CPU with nothing to run takes a
+hundred interrupts a second anyway, which is the "tickless" half this stage did
+not reach. Masking it needs a wake IPI, because a halted CPU with a masked timer
+and no other CPU sending it one is a CPU that never wakes — and the kernel has no
+reschedule IPI yet. That is `specs/tickless.md` stage B, and the spec says so
+where the roadmap used to say "not started".
+
 ### 2.3 Scheduler
 
 What ships in P1 is above: round-robin over one shared table, every CPU pulling

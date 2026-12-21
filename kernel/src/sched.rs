@@ -2582,9 +2582,13 @@ pub fn smp_self_test(bi: &crate::bootinfo::BootInfo) {
     // from their scheduler loops; the tick window below gives all of them time to.
     idle_wait();
 
-    // M17: wall time is counted once, by CPU 0's timer, not once per CPU. Wait
-    // 20 ticks with interrupts on while every CPU is alive, then compare the
-    // wall delta with CPU 0's own timer delta while every CPU's timer advances.
+    // M17, in the form the TSC clock leaves it. Wall time used to *be* CPU 0's
+    // timer count, so the old assertion ("the wall delta equals CPU 0's delta")
+    // was a comparison of a number with itself. The clock is the TSC now, and the
+    // timer is a scheduling source that ought to run at 100 Hz; the assertion that
+    // means something is that the two agree -- twenty ticks of wall time and the
+    // timer interrupts CPU 0 took while they passed -- and that every CPU's timer
+    // fired in the window (`specs/tickless.md` T2, T10, T17).
     let ticks_before = crate::time::ticks();
     let mut timers_before = [0u64; crate::cpu::percpu::MAX_CPUS];
     for index in 0..online as usize {
@@ -2601,9 +2605,18 @@ pub fn smp_self_test(bi: &crate::bootinfo::BootInfo) {
             active_timers += 1;
         }
     }
-    if wall_delta < 20 || wall_delta != cpu0_delta {
+    console::print("[ofs-kernel] timer: ");
+    console::print_dec(wall_delta);
+    console::print(" tick(s) of wall time, ");
+    console::print_dec(cpu0_delta);
+    console::println(" timer interrupt(s) on cpu 0");
+    // Two ticks of slack: `wait_until` stops at the first instruction after the
+    // deadline, so it can overshoot by a tick, and the APIC timer's calibrated
+    // period is an integer count that is not exactly 10 ms.
+    let slack = 2;
+    if wall_delta < 20 || cpu0_delta + slack < wall_delta || cpu0_delta > wall_delta + slack {
         crate::panic::panic_now(
-            "the wall tick and CPU 0's timer disagree: a tick was lost or counted twice",
+            "the APIC timer and the TSC clock disagree: the timer is not running at 100 Hz",
         );
     }
     if active_timers != online {
@@ -2784,13 +2797,9 @@ pub fn smp_self_test(bi: &crate::bootinfo::BootInfo) {
     if crate::cpu::percpu::lock_depth() != 1 {
         crate::panic::panic_now("releasing the inner lock takes left the outer one unlocked");
     }
-    console::print("[ofs-kernel] smp: ticks ");
-    console::print_dec(wall_delta);
-    console::print(" wall, ");
-    console::print_dec(cpu0_delta);
-    console::print(" on cpu 0, timers on ");
+    console::print("[ofs-kernel] smp: timer(s) fired on ");
     console::print_dec(active_timers as u64);
-    console::println(" cpu(s), no tick lost");
+    console::println(" cpu(s) during the tick window");
     KERNEL_LOCK.leave();
     if crate::cpu::percpu::lock_depth() != 0 {
         crate::panic::panic_now("the last kernel lock release left the lock held");

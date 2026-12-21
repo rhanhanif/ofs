@@ -83,7 +83,8 @@ PS/2, serial and framebuffer console.
 | Resilience: boot clock (TSC), measured boot budget asserted under KVM, 1 s stress loop on every boot | done |
 | Resilience: hour-long stress run (`make stress`), frame/heap/slot/zombie counters compared | done |
 | Native syscall table beyond the calls above | not started |
-| TSC/HPET timebase, tickless idle | not started |
+| TSC timebase: the clock is the TSC, per CPU, and no interrupt advances it | done |
+| One-shot deadline-driven timer, silent idle (needs a wake IPI), HPET | not started |
 
 **Acceptance:** `fork`/`exec`/`wait`/`pipe` suite passes; shell provides `ls`,
 `cat`, `echo`, `ps`; one hour of stress without a crash; boot under 2 seconds.
@@ -93,7 +94,7 @@ Each of those four is now a number rather than a claim (`specs/resilience.md` §
 
 | Clause | Evidence |
 |---|---|
-| the `fork`/`exec`/`wait`/`pipe` suite | 242 boot assertions on UEFI, 250 on BIOS, 481 from the hybrid ISO |
+| the `fork`/`exec`/`wait`/`pipe` suite | 245 boot assertions on UEFI, 253 on BIOS, 487 from the hybrid ISO |
 | the shell | `ls`, `cat`, `echo`, `ps`, `help`, `exit`, and a session that echoes and exits cleanly |
 | one hour without a crash | `168 726 iterations, no failure` in 3 600 s; `frames 126475 -> 126475`, `heap 4/2096016 -> 4/2096016`, `slots 0/0`, `zombies 0/0` |
 | boot under 2 seconds | 1 590 164–1 866 757 µs under KVM, host load printed with it; TCG reports and does not assert |
