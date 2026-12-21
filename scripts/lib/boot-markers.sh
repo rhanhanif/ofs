@@ -1186,6 +1186,17 @@ check_kernel() {
     # layer's answer, not the next partition's first sector. Asked for on purpose.
     check_marker "$log" "[ofs-kernel] vda0: a read of 1 sector(s) at 16384 is past the partition's 16384 sectors" || fail=1
     check_marker "$log" "[ofs-kernel] blk: the read past the partition's end was refused" || fail=1
+    # §6.1: the hash is asserted against the published vectors before anything trusts
+    # it. The 1025-byte case is the one named because it is the first that needs a
+    # parent node, which is where a tree mistake shows up first.
+    check_marker "$log" "[ofs-kernel] blake3: 1025 bytes -> d00278ae47eb27b34faecf67b4fe263f" || fail=1
+    check_marker "$log" "[ofs-kernel] blake3 self test passed" || fail=1
+    # F1/F5: the superblock's checksum, computed over the block with its own field
+    # zeroed, and the generation it carries. The image was written by the host's
+    # separate implementation, so this is two implementations agreeing on a length no
+    # published vector covers (`specs/ofsfs.md` §6.1).
+    check_marker "$log" "[ofs-kernel] ofsfs: superblock checksum ok, generation 1" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: magic 4f465346530d0a00 (OFSFS), and the checksum covers it" || fail=1
     check_marker "$log" "[ofs-kernel] storage self test passed" || fail=1
     # B5: a write is not a commit and a flush is, so the write path is exercised in
     # both steps and the bytes are read back instead of trusted. It runs after the

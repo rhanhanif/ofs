@@ -6,9 +6,17 @@
 //!
 //! Requirements: `specs/block.md`, `specs/ofsfs.md`.
 
+pub mod blake3;
 pub mod gpt;
 
 use crate::drivers::virtio_blk;
+
+/// Bytes in a filesystem block: 64 KiB, the only size version 1 reads
+/// (`specs/ofsfs.md` F1).
+pub const BLOCK_BYTES: usize = 65536;
+
+/// The superblock's magic, eight bytes (`specs/ofsfs.md` §5).
+pub const OFSFS_MAGIC: [u8; 8] = *b"OFSFS\r\n\x00";
 
 /// A device that reads and writes sectors.
 ///
@@ -310,6 +318,60 @@ pub fn self_test() {
     console::print(" sector ");
     console::print_dec(last);
     console::println(" is its last, and reads");
+
+    // The filesystem's own block: 64 KiB, checksummed with BLAKE3 over the block with
+    // the checksum field zeroed (`specs/ofsfs.md` §6.1, F5). The image was written by
+    // the host's independent implementation, so agreement here is agreement between
+    // two implementations and not a block agreeing with itself.
+    let mut block = ::alloc::vec![0u8; BLOCK_BYTES];
+    if held.read(0, (BLOCK_BYTES / held.lba_size() as usize) as u16, &mut block).is_err() {
+        console::println("[ofs-kernel] ofsfs: the superblock block could not be read");
+        return;
+    }
+    let mut stored = [0u8; 16];
+    stored.copy_from_slice(&block[..16]);
+    let mut zeroed = block.clone();
+    zeroed[..16].fill(0);
+    let computed = blake3::truncated(&zeroed);
+    console::print("[ofs-kernel] ofsfs: superblock checksum ");
+    console::print(if computed == stored { "ok" } else { "MISMATCH" });
+    console::print(", generation ");
+    console::print_dec(u64::from_le_bytes([
+        block[40], block[41], block[42], block[43], block[44], block[45], block[46], block[47],
+    ]));
+    console::println("");
+    if computed != stored {
+        console::print("[ofs-kernel] ofsfs: the block carries ");
+        for byte in stored.iter() {
+            console::print_hex_byte(*byte);
+        }
+        console::print(" and hashes to ");
+        for byte in computed.iter() {
+            console::print_hex_byte(*byte);
+        }
+        console::println("");
+        return;
+    }
+
+    // F1's order: the checksum first, then the magic. A block that hashes correctly
+    // and is not a superblock is what the order exists for — the hash proves the bytes
+    // were not damaged, and the magic proves they are this filesystem's.
+    if &block[16..24] != OFSFS_MAGIC {
+        console::print("[ofs-kernel] ofsfs: the block is not a superblock, its magic is ");
+        for byte in &block[16..24] {
+            console::print_hex_byte(*byte);
+        }
+        console::println("");
+        return;
+    }
+    // The bytes, not the claim: a line that said "magic OFSFS" after a check that was
+    // skipped would be a false statement in a log a reader is meant to trust, and the
+    // break that skipped the check proved it -- the line printed anyway.
+    console::print("[ofs-kernel] ofsfs: magic ");
+    for byte in &block[16..24] {
+        console::print_hex_byte(*byte);
+    }
+    console::println(" (OFSFS), and the checksum covers it");
 
     // The refusal, asked for on purpose: a read that starts where the partition ends
     // must be refused by the layer and not left to the disk, which would happily

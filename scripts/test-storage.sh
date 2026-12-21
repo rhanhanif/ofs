@@ -137,6 +137,18 @@ boot_case "no-protective-mbr" "no-protective-mbr" \
 boot_case "entry-past-end" "entry-past-end" \
     "sectors, skipped" \
     "gpt: no ofsfs partition"
+# F5: a superblock whose generation changed after its checksum was taken. The block
+# is internally consistent, which is exactly the case a checksum exists for, and the
+# kernel must not read a byte of it as a field.
+boot_case "superblock-checksum" "superblock-checksum" \
+    "ofsfs: superblock checksum MISMATCH" \
+    "ofsfs: the block carries " \
+    "and hashes to "
+# F1: a checksum that verifies over a block that is not a superblock. The order is the
+# assertion: the hash passes and the magic is what refuses it.
+boot_case "superblock-magic" "superblock-magic" \
+    "ofsfs: superblock checksum ok" \
+    "ofsfs: the block is not a superblock, its magic is b0465346530d0a00"
 
 echo
 if [[ "$fail" -ne 0 ]]; then
@@ -145,4 +157,4 @@ if [[ "$fail" -ne 0 ]]; then
     exit 1
 fi
 
-echo "PASS: storage refusal test (seven damaged images, each refused by name)"
+echo "PASS: storage refusal test (nine damaged images, each refused by name)"

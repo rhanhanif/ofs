@@ -733,6 +733,7 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     // drive the two together are half a second of the guest doing nothing. A
     // machine with no disk returns silently, which is the stress run
     // (`specs/block.md` §7).
+    storage::blake3::self_test();
     storage::self_test();
     storage::write_self_test();
 

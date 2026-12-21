@@ -128,6 +128,43 @@ does not checksum data. That is stated as a limitation in §10, not as a design
 choice: the monotonic-cost answer is one checksum per block of *metadata*, which is
 what turns a corrupted tree into an error instead of a wild pointer.
 
+### 6.1 The hash, exactly
+
+BLAKE3 is a published function with a published vector file; what this filesystem
+fixes is how it is used, because a hash asked for the wrong length, or reached for in
+the wrong mode, is a different function that agrees with itself and with nothing else.
+
+- The message is the whole 64 KiB block with the 16 checksum bytes replaced by zero —
+  in that order, so a writer computes the digest of a block whose checksum field reads
+  zero and then stores it. A reader zeroes the field, hashes, and compares.
+- The digest is the default 32-byte output. The field keeps its first 16 bytes, in
+  digest order. The truncation is the requirement and not a convenience: 128 bits is
+  what version 1 buys, and §10 says what that does and does not defend against.
+- Only the default hash mode is used. `keyed_hash` and `derive_key` are not part of
+  this filesystem.
+- **Both sides implement it.** The kernel verifies, `scripts/mkdisk.py` writes. Each
+  MUST pass the published vectors before it is trusted with a block, and each is
+  asserted on its own run: the host's when it writes an image, the kernel's at boot.
+  Two implementations that disagree are a repository whose tests pass and whose
+  filesystems do not mount.
+
+The vectors below are from `BLAKE3-team/BLAKE3`'s `test_vectors.json`, whose inputs are
+a repeating `0, 1, 2, … 250` byte pattern of the given length:
+
+| Input length | `BLAKE3(input)[0..16]` |
+|---|---|
+| 0 | `af1349b9f5f9a1a6a0404dea36dcc949` |
+| 1024 (exactly one chunk) | `42214739f095a406f3fc83deb889744a` |
+| 1025 (one byte into the second chunk) | `d00278ae47eb27b34faecf67b4fe263f` |
+| 16 384 (sixteen chunks) | `f875d6646de28985646f34ee13be9a57` |
+| 31 744 (a ragged left subtree) | `62b6960e1a44bcc1eb1a611a8d6235b6` |
+| 102 400 (deeper than any block here) | `bc3e3d41a1146b069abffad3c0d44860` |
+
+The first two are what a mistake in the compression function breaks. The last three are
+what a mistake in the tree breaks, and a hash that agrees only on short inputs is
+exactly the failure a mount cannot detect: it would refuse every real filesystem, or
+worse, accept none of them and report a corrupt disk.
+
 F6. A block that is written MUST be written once: the medium MUST NOT be told to
     overwrite a block that is reachable from any live root. The only exception is
     the two superblock blocks, which are the commit point (F15).

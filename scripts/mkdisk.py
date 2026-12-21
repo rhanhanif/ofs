@@ -7,9 +7,10 @@ only thing that produces them, and the test reads the image twice -- once from t
 host here, and once from the kernel -- so that a disagreement between the two is a
 failure and not a mystery.
 
-The superblock's checksum field is written as zero, deliberately: the commit that
-verifies the checksum (F5) writes it, and an image that carried a hash nothing had
-checked would be a claim this repository cannot make yet.
+The superblock's checksum is written, and the writer refuses to write an image at all
+unless its BLAKE3 implementation matches the published vectors: the kernel checks the
+same digest on the other side (`specs/ofsfs.md` §6.1), and two implementations that
+disagreed would produce images that never mount.
 
 Usage: scripts/mkdisk.py --path build/disk.img [--mib 16]
 """
@@ -28,6 +29,138 @@ DISK_GUID = uuid.UUID("0f535953-0002-4000-8000-0f5359530002")
 
 SECTOR = 512
 BLOCK = 65536
+
+# --- BLAKE3, default hash mode (`specs/ofsfs.md` §6.1) ----------------------
+#
+# The kernel has its own implementation and this is the writer's; they are separate
+# code on purpose, and both are asserted against the published vectors so that a
+# disagreement is caught by a test rather than by a filesystem that will not mount.
+
+IV = [0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+      0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19]
+MSG_PERMUTATION = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+CHUNK_START = 1
+CHUNK_END = 2
+PARENT = 4
+ROOT = 8
+
+
+def _mix(state, a, b, c, d, mx, my):
+    state[a] = (state[a] + state[b] + mx) & 0xFFFFFFFF
+    state[d] = _rotr(state[d] ^ state[a], 16)
+    state[c] = (state[c] + state[d]) & 0xFFFFFFFF
+    state[b] = _rotr(state[b] ^ state[c], 12)
+    state[a] = (state[a] + state[b] + my) & 0xFFFFFFFF
+    state[d] = _rotr(state[d] ^ state[a], 8)
+    state[c] = (state[c] + state[d]) & 0xFFFFFFFF
+    state[b] = _rotr(state[b] ^ state[c], 7)
+
+
+def _rotr(value, count):
+    return ((value >> count) | (value << (32 - count))) & 0xFFFFFFFF
+
+
+def _compress(cv, block, counter, block_len, flags):
+    state = list(cv) + IV[:4] + [counter & 0xFFFFFFFF, counter >> 32, block_len, flags]
+    m = list(block)
+    for round_index in range(7):
+        _mix(state, 0, 4, 8, 12, m[0], m[1])
+        _mix(state, 1, 5, 9, 13, m[2], m[3])
+        _mix(state, 2, 6, 10, 14, m[4], m[5])
+        _mix(state, 3, 7, 11, 15, m[6], m[7])
+        _mix(state, 0, 5, 10, 15, m[8], m[9])
+        _mix(state, 1, 6, 11, 12, m[10], m[11])
+        _mix(state, 2, 7, 8, 13, m[12], m[13])
+        _mix(state, 3, 4, 9, 14, m[14], m[15])
+        if round_index < 6:
+            m = [m[i] for i in MSG_PERMUTATION]
+    for index in range(8):
+        state[index] ^= state[index + 8]
+        state[index + 8] ^= cv[index]
+    return state
+
+
+def _words(data):
+    return [int.from_bytes(data[i:i + 4], "little") for i in range(0, 64, 4)]
+
+
+class _Output:
+    def __init__(self, cv, block, counter, block_len, flags):
+        self.cv, self.block = cv, block
+        self.counter, self.block_len, self.flags = counter, block_len, flags
+
+    def chaining_value(self):
+        return _compress(self.cv, self.block, self.counter, self.block_len, self.flags)[:8]
+
+    def root_bytes(self):
+        words = _compress(self.cv, self.block, self.counter, self.block_len,
+                          self.flags | ROOT)
+        return b"".join(word.to_bytes(4, "little") for word in words[:8])
+
+
+def _chunk_output(chunk, counter):
+    block_count = 1 if not chunk else (len(chunk) + 63) // 64
+    cv = list(IV)
+    for index in range(block_count - 1):
+        block = _words(chunk[index * 64:(index + 1) * 64])
+        flags = CHUNK_START if index == 0 else 0
+        cv = _compress(cv, block, counter, 64, flags)[:8]
+    last = chunk[(block_count - 1) * 64:]
+    padded = last + bytes(64 - len(last))
+    flags = CHUNK_END | (CHUNK_START if block_count == 1 else 0)
+    return _Output(cv, _words(padded), counter, len(last), flags)
+
+
+def _parent_output(left, right):
+    return _Output(list(IV), list(left) + list(right), 0, 64, PARENT)
+
+
+def blake3(message: bytes) -> bytes:
+    """The 32-byte default hash of `message`."""
+    chunk_count = 1 if not message else (len(message) + 1023) // 1024
+    stack = []
+    for index in range(chunk_count - 1):
+        cv = _chunk_output(message[index * 1024:(index + 1) * 1024], index).chaining_value()
+        carried = index + 1
+        while carried & 1 == 0:
+            cv = _parent_output(stack.pop(), cv).chaining_value()
+            carried >>= 1
+        stack.append(cv)
+    last_at = (chunk_count - 1) * 1024
+    output = _chunk_output(message[last_at:], chunk_count - 1)
+    while stack:
+        output = _parent_output(stack.pop(), output.chaining_value())
+    return output.root_bytes()
+
+
+BLAKE3_VECTORS = [
+    (0, "af1349b9f5f9a1a6a0404dea36dcc949"),
+    (1024, "42214739f095a406f3fc83deb889744a"),
+    (1025, "d00278ae47eb27b34faecf67b4fe263f"),
+    (16384, "f875d6646de28985646f34ee13be9a57"),
+    (31744, "62b6960e1a44bcc1eb1a611a8d6235b6"),
+    (102400, "bc3e3d41a1146b069abffad3c0d44860"),
+]
+
+
+def blake3_self_test() -> None:
+    """Asserts the published vectors before any block is written.
+
+    The six lengths are the vector file's; the pattern is its input, `0..250`
+    repeating. All six are checked here and four in the kernel
+    (`specs/ofsfs.md` §6.1): the host may afford the two large ones and the boot
+    would not notice the difference, and the 64 KiB superblock the kernel hashes is
+    one length neither vector file covers, so it is the agreement of the two
+    implementations that covers it.
+    """
+    pattern = bytes(index % 251 for index in range(102400))
+    for length, expected in BLAKE3_VECTORS:
+        actual = blake3(pattern[:length])[:16].hex()
+        if actual != expected:
+            raise SystemExit(
+                f"mkdisk: BLAKE3 vector of {length} bytes is {actual}, "
+                f"expected {expected}: the writer and the kernel would disagree"
+            )
 GPT_ENTRIES = 128
 GPT_ENTRY_SIZE = 128
 # LBA 0 MBR, LBA 1 header, LBA 2..33 the entry array, so the first usable sector is
@@ -110,9 +243,13 @@ def header(my_lba: int, alternate: int, first_usable: int, last_usable: int,
 
 
 def superblock(partition_sectors: int, generation: int) -> bytes:
-    """A 64 KiB block: the superblock of `specs/ofsfs.md` §5, checksum zeroed."""
+    """A 64 KiB block: the superblock of `specs/ofsfs.md` §5.
+
+    The checksum covers the whole block with its own field zeroed, exactly as the
+    kernel will compute it before comparing (`specs/ofsfs.md` §6.1, F5).
+    """
     block = bytearray(BLOCK)
-    # 0..16 is the checksum, left zero: see the module docstring.
+    # 0..16 stays zero while the digest is taken, and is filled in at the end.
     block[16:24] = b"OFSFS\r\n\x00"
     block[24:28] = struct.pack("<I", 1)
     block[28:32] = struct.pack("<I", BLOCK)
@@ -124,14 +261,16 @@ def superblock(partition_sectors: int, generation: int) -> bytes:
     block[80:96] = OFSFS_UUID.bytes_le
     block[96:104] = struct.pack("<Q", 0)
     block[104:112] = struct.pack("<Q", generation)
+    block[0:16] = blake3(bytes(block))[:16]
     return bytes(block)
 
 
 DAMAGE = ("none", "header-crc", "entries-crc", "signature", "no-protective-mbr",
-          "no-primary-header", "entry-past-end")
+          "no-primary-header", "entry-past-end", "superblock-checksum",
+          "superblock-magic")
 
 
-def damage(image: bytearray, what: str, disk_sectors: int) -> None:
+def damage(image: bytearray, what: str, disk_sectors: int, first: int) -> None:
     """Makes one specific thing wrong, so the kernel's refusal of it can be seen.
 
     Each of these is a case `specs/block.md` P1/P2/P4 name as "must be refused", and
@@ -163,6 +302,25 @@ def damage(image: bytearray, what: str, disk_sectors: int) -> None:
         # F2/P2 exists for, and the one that must *succeed* by falling back.
         image[SECTOR:2 * SECTOR] = bytes(SECTOR)
         return
+    if what == "superblock-checksum":
+        # The generation changed after the checksum was taken: the block is internally
+        # consistent and unsigned, which is the case F5 exists for. The kernel must say
+        # so and must not use one byte of it.
+        at = first * SECTOR + 40
+        image[at] ^= 0xFF
+        return
+    if what == "superblock-magic":
+        # A checksum that verifies over a block that is not a superblock. F1 puts the
+        # checksum first, so this case proves the magic is checked *after* the hash and
+        # not instead of it.
+        at = first * SECTOR + 16
+        image[at] ^= 0xFF
+        # The magic changed, so the checksum no longer matches unless it is recomputed.
+        block = bytearray(image[first * SECTOR:first * SECTOR + BLOCK])
+        block[0:16] = bytes(16)
+        block[0:16] = blake3(bytes(block))[:16]
+        image[first * SECTOR:first * SECTOR + BLOCK] = block
+        return
     if what == "entry-past-end":
         # The one used entry claims to run past the last sector. The kernel must skip
         # it and say so, not clamp it into a partition that is not there.
@@ -181,6 +339,7 @@ def damage(image: bytearray, what: str, disk_sectors: int) -> None:
 
 
 def main() -> int:
+    blake3_self_test()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--path", required=True)
     parser.add_argument("--mib", type=int, default=16)
@@ -217,14 +376,14 @@ def main() -> int:
     block = superblock(partition_sectors, 1)
     image[first * SECTOR:first * SECTOR + BLOCK] = block
 
-    damage(image, arguments.damage, disk_sectors)
+    damage(image, arguments.damage, disk_sectors, first)
 
     with open(arguments.path, "wb") as handle:
         handle.write(image)
 
     print(f"mkdisk: {arguments.path}: {arguments.mib} MiB, GPT, "
           f"ofsfs {partition_sectors} sectors at lba {first}, "
-          f"superblock generation 1, checksum not written, "
+          f"superblock generation 1, checksum written, "
           f"damage {arguments.damage}")
     return 0
 

@@ -1291,9 +1291,23 @@ last sector, and a read one sector past the end that must be refused. That last 
 asked for on purpose, because the sector past this partition's end is the gap before
 the next and the disk would hand it over without a word.
 
-**What a damaged disk proves.** `scripts/test-storage.sh` boots seven of them, one
+**The hash, and why it came before the mount.** The superblock's checksum is BLAKE3,
+so there was no verifying a filesystem block without one. The kernel implements the
+default hash only — 1024-byte chunks, 64-byte blocks, an unbalanced binary tree — and
+boots by checking four of the published vectors: the empty message, exactly one
+chunk, one byte into the second chunk, and a ragged 31 KiB tree. The third is the
+one that matters: it is the first length that needs a parent node, and the first
+version of this code had the parent's block length at 128 instead of 64 and passed
+the first two. The writer in `scripts/mkdisk.py` is separate code that checks six
+vectors, and the 64 KiB superblock is the length no vector file contains — that one
+is checked by the two implementations agreeing, which is the only thing that can
+check it.
+
+**What a damaged disk proves.** `scripts/test-storage.sh` boots nine of them, one
 per refusal — bad header CRC, bad array CRC, missing signature, no primary header at
-all, an ordinary MBR, an entry past the end — and asserts both halves each time: the
+all, an ordinary MBR, an entry past the end, a superblock whose generation changed
+after its checksum was taken, and a superblock whose checksum was recomputed over a
+block that is not one — and asserts both halves each time: the
 line that names the problem, and that the boot went on to finish. This is where the
 slice found that **EDK2 repairs a corrupt primary GPT before the kernel runs**, so an
 earlier version of that test was reading a disk the firmware had already fixed. The

@@ -3,12 +3,13 @@
 **Version:** 0.1 · **Status:** draft · **Applies to:** `ofs-kernel`
 (`drivers::virtio_blk`, `fs::gpt`, `fs::block`), `scripts/mkdisk.py`
 
-**Implementation state:** the first commit of the contract has landed — discovery,
-bring-up, the reads and writes, and the table. `scripts/mkdisk.py` writes the image
-the tests boot with, `scripts/test-boot.sh` asserts the ten lines §7 lists, and
-`scripts/test-storage.sh` boots six deliberately damaged images so that every
-refusal below is a case some run has reached. The mount, the superblock walk and
-everything above them are still to come; §7 says which commit each is in.
+**Implementation state:** the first two commits of the contract have landed —
+discovery, bring-up, the reads and writes, the table, and a partition as a device.
+`scripts/mkdisk.py` writes the image the tests boot with, including the filesystem's
+first block and its BLAKE3 checksum; `scripts/test-boot.sh` asserts §7's lines and
+`scripts/test-storage.sh` boots nine deliberately damaged images, so every refusal
+below is a case some run has reached. The mount and everything above it are still to
+come; §7 says which commit each is in.
 
 ## 1. Scope
 
@@ -220,6 +221,10 @@ commits, each with its own markers:
    vda0: a read of 1 sector(s) at 16384 is past the partition's 16384 sectors
    blk: the read past the partition's end was refused
    blk: sector 32 written, flushed and read back, 7 request(s)
+   blake3: 1025 bytes -> d00278ae47eb27b34faecf67b4fe263f
+   blake3 self test passed
+   ofsfs: superblock checksum ok, generation 1
+   ofsfs: magic 4f465346530d0a00 (OFSFS), and the checksum covers it
    storage self test passed
    ```
 
@@ -257,6 +262,15 @@ commits, each with its own markers:
      request and loops; a refusal there would have made every table on every disk
      unreadable while every unit test of the arithmetic passed.
 
+The filesystem's first block is verified here as well, because this is the layer that
+reads it: BLAKE3 over the 64 KiB block with its own 16-byte checksum field zeroed,
+compared with what the host's independent implementation wrote (`specs/ofsfs.md`
+§6.1). The kernel passes four published vectors at boot, the writer passes six at
+image time, and the 64 KiB superblock — a length neither vector file contains — is
+the one case that is the agreement of the two implementations rather than either one
+against a third party. If they disagreed, every image this repository writes would
+be one this repository cannot mount, and no unit test of either side would notice.
+
 2. **The filesystem's view.** Done. A partition is now a device: `PartitionDevice`
    holds the underlying device, the partition and the offset, implements the same
    five methods, and applies the range check in the partition's own numbering. The
@@ -270,8 +284,19 @@ commits, each with its own markers:
    sector past the end of this partition is the first sector of the gap before the
    next one, and the disk would return it without complaint, so a boot that never
    asked would never know the check was there.
-3. **The first mount.** `ofsfs.md` F13: read the superblock from that partition, two
-   copies, checksums, and name the generation. No tree walk yet.
+3. **The first mount.** In progress, and the hash is what made it start here: the
+   superblock's checksum is BLAKE3, so that had to exist and be proved before any
+   block could be trusted or written. What has landed is the hash itself (§6.1's
+   four kernel vectors) and the verification of the block both copies carry: the
+   checksum over the block with its own field zeroed, then the magic — F1's order,
+   which the damaged-magic image exercises by passing the hash and failing the
+   magic. The writer computes the same checksum, so the image the test boots is
+   checksummed by code that shares nothing with the code that checks it.
+
+   Still to come: the two copies and the generation rule (F2), the feature, version
+   and block-size refusals (F1, F3), `block_count` against the device, and the
+   trees. The superblock is still read without being believed: a boot that found a
+   good checksum and printed the generation has not yet mounted anything.
 
 Nothing in this slice writes to a disk beyond the scratch sector: `write` and
 `flush` exist and are exercised by writing that sector and reading it back, and the
@@ -294,6 +319,9 @@ built, booted, reverted; what the run said is quoted.
 | the partition's range check removed from reads | `blk: a read past the partition's end was allowed`: the disk hands over the next sector and says nothing, which is why the check belongs to the layer and not to the medium |
 | the table's inclusive last LBA read as exclusive (`last - first` for `last - first + 1`) | `gpt: ofsfs on partition 0, 16383 sectors`, `blk: vda0 sector 16382 is its last`, and the refusal moves one sector in: an off-by-one the log names in three places |
 | `flush`'s header descriptor without `NEXT` | `blk: the device did not answer a flush within a second`, then `blk: the scratch write failed`: the chain was one descriptor long and the status byte was never sent. (The first version of the message said `at sector 0`, because a flush has no sector and the field it printed was zero — a line that named the wrong thing was worth fixing.) |
+| BLAKE3's parent block length left at 128 (`2 * BLOCK_LEN`) instead of 64 | `blake3: 1025 bytes -> d299cbf36d5e00a5b6247a2a9f61e888 expected d00278ae47eb27b34faecf67b4fe263f`, then `a published vector does not match`: the first length that needs a parent node, which is exactly why the vectors include one-byte-into-the-second-chunk |
+| the superblock's magic not checked | the damaged-magic image is accepted and the checksum line prints over a block that is not a superblock; worse, the old line `magic OFSFS, and its checksum covers it` printed anyway, because it was a claim rather than the bytes — the line now prints the eight bytes it checked |
+| the damaged superblock written at `first + 40` instead of `first * SECTOR + 40` | the damage landed in the MBR and the kernel read a perfect superblock: `ofsfs: superblock checksum ok, generation 1`. A test that damages the wrong byte passes for the wrong reason, which is why the refusal suite asserts on what the kernel said and not only on the exit code |
 | a request larger than the data frame refused instead of split | `blk: a request of 16384 bytes is not one this driver makes`, then `the entry array could not be read` — every table on every disk, unreadable |
 
 One of those breaks is the reason the refusal test boots SeaBIOS: OVMF repairs a
