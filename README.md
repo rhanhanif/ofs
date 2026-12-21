@@ -8,7 +8,8 @@
 > frame allocator, a framebuffer console, interrupts — the local APIC found
 > through ACPI, with a 100 Hz timer the kernel returns from — a kernel heap, so
 > `Box` and `Vec` work, programs that run at privilege level 3 in address spaces
-> of their own, preempted by the timer, and a kernel that runs in the top 2 GiB
+> of their own, preempted by the timer, several of those contexts inside one
+> address space sharing one handle table, and a kernel that runs in the top 2 GiB
 > with no identity map below it. See
 > [`docs/06-ROADMAP.md`](docs/06-ROADMAP.md) for the build order.
 >
@@ -304,6 +305,24 @@ the firmware loads itself. For a BIOS USB stick, write `build/bios/ofs-bios.img`
   refusal is checked from the other side of the boundary too: the filesystem test
   asks for 24 bytes, gets `-EINVAL`, and then finds its own pid in a whole table.
 
+- and a process can have **more than one strand of execution** without a second
+  address space: `thread_create` gives the caller a tid and starts it at an entry
+  with one argument in `%rdi` and its own stack, and the new context finds the
+  main thread's memory, reads the file it opened, and — because the handle table
+  belongs to the process and its position is shared — reads the *next* byte of that
+  file rather than the same one. `proc_getpid` in a thread answers with the process's
+  pid, `ps` shows the process once however many threads it has, and a thread that
+  blocks on `wait` leaves the others running: the test's main thread waits for a
+  child while a thread of the same process asks the kernel what it thinks the
+  process is doing and is told `running`. A thread that ends does not end the
+  process, the leader's exit ends every thread it left behind, and a fault in any
+  thread ends the whole process with the faulting vector as its outcome — a fact the
+  boot test proves by requiring a line *never* to appear. `fork` and `exec` are
+  refused in a thread, `thread_yield` switches when there is something to switch to
+  and the kernel counts both, and a create that cannot be honoured — bad flags, an
+  entry outside the code window, a misaligned or out-of-window stack, an unreadable
+  request — is refused before a slot is taken.
+
 ![P1 boot slice console](docs/images/p1-console.png)
 
 If your OVMF images live elsewhere, point the test at them:
@@ -315,8 +334,9 @@ OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd make test
 
 ### Not there yet
 
-SMP, demand paging, threads, priorities, and the UEFI secure-boot/Ed25519 path.
-Those are the next slices. The shell runs its commands itself, and that is now the
+SMP, demand paging, priorities, and the UEFI secure-boot/Ed25519 path.
+Those are the next slices; threads are here, and they are the last slice that could
+be built while the scheduler still had one CPU to put them on. The shell runs its commands itself, and that is now the
 end of the P1 acceptance line rather than a gap: there is no `PATH`, no running a
 program by name, no redirection and no pipeline, even though the kernel has a pipe
 that would carry one.
@@ -336,5 +356,7 @@ keyboard reaches a buffer the kernel can read, which
 [`specs/keyboard.md`](specs/keyboard.md) documents, and a process can wait for that
 key and be woken by it, which [`specs/tty.md`](specs/tty.md) documents, and two
 processes can pass bytes through a queue that belongs to neither of them, which
-[`specs/pipe.md`](specs/pipe.md) documents, and a person can list what the kernel
-has from the console, which [`specs/shell.md`](specs/shell.md) documents.
+[`specs/pipe.md`](specs/pipe.md) documents, a person can list what the kernel
+has from the console, which [`specs/shell.md`](specs/shell.md) documents, and a
+process can have several contexts sharing one address space, which
+[`specs/threads.md`](specs/threads.md) documents.

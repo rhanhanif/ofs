@@ -36,6 +36,10 @@ const SYS_PROC_EXEC: u64 = 0x0003;
 const SYS_PROC_WAIT: u64 = 0x0004;
 const SYS_PROC_GETPID: u64 = 0x0005;
 const SYS_PROC_LIST: u64 = 0x0007;
+const SYS_THREAD_CREATE: u64 = 0x0020;
+const SYS_THREAD_EXIT: u64 = 0x0021;
+const SYS_THREAD_YIELD: u64 = 0x0022;
+const SYS_THREAD_SETAFFINITY: u64 = 0x0023;
 const SYS_FILE_OPEN: u64 = 0x0100;
 const SYS_FILE_CLOSE: u64 = 0x0101;
 const SYS_FILE_READ: u64 = 0x0102;
@@ -558,6 +562,31 @@ fn proc_exec(path: u64, argv: u64, envp: u64) -> u64 {
     )
 }
 
+/// `thread_create(struct thread_req *req)`: the four words the ABI puts in it
+/// (`specs/threads.md` T4).
+///
+/// The whole request is read before anything is created, so a request half in a
+/// page the caller may not read and half in one it may is a refusal rather than a
+/// thread with three of its four arguments (`T5`).
+fn thread_create(request: u64) -> u64 {
+    match read_thread_request(request) {
+        Ok(words) => sched::thread_create(words[0], words[1], words[2], words[3]),
+        Err(error) => error as u64,
+    }
+}
+
+/// Reads `struct thread_req` out of the caller's memory.
+fn read_thread_request(request: u64) -> Result<[u64; 4], i64> {
+    let size = (core::mem::size_of::<u64>() * 4) as u64;
+    let bytes = user_bytes(request, size)?;
+    let mut words = [0u64; 4];
+    for (index, word) in words.iter_mut().enumerate() {
+        let at = index * 8;
+        *word = u64::from_le_bytes(bytes[at..at + 8].try_into().map_err(|_| EFAULT)?);
+    }
+    Ok(words)
+}
+
 /// Called from the assembly stub with the saved registers.
 ///
 /// A syscall number the kernel does not have returns `-ENOSYS`; it is not an
@@ -587,6 +616,10 @@ pub extern "C" fn ofs_syscall_dispatch(args: *const SyscallArgs) -> u64 {
         SYS_PROC_WAIT => proc_wait(args.a1, args.a2, args.a3),
         SYS_PROC_GETPID => sched::current_pid(),
         SYS_PROC_LIST => proc_list(args.a1, args.a2),
+        SYS_THREAD_CREATE => thread_create(args.a1),
+        SYS_THREAD_EXIT => sched::exit_thread(args.a1),
+        SYS_THREAD_YIELD => sched::thread_yield(),
+        SYS_THREAD_SETAFFINITY => sched::thread_setaffinity(args.a1, args.a2),
         SYS_FILE_OPEN => file_open(args.a1, args.a2, args.a3),
         SYS_FILE_CLOSE => file_close(args.a1),
         SYS_FILE_READ => file_read(args.a1, args.a2, args.a3),

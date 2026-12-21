@@ -622,6 +622,12 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     // that two programs share.
     pipe::self_test();
 
+    // --- 8g. threads: several contexts in one address space ----------------
+    // After everything with one context per process, so a failure here is a
+    // failure in the switch between contexts and not in something that came
+    // before it.
+    sched::thread_self_test();
+
     // --- 9. the screen really has text on it ------------------------------
     let ink = console::self_test();
     console::print("[ofs-kernel] console self test: ");

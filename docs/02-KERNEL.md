@@ -442,6 +442,78 @@ handles are more than one session of four commands can exhaust. The requirement
 stays in the spec as an implementation rule; the break that showed it is
 unobservable is recorded in `specs/shell.md` §5.1 next to the ones that are not.
 
+#### 2.1.7 Threads, and the question two contexts ask at once
+
+A thread is not a second kind of process. It is the same table slot with three
+fields saying what it is: a `tid` of its own, a `pid` of zero, and a `group` naming
+the slot of the process it runs in. The leader of a group is the slot whose `pid` is
+not zero and equals its own `tid`; everything else about a process — its address
+space, its handle table, its pid — belongs to the leader and is reached through
+`group`. That one decision is what makes the rest small: `handles()` looks up the
+group and returns *its* table, so the eighth handle is the process's eighth handle
+and not the thread's, and `current_pid` returns the group's pid, so a thread asking
+who it is is told the truth about the process rather than a number only the kernel
+knows.
+
+The address space follows from the same place. A thread is created with no
+`space` of its own, and `prepare` loads the group's when the context is scheduled;
+a process created by `fork` gets both a slot and a space, which is exactly the line
+between the two. Nothing in the switch knows how many contexts a process has.
+
+**The parts that had to be decided, not derived.** Three questions had no answer in
+the code and each was answered in `specs/threads.md`:
+
+- *Does a thread's exit end its process?* No, except for the leader, which owns the
+  pid, the space and the stack the others stand in. The leader's exit therefore ends
+  every other context in the group, and the test's last act is to create a thread
+  that spins forever and then exit: if the group loop is missing, that thread
+  prints and the boot test fails on a line that must not exist — no timeout, and a
+  message that names the mistake.
+- *Does a fault end one context or the group?* The group. A fault is a fact about
+  the memory or the code, and both are shared; leaving three contexts running in an
+  address space whose fourth just executed `ud2` would be a process with no way to
+  know its own state is gone. The outcome recorded for the process is the faulting
+  vector, so `ps` and the log agree about what happened.
+- *What does `proc_list` show?* One record per leader, with the state of the
+  process: running if *any* of its threads is running. A program that asks what is
+  on the machine is asking about processes, and four records for four contexts would
+  be four answers to a question about one.
+
+**The handle table was the bug that would not show.** With one context per process,
+`handles()` returning "the current slot's table" is correct; with threads it becomes
+the same table four times and each context reads the file from its own offset. The
+thing that makes it visible is a shared position: the test opens one file, seeks to
+zero, and has the worker read a byte while the main thread then reads the next one.
+A copy of the table gives both threads the first byte. Breaking the group lookup is
+therefore caught by one line of output, and by the yield counters, because the
+worker then takes a different path through its own code.
+
+**The yield that has nowhere to go.** `thread_yield` returns zero whether it
+switched or not, so a counter of calls proves nothing: the kernel counts the yields
+that found a ready context and the switches it made, and the test's worker yields
+only while the main thread spins on a flag. That pair is the assertion, and the test
+prints both numbers. It is also why the counter is not incremented in the
+no-ready-context case: a yield with nowhere to go is not evidence about a yield that
+had somewhere, and counting it would make the two numbers disagree for a reason that
+is not a bug.
+
+**What a thread cannot do, and why it is refused rather than ignored.** A thread
+cannot `fork` or `exec`. A `fork` from a thread would have to copy an address space
+that other contexts are running in, and an `exec` would pull the memory out from
+under them; both return `-EINVAL` before anything is allocated. `thread_setaffinity`
+exists with a defined answer — zero for a thread of this process with bit 0 in the
+mask, `-EINVAL` for a mask without it, `-ESRCH` for a stranger's tid — and stores
+nothing, because there is one CPU to be affine to. The call is in the ABI so that
+the programs written later do not have to guess what it will mean.
+
+**Four create requests that must create nothing.** A refusal that leaves a context
+behind is worse than a refusal: the caller never learns the id, and the table holds a
+thread nothing can name. So `struct thread_req` is read as a whole before a slot is
+taken, and the test checks each refusal — non-zero flags, an entry outside the code
+window, a stack outside the window, a stack that is not 16-byte aligned, a request
+block the caller may not read — and then checks the kernel's own count: five threads
+created for five creates that were honoured, and not six.
+
 ### 2.2 Memory management
 
 - Physical allocator: buddy plus per-CPU page cache.

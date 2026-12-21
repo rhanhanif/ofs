@@ -149,6 +149,7 @@ conventions (`errno`, `NTSTATUS`, Java exceptions).
 | 17 | `EBUSY` | busy |
 | 18 | `ECHILD` | no such child process |
 | 19 | `EPIPE` | the other end of a pipe is closed |
+| 20 | `ESRCH` | no such thread in this process |
 
 ## 7. Requirements
 
@@ -266,6 +267,34 @@ handles, deliberately, are the file handles.
   a call that returned one process would need a cursor in the kernel that nothing
   else would use.
 
+### 7.6 `thread_*`
+
+[`threads.md`](threads.md) T4–T15 are normative for the behaviour; in ABI terms:
+
+- `thread_create(req)` reads one 16-byte argument block, `#[repr(C)] struct
+  thread_req { u64 entry, stack, argument, flags }`, from the caller's memory and
+  returns the new thread's tid. That tid comes from the same counter as `fork`'s
+  pids, so a live context never shares a number with another.
+- It refuses, creating nothing, with `EINVAL` for `flags` that are not zero, an
+  `entry` outside the process's code window, or a `stack` outside the stack window
+  or not 16-byte aligned; with `EFAULT` for a request block the caller may not read,
+  checked as a whole before anything is created; and with `ENOMEM` when no slot in
+  the table is free. A refusal that had created a context would leave the table
+  holding a thread the caller never learned the id of, so nothing is taken until
+  every check has passed.
+- `thread_exit(code)` ends the calling thread and never returns. In the process's
+  leading thread it ends the process, because the leader owns the pid, the address
+  space and the stack the other contexts stand in. The code is kept in the thread's
+  outcome and there is no call that reads it (`threads.md` §6).
+- `thread_yield()` returns `0`. It is not a `sched_yield` that always enters the
+  scheduler: with no other ready context it returns without switching, and the
+  kernel counts only the yields that had somewhere to go, so the printed pairs
+  compare like with like.
+- `thread_setaffinity(tid, mask)` returns `0` for a thread of the caller's process
+  with bit 0 set in `mask`, `EINVAL` for a mask without bit 0, and `ESRCH` for a tid
+  that is not a thread of the caller's process. With one CPU it stores nothing.
+- A thread may not `fork` or `exec`: both return `EINVAL` (`threads.md` T11).
+
 ## 8. Compliance tests
 
 | ID | Test |
@@ -280,3 +309,4 @@ handles, deliberately, are the file handles.
 | `[syscall/7.3]` | `file_*`: open/read/write/seek/stat/readdir round-trip, `EBADF` on a closed handle, `ENOENT`, `EACCES`, `EISDIR`, `ENOTDIR`, `EFAULT`, `ENOSPC` at the table and size limits |
 | `[syscall/7.4]` | `pipe`: a pipe and two handles, a byte stream across a `fork` that is longer than the ring, `EBADF` on the wrong end, `EPIPE` with no reader, end of file after the last writer, `EINVAL` on `seek`, `EFAULT` on the pair, `ENOSPC` at eight pipes |
 | `[syscall/7.5]` | `proc_list`: whole records for the live processes, this process among them with its own pid and the running state, `EINVAL` on a length that is not a whole record, `EFAULT` on a buffer the caller may not write |
+| `[syscall/7.6]` | `thread_*`: a created thread runs at its entry with its argument, `EINVAL` for bad flags, an entry outside the code window or a misaligned or out-of-window stack, `EFAULT` on a request block the caller may not read, `ESRCH` and `EINVAL` from `thread_setaffinity`, `EINVAL` from `fork` and `exec` in a thread |

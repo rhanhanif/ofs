@@ -1,8 +1,17 @@
-//! Processes and the scheduler.
+//! Processes, threads, and the scheduler.
 //!
-//! One process is one address space, one kernel stack, and one saved interrupt
-//! frame. The scheduler is round-robin over a fixed table and runs at the timer
-//! tick, which is where a program that never asks for anything loses the CPU.
+//! The table holds *contexts*: something with a kernel stack and a saved interrupt
+//! frame that the scheduler can run. A context also has a group, which is the slot
+//! of the process that owns the address space, the handles and the pid. For a
+//! process the group is its own slot; for a thread it is the process's, which is
+//! what makes a thread a context that owns a stack and nothing else
+//! (`specs/threads.md` §3).
+//!
+//! The scheduler is round-robin over a fixed table and runs at the timer tick,
+//! which is where a program that never asks for anything loses the CPU. It does not
+//! care whether the context it picks is a process or a thread: the only thing that
+//! differs is which address space is loaded, and that is looked up through the
+//! group.
 //!
 //! The switch is the same operation as the return from an interrupt. Every process
 //! that is not running has an interrupt frame sitting on its own kernel stack; the
@@ -45,6 +54,9 @@ const KERNEL_STACK_SIZE: u64 = 256 * 1024;
 const ENOMEM: u64 = -5i64 as u64;
 /// `-EINVAL` (`specs/syscall-ofs.md` §6): an argument list this slice cannot copy.
 const EINVAL: u64 = -11i64 as u64;
+/// `-ESRCH` (`specs/syscall-ofs.md` §6): a tid that is not a thread of the caller's
+/// process.
+const ESRCH: u64 = -20i64 as u64;
 
 /// How a process is entered. A process that was preempted or has never run has an
 /// interrupt frame; a process that blocked inside a syscall has a kernel
@@ -95,7 +107,14 @@ enum State {
 
 struct Process {
     state: State,
+    /// The process's pid, or 0 for a thread that is not the leader.
     pid: u64,
+    /// This context's own identifier. Equal to `pid` for a process, and the tid a
+    /// thread was created with for a thread (`specs/threads.md` T18, T4).
+    tid: u64,
+    /// Slot of the context that owns the address space and the handles: this slot
+    /// for a process, the creator's for a thread (`specs/threads.md` §3).
+    group: u8,
     /// The process that forked this one, or 0 when the kernel created it. A
     /// process with no parent is freed the moment it ends; one with a parent
     /// stays collectable until the parent waits (`specs/process-lifecycle.md` L11).
@@ -128,6 +147,8 @@ impl Process {
     const EMPTY: Self = Self {
         state: State::Free,
         pid: 0,
+        tid: 0,
+        group: 0,
         parent: 0,
         exit_value: 0,
         exit_faulted: false,
@@ -192,6 +213,18 @@ static mut FORKS: u64 = 0;
 /// call that never happened.
 static mut EXECS: u64 = 0;
 static mut EXEC_ATTEMPTS: u64 = 0;
+/// Threads created, threads that ended, yields that had somewhere to go, and the
+/// ones that switched.
+///
+/// The yields come in a pair because either one alone proves nothing: a call that
+/// returned at once and a call that switched and came back look identical from ring
+/// 3, so the kernel counts the switches a yield actually made. `YIELDS` counts the
+/// calls that found a ready context to give the CPU to, which is the only kind the
+/// two numbers can be compared on (`specs/threads.md` T13, T18).
+static mut THREADS_CREATED: u64 = 0;
+static mut THREADS_ENDED: u64 = 0;
+static mut YIELDS: u64 = 0;
+static mut YIELD_SWITCHES: u64 = 0;
 
 /// The frame `exec` enters a new image through.
 ///
@@ -364,6 +397,10 @@ pub fn init() {
         FORKS = 0;
         EXECS = 0;
         EXEC_ATTEMPTS = 0;
+        THREADS_CREATED = 0;
+        THREADS_ENDED = 0;
+        YIELDS = 0;
+        YIELD_SWITCHES = 0;
         CURRENT = 0;
         RUNNING.store(false, Ordering::SeqCst);
     }
@@ -376,7 +413,7 @@ pub fn init() {
     console::print_hex(paging::phys_to_virt(arena));
     console::print(", ");
     console::print_dec(KERNEL_STACK_SIZE / 1024);
-    console::println(" KiB per process");
+    console::println(" KiB per context");
 }
 
 /// Top of the kernel stack belonging to table slot `index`.
@@ -386,13 +423,20 @@ fn kernel_top(index: usize) -> u64 {
     base + (index as u64 + 1) * KERNEL_STACK_SIZE
 }
 
-/// Builds the frame a process's first entry to ring 3 returns through.
-fn initial_frame(top: u64, entry: u64) -> u64 {
+/// Builds the frame a new context's first entry to ring 3 returns through.
+///
+/// One constructor for both kinds: a process starts at the top of the stack window
+/// with no argument, and a thread starts wherever its creator said with the
+/// argument in `%rdi`. A thread therefore has exactly one documented register file,
+/// rather than an entry path of its own that could disagree with `exec`'s
+/// (`specs/threads.md` T6).
+fn entry_frame(top: u64, entry: u64, stack: u64, argument: u64) -> u64 {
     let size = core::mem::size_of::<InterruptFrame>() as u64;
     let rsp = top - size;
-    let frame = InterruptFrame::user_entry(entry, user::STACK_TOP, gdt::USER_CODE, gdt::USER_DATA);
-    // SAFETY: `rsp` is inside this process's kernel stack, which nothing else
-    // uses while the process is not running.
+    let mut frame = InterruptFrame::user_entry(entry, stack, gdt::USER_CODE, gdt::USER_DATA);
+    frame.rdi = argument;
+    // SAFETY: `rsp` is inside this slot's kernel stack, which nothing else uses
+    // while the context is not running.
     unsafe {
         core::ptr::write(rsp as *mut InterruptFrame, frame);
     }
@@ -452,13 +496,18 @@ pub fn create(image: &[u8], poison: bool) -> Option<u64> {
     space.map_window(2, stack, true, false);
 
     let top = kernel_top(index);
-    let rsp = initial_frame(top, loaded.entry);
+    let rsp = entry_frame(top, loaded.entry, user::STACK_TOP, 0);
 
     // SAFETY: single-threaded; the slot was Free and `index` is in range.
     unsafe {
         let process = &mut *process(index);
         process.state = State::Ready;
         process.pid = pid;
+        // The leader's tid is its pid, and its group is itself: an identifier is
+        // taken from one counter, so a live context never shares one with another
+        // (`specs/threads.md` §3).
+        process.tid = pid;
+        process.group = index as u8;
         process.parent = 0;
         process.exit_value = 0;
         process.exit_faulted = false;
@@ -501,15 +550,24 @@ pub fn create(image: &[u8], poison: bool) -> Option<u64> {
 fn prepare(index: usize) {
     // SAFETY: single-threaded; `index` is in range.
     unsafe {
-        let process = &mut *process(index);
-        process.state = State::Running;
-        CURRENT = index;
+        let (top, group) = {
+            let process = &mut *process(index);
+            process.state = State::Running;
+            CURRENT = index;
+            (process.kernel_top, process.group as usize)
+        };
 
         // Both paths into the kernel from ring 3 use this stack: the interrupt
-        // gate through the TSS, and the syscall stub through its own global.
-        gdt::set_kernel_stack(process.kernel_top);
-        syscall::set_kernel_stack(process.kernel_top);
-        if let Some(space) = process.space.as_ref() {
+        // gate through the TSS, and the syscall stub through its own global. It is
+        // per context, so a thread's syscall cannot land on another thread's
+        // stack (`specs/threads.md` T7).
+        gdt::set_kernel_stack(top);
+        syscall::set_kernel_stack(top);
+
+        // The address space belongs to the group, not to the context: a thread
+        // shares the one its process built, and the only thing the switch has to
+        // decide is which table to load (`T1`).
+        if let Some(space) = (*process(group)).space.as_ref() {
             space.activate();
         }
     }
@@ -529,7 +587,43 @@ fn next_ready(from: usize) -> Option<usize> {
     None
 }
 
-/// Returns a dead process's frames and decides what is left of the slot.
+/// What is left of a slot once the context that was running on it has gone.
+///
+/// A thread that ended on its own retires only its own slot. A process retires an
+/// identity as well: the leader's slot holds the pid, the address space and the
+/// exit status, and it has to be finalized even when the context that ended was a
+/// thread that faulted (`specs/threads.md` T8–T10).
+#[derive(Clone, Copy)]
+enum Retire {
+    /// This context only; the process goes on.
+    Thread,
+    /// The whole process; `leader` is the slot that holds its identity.
+    Process { leader: usize },
+}
+
+impl Process {
+    /// Returns the slot to the pool, holding nothing of the context that used it.
+    ///
+    /// The kernel stack is not freed, because it was never allocated per context:
+    /// the arena holds one for every slot for the whole run, and a slot that comes
+    /// back is a stack the next `entry_frame` writes from the top again.
+    fn release(&mut self) {
+        self.state = State::Free;
+        self.pid = 0;
+        self.tid = 0;
+        self.group = 0;
+        self.parent = 0;
+        self.exit_value = 0;
+        self.exit_faulted = false;
+        self.wait = WaitFor::Child(0);
+        self.resume = Resume::Frame;
+        self.rsp = 0;
+        self.handles = [OpenFile::EMPTY; MAX_HANDLES];
+        self.blocked_reported = false;
+    }
+}
+
+/// Finishes a context, after the CPU has left it.
 ///
 /// The caller must already have loaded a different address space: freeing the
 /// tables that `%cr3` still points at is a use-after-free the CPU performs for
@@ -539,44 +633,142 @@ fn next_ready(from: usize) -> Option<usize> {
 /// once. A process with a parent stays a zombie: its frames are returned here
 /// (S19 holds at the moment it ends) and only its pid and status remain, which is
 /// exactly what the parent is waiting for (`specs/process-lifecycle.md` L11).
-fn finish(index: usize) {
-    // SAFETY: single-threaded; `index` is in range.
+fn finish(dying: usize, retire: Retire) {
+    // SAFETY: single-threaded; every index is in range.
     unsafe {
-        let dying_pid;
-        {
-            let process = &mut *process(index);
+        let leader = match retire {
+            Retire::Thread => {
+                // A thread owns a stack and nothing else: no space to free, no
+                // parent to tell, no children to hand over. Its slot is free the
+                // moment the CPU has left it (`specs/threads.md` T8).
+                (*process(dying)).release();
+                THREADS_ENDED += 1;
+                return;
+            }
+            Retire::Process { leader } => leader,
+        };
+
+        if dying != leader {
+            // The context that faulted was a thread: the process it was part of is
+            // what ends, but this thread ended too (`specs/threads.md` T10).
+            (*process(dying)).release();
+            THREADS_ENDED += 1;
+        }
+
+        let (pid, parent) = {
+            let process = &mut *process(leader);
             if let Some(space) = process.space.take() {
                 space.destroy();
             }
-            dying_pid = process.pid;
-            if process.parent == 0 {
-                process.state = State::Free;
-                process.pid = 0;
-            } else {
-                process.state = State::Zombie;
-                console::print("[ofs-kernel] sched: pid ");
-                console::print_dec(process.pid);
-                console::print(" is collectable by pid ");
-                console::print_dec(process.parent);
-                console::println("");
-            }
-        }
+            (process.pid, process.parent)
+        };
 
         // A child of the process that just ended can never be collected by the
         // only process that would have collected it. A collectable child is
         // freed now; a live one is handed to the kernel, which frees it when it
-        // ends (`specs/process-lifecycle.md` L14).
+        // ends (`specs/process-lifecycle.md` L14). A thread is not a child: it
+        // has no pid and no parent, so the scan walks past it.
         for other in 0..MAX_PROCESSES {
             let child = &mut *process(other);
-            if child.pid == 0 || child.parent != dying_pid {
+            if child.pid == 0 || child.parent != pid {
                 continue;
             }
             if child.state == State::Zombie {
-                child.state = State::Free;
-                child.pid = 0;
-                child.parent = 0;
+                child.release();
             } else if child.state != State::Free {
                 child.parent = 0;
+            }
+        }
+
+        let process = &mut *process(leader);
+        if parent == 0 {
+            process.release();
+        } else {
+            process.state = State::Zombie;
+            console::print("[ofs-kernel] sched: pid ");
+            console::print_dec(pid);
+            console::print(" is collectable by pid ");
+            console::print_dec(parent);
+            console::println("");
+        }
+    }
+}
+
+/// Leaves the context that was running, for good.
+///
+/// The caller has already marked it `Dead`; this picks the next context, loads it,
+/// retires the dead one, and never returns (`specs/scheduler.md` S16).
+fn leave(dying: usize, retire: Retire) -> ! {
+    // SAFETY: called with interrupts off on a single CPU, and every index is in
+    // range.
+    unsafe {
+        // A context blocked on input is woken by the scheduler, not by another
+        // context ending, so an empty ready set is not necessarily a deadlock: idle
+        // until a reader can run (`specs/tty.md` T5). `RUNNING` is cleared first so
+        // the tick does not also try to switch away from a context that is already
+        // dead.
+        if next_ready(dying).is_none() && input_waiter_exists() {
+            // The scheduler is out of the way until a reader exists to run.
+            RUNNING.store(false, Ordering::SeqCst);
+            loop {
+                if next_ready(dying).is_some() {
+                    break;
+                }
+                if crate::kbd::pending() > 0 {
+                    // A character exists, so the reading context can be made
+                    // runnable right here. Waiting for the tick instead would be a
+                    // wait on a tick that cannot arrive: the loop below halts with
+                    // interrupts on, but a character that is *already* in the ring
+                    // leaves this loop spinning with them off
+                    // (`specs/tty.md` T5).
+                    wake_input_waiters();
+                    if next_ready(dying).is_none() {
+                        panic::panic_now("deadlock: a character is waiting and no reader can take it");
+                    }
+                    break;
+                }
+                // Nothing to hand over: sleep until a key raises the keyboard's
+                // line or the tick comes round. The count is atomic, so this test
+                // cannot be hoisted out of the loop.
+                crate::time::enable_interrupts();
+                // SAFETY: halting with interrupts enabled returns on the next
+                // interrupt, and a key raises the keyboard's line as the byte is
+                // queued in the controller.
+                core::arch::asm!("hlt", options(nomem, nostack));
+                crate::time::disable_interrupts();
+            }
+            RUNNING.store(true, Ordering::SeqCst);
+        }
+
+        match next_ready(dying) {
+            Some(index) => {
+                // Load the next address space first, then free the one we are
+                // leaving.
+                prepare(index);
+                finish(dying, retire);
+                SWITCHES += 1;
+                // SAFETY: `index` was just made running, and this call does not
+                // return.
+                resume_saved(index)
+            }
+            None => {
+                // Every other context has ended too. A blocked one left here could
+                // never be woken, so it is a deadlock and saying so is better than
+                // returning to a kernel that thinks it is done.
+                if any_waiting() {
+                    panic::panic_now("deadlock: every remaining context is blocked");
+                }
+                // Return to the kernel through its own address space, so the dying
+                // process's tables can be freed safely. Interrupts are still off
+                // here, which is what `finish` needs; they are switched back on
+                // before leaving, because the kernel code that called `run` was
+                // running with them on and did not agree to give them up.
+                RUNNING.store(false, Ordering::SeqCst);
+                CURRENT = 0;
+                paging::load_cr3(paging::kernel_pml4());
+                finish(dying, retire);
+                crate::time::enable_interrupts();
+                ofs_sched_leave()
             }
         }
     }
@@ -746,15 +938,23 @@ pub fn on_tick(frame: u64) -> Option<u64> {
     }
 }
 
-/// Ends the running process and switches away. Never returns.
+/// Ends the running process: its identity, every other thread in it, and its
+/// handles. Never returns.
 ///
 /// `faulted` distinguishes a program that called `proc_exit` from one the CPU
-/// killed, which the caller needs to tell a pass from a failure.
+/// killed, which the caller needs to tell a pass from a failure. A fault in any
+/// thread ends the whole process, so this is also the fault path
+/// (`specs/threads.md` T10).
 pub fn exit_current(value: u64, faulted: bool) -> ! {
-    // SAFETY: single-threaded; `CURRENT` names a running process.
-    let (pid, parent, dying) = unsafe {
-        let current = CURRENT;
-        let process = &mut *process(current);
+    // SAFETY: single-threaded; `CURRENT` names a running context.
+    let (current, leader) = unsafe {
+        let process = &*process(CURRENT);
+        (CURRENT, process.group as usize)
+    };
+
+    // SAFETY: as above.
+    let (pid, parent) = unsafe {
+        let process = &mut *process(leader);
         process.state = State::Dead;
         process.exit_value = value;
         process.exit_faulted = faulted;
@@ -762,91 +962,62 @@ pub fn exit_current(value: u64, faulted: bool) -> ! {
         // openers, but a pipe end does not: closing it here is what lets a reader at
         // the other end see the end of the file, and waking that reader here is what
         // keeps it from waiting for a process that no longer exists
-        // (`specs/pipe.md` P12).
+        // (`specs/pipe.md` P12). The table is the group's, so a thread closing on
+        // the way out would close what the process is still using.
         crate::fs::close_all(&mut process.handles);
-        (process.pid, process.parent, current)
+        (process.pid, process.parent)
     };
+
+    // Every other thread in the group dies with the process (`T9`). Their slots go
+    // back to the pool here rather than in `finish`, because a thread of a process
+    // that is ending must not be found ready by the scan that picks what runs next:
+    // it would be resumed in a process that has already made its exit call.
+    unsafe {
+        for other in 0..MAX_PROCESSES {
+            if other == leader || other == current {
+                continue;
+            }
+            let thread = &mut *process(other);
+            if thread.state == State::Free || thread.group as usize != leader {
+                continue;
+            }
+            thread.release();
+            THREADS_ENDED += 1;
+        }
+    }
+
     record(pid, value, faulted);
 
-    // A parent blocked in `proc_wait` has to be woken before the next process is
+    // A parent blocked in `proc_wait` has to be woken before the next context is
     // chosen, or the scheduler would see nothing ready and call it a deadlock.
     wake_parent(parent, pid);
 
-    // A process blocked on input is woken by the scheduler, not by another
-    // process ending, so an empty ready set is not necessarily a deadlock: idle
-    // until a reader can run (`specs/tty.md` T5). `RUNNING` is cleared first so
-    // the tick does not also try to switch away from a process that is already
-    // dead.
-    if next_ready(dying).is_none() && input_waiter_exists() {
-        // The scheduler is out of the way until a reader exists to run.
-        RUNNING.store(false, Ordering::SeqCst);
-        loop {
-            if next_ready(dying).is_some() {
-                break;
-            }
-            if crate::kbd::pending() > 0 {
-                // A character exists, so the reading process can be made
-                // runnable right here. Waiting for the tick instead would be a
-                // wait on a tick that cannot arrive: the loop below halts with
-                // interrupts on, but a character that is *already* in the ring
-                // leaves this loop spinning with them off
-                // (`specs/tty.md` T5).
-                wake_input_waiters();
-                if next_ready(dying).is_none() {
-                    panic::panic_now("deadlock: a character is waiting and no reader can take it");
-                }
-                break;
-            }
-            // Nothing to hand over: sleep until a key raises the keyboard's line
-            // or the tick comes round. The count is atomic, so this test cannot be
-            // hoisted out of the loop.
-            crate::time::enable_interrupts();
-            // SAFETY: halting with interrupts enabled returns on the next
-            // interrupt, and a key raises the keyboard's line as the byte is
-            // queued in the controller.
-            unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
-            crate::time::disable_interrupts();
-        }
-        RUNNING.store(true, Ordering::SeqCst);
-    }
+    leave(current, Retire::Process { leader })
+}
 
+/// Ends only the calling thread (`specs/threads.md` T8).
+///
+/// A thread that is the leader ends the process instead: it owns the pid, the
+/// address space and the stack the others stand in, so a leader that leaves ends
+/// what the others are running in (`T9`).
+pub fn exit_thread(value: u64) -> ! {
+    // SAFETY: single-threaded; `CURRENT` names a running context.
+    let (current, is_leader) = unsafe {
+        let current = CURRENT;
+        (current, (*process(current)).pid != 0)
+    };
+    // The leader owns the pid, the address space and the stack the others stand
+    // in, so a leader that leaves ends the process (`T9`).
+    if is_leader {
+        exit_current(value, false)
+    }
     // SAFETY: as above.
-    let next = next_ready(dying);
-
-    match next {
-        Some(index) => {
-            // Load the next address space first, then free the one we are leaving.
-            prepare(index);
-            finish(dying);
-            // SAFETY: the process at `index` is the one just made running, and this
-            // call does not return.
-            unsafe {
-                SWITCHES += 1;
-                resume_saved(index)
-            }
-        }
-        None => {
-            // Every other process has ended too. A blocked one left here could
-            // never be woken, so it is a deadlock and saying so is better than
-            // returning to a kernel that thinks it is done.
-            if any_waiting() {
-                panic::panic_now("deadlock: every remaining process is blocked");
-            }
-            // Return to the kernel through its own address space, so the dying
-            // process's tables can be freed safely. Interrupts are still off here,
-            // which is what `finish` needs; they are switched back on before
-            // leaving, because the kernel code that called `run` was running with
-            // them on and did not agree to give them up.
-            unsafe {
-                RUNNING.store(false, Ordering::SeqCst);
-                CURRENT = 0;
-                paging::load_cr3(paging::kernel_pml4());
-                finish(dying);
-                crate::time::enable_interrupts();
-                ofs_sched_leave()
-            }
-        }
+    unsafe {
+        let process = &mut *process(current);
+        process.state = State::Dead;
+        process.exit_value = value;
     }
+    leave(current, Retire::Thread)
 }
 
 /// The running process's open-file table.
@@ -856,8 +1027,12 @@ pub fn exit_current(value: u64, faulted: bool) -> ! {
 /// it. The same reasoning as `process()` above, stated once per table instead of
 /// once per access.
 pub fn handles() -> &'static mut [OpenFile; MAX_HANDLES] {
-    // SAFETY: single-threaded; `CURRENT` names a running process.
-    unsafe { &mut (*process(CURRENT)).handles }
+    // SAFETY: single-threaded; `CURRENT` names a running context, and its group is
+    // in range.
+    unsafe {
+        let group = (*process(CURRENT)).group as usize;
+        &mut (*process(group)).handles
+    }
 }
 
 /// How many handles every process in the table currently holds open.
@@ -874,6 +1049,10 @@ pub fn open_handles() -> u64 {
 /// Writes one 16-byte record per live process, and says how many bytes it wrote
 /// (`specs/shell.md` S10, S11).
 ///
+/// A thread is not a process, so a group appears once however many contexts it
+/// has, and the state reported is the process's: running when any of its threads
+/// is running (`specs/threads.md` T16, T17).
+///
 /// The states are numbered here and not shared with `State`, so that the ABI's
 /// numbers are a decision written down rather than an enum's order that any
 /// reordering would silently change.
@@ -886,12 +1065,21 @@ pub fn list_processes(dst: &mut [u8]) -> usize {
         }
         // SAFETY: single-threaded; `index` is in range.
         let process = unsafe { &*process(index) };
-        let state: u32 = match process.state {
-            State::Free => continue,
-            State::Ready => 1,
-            State::Running => 2,
-            State::Waiting => 3,
-            State::Dead | State::Zombie => 4,
+        // A leader is the only slot with a pid: a thread has none, and reporting
+        // its slot would be reporting a process that does not exist.
+        if process.pid == 0 {
+            continue;
+        }
+        let state: u32 = if group_is_running(index) {
+            2
+        } else {
+            match process.state {
+                State::Free => continue,
+                State::Ready => 1,
+                State::Running => 2,
+                State::Waiting => 3,
+                State::Dead | State::Zombie => 4,
+            }
         };
         let record = &mut dst[written..written + RECORD];
         record[0..4].copy_from_slice(&(process.pid as u32).to_le_bytes());
@@ -997,9 +1185,7 @@ pub fn collect_child(target: u64, parent: u64) -> Option<Child> {
                 value: process.exit_value,
                 faulted: process.exit_faulted,
             };
-            process.state = State::Free;
-            process.pid = 0;
-            process.parent = 0;
+            process.release();
             return Some(child);
         }
     }
@@ -1038,12 +1224,15 @@ pub fn block_until(reason: WaitFor) {
     // is in range.
     unsafe {
         let current = CURRENT;
-        let (pid, next) = {
+        // The group's pid, so a thread that blocks says which process it is
+        // blocking for rather than "pid 0".
+        let pid = (*process((*process(current)).group as usize)).pid;
+        let next = {
             let process = &mut *process(current);
             process.state = State::Waiting;
             process.wait = reason;
             match next_ready(current) {
-                Some(next) => (process.pid, Some(next)),
+                Some(next) => Some(next),
                 None => {
                     // Nothing else can run. For a child that is a deadlock worth
                     // naming; an input waiter, though, is woken by the timer, so
@@ -1051,9 +1240,9 @@ pub fn block_until(reason: WaitFor) {
                     // (`specs/tty.md` T4). A parent waiting for a child that is
                     // itself waiting for input is the same case.
                     if !input_waiter_exists() {
-                        panic::panic_now("deadlock: nothing can run while a process waits");
+                        panic::panic_now("deadlock: nothing can run while a context waits");
                     }
-                    (process.pid, None)
+                    None
                 }
             }
         };
@@ -1202,7 +1391,10 @@ fn exec_replace(
     unsafe {
         let current = CURRENT;
         let pid = match (*process(current)).pid {
-            0 => panic::panic_now("exec from a process that is not running"),
+            // `exec` would replace the address space the other threads of this
+            // process are standing in, which is a decision for the slice that has
+            // thread groups of its own (`specs/threads.md` T11).
+            0 => return EINVAL,
             pid => pid,
         };
 
@@ -1353,7 +1545,10 @@ pub fn fork_current(args: &syscall::SyscallArgs) -> u64 {
     unsafe {
         let current = CURRENT;
         let parent_pid = match (*process(current)).pid {
-            0 => panic::panic_now("fork from a process that is not running"),
+            // A thread cannot fork: the copy would be of an address space another
+            // context is standing in, and the child would inherit one context's
+            // stack as if it were the whole process (`specs/threads.md` T11).
+            0 => return EINVAL,
             pid => pid,
         };
 
@@ -1396,6 +1591,10 @@ pub fn fork_current(args: &syscall::SyscallArgs) -> u64 {
         let child = &mut *process(index);
         child.state = State::Ready;
         child.pid = pid;
+        // A forked child is a process, not a thread of its parent: its own tid (the
+        // pid it was given) and its own group (`specs/threads.md` §3).
+        child.tid = pid;
+        child.group = index as u8;
         child.parent = parent_pid;
         child.exit_value = 0;
         child.exit_faulted = false;
@@ -1450,10 +1649,226 @@ pub fn fault_current(vector: u64) -> ! {
     exit_current(vector, true)
 }
 
-/// The pid of the running process.
+/// The pid of the running process, whoever is asking.
+///
+/// A thread is not a process: `proc_getpid` in a thread answers with the pid the
+/// leader was given, which is also the number a log line from a thread is prefixed
+/// with (`specs/threads.md` T3).
 pub fn current_pid() -> u64 {
+    // SAFETY: single-threaded, and the group of the running context is in range.
+    unsafe {
+        let context = &*process(CURRENT);
+        if context.pid != 0 {
+            context.pid
+        } else {
+            (*process(context.group as usize)).pid
+        }
+    }
+}
+
+/// True when any context of the group led by `index` is running.
+fn group_is_running(leader: usize) -> bool {
+    // SAFETY: single-threaded; every index is in range.
+    unsafe {
+        (0..MAX_PROCESSES).any(|other| {
+            let process = &*process(other);
+            process.state == State::Running && process.group as usize == leader
+        })
+    }
+}
+
+/// How many contexts the process led by `leader` has, including its own.
+fn group_threads(leader: usize) -> u64 {
+    // SAFETY: single-threaded; every index is in range.
+    unsafe {
+        (0..MAX_PROCESSES)
+            .filter(|index| {
+                let process = &*process(*index);
+                process.state != State::Free && process.group as usize == leader
+            })
+            .count() as u64
+    }
+}
+
+/// `thread_create`: a second context in the running process
+/// (`specs/threads.md` T4–T6).
+///
+/// The arguments have already been read out of the caller's memory by the syscall
+/// layer, so everything that can fail here is a decision about the values: they are
+/// all made before a slot is touched, and a refused call creates nothing (`T5`).
+pub fn thread_create(entry: u64, stack: u64, argument: u64, flags: u64) -> u64 {
+    if flags != 0 {
+        return EINVAL;
+    }
+    // The code window is one huge page the loader mapped executable, so any entry
+    // inside it runs; anything outside it would fault on the first instruction,
+    // which is a program asking for a thread it cannot have rather than a thread
+    // that dies.
+    if entry < user::CODE_BASE || entry >= user::DATA_BASE {
+        return EINVAL;
+    }
+    // The stack must be inside the window every process's stack lives in, and
+    // 16-byte aligned, because that is the alignment `call` puts an argument block
+    // at (`T5`).
+    if stack < user::STACK_BASE || stack > user::STACK_TOP || stack & 0xF != 0 {
+        return EINVAL;
+    }
+
+    // SAFETY: single-threaded; every index is in range.
+    unsafe {
+        let current = CURRENT;
+        let group = (*process(current)).group as usize;
+        let pid = (*process(group)).pid;
+
+        let mut slot = None;
+        for index in 0..MAX_PROCESSES {
+            if (*process(index)).state == State::Free {
+                slot = Some(index);
+                break;
+            }
+        }
+        let Some(index) = slot else {
+            return ENOMEM;
+        };
+
+        // One counter for both kinds, so a live context never shares an identifier
+        // with another (`§3`).
+        let tid = NEXT_PID;
+        NEXT_PID += 1;
+
+        let top = kernel_top(index);
+        let rsp = entry_frame(top, entry, stack, argument);
+
+        let process = &mut *process(index);
+        process.state = State::Ready;
+        // No pid: a thread is not a process, and this is the one field the rest of
+        // the kernel reads to tell the two apart.
+        process.pid = 0;
+        process.tid = tid;
+        process.group = group as u8;
+        process.parent = 0;
+        process.exit_value = 0;
+        process.exit_faulted = false;
+        process.wait = WaitFor::Child(0);
+        process.resume = Resume::Frame;
+        // No address space of its own: the group's is the one it runs in
+        // (`T1`).
+        process.space = None;
+        process.kernel_top = top;
+        process.rsp = rsp;
+        // No handles either: the group's table is the process's table, and a
+        // thread reaches it through `handles()` (`T2`).
+        process.handles = [OpenFile::EMPTY; MAX_HANDLES];
+        process.blocked_reported = false;
+
+        THREADS_CREATED += 1;
+
+        console::print("[ofs-kernel] sched: thread tid ");
+        console::print_dec(tid);
+        console::print(" created in slot ");
+        console::print_dec(index as u64);
+        console::print(" of pid ");
+        console::print_dec(pid);
+        console::print(", entry ");
+        console::print_hex(entry);
+        console::print(", stack ");
+        console::print_hex(stack);
+        console::println("");
+
+        console::print("[ofs-kernel] sched: pid ");
+        console::print_dec(pid);
+        console::print(" now has ");
+        console::print_dec(group_threads(group));
+        console::println(" thread(s)");
+
+        tid
+    }
+}
+
+/// `thread_yield`: gives the CPU to another ready context, if there is one
+/// (`specs/threads.md` T13).
+///
+/// The same switch `block_until` uses, without a wait: this context stays ready, so
+/// the next turn of the scan finds it. A yield that switched is counted, because
+/// from ring 3 a yield that switched and a yield that returned at once both look
+/// like zero.
+pub fn thread_yield() -> u64 {
+    // SAFETY: single-threaded, interrupts off (this is a syscall).
+    unsafe {
+        let current = CURRENT;
+
+        let Some(next) = next_ready(current) else {
+            // Nothing is ready, so there is nothing to give the CPU to. Not
+            // counted: the counter exists to compare against the switches, and a
+            // yield with nowhere to go is not evidence about a yield that had
+            // somewhere.
+            return 0;
+        };
+        YIELDS += 1;
+
+        {
+            let process = &mut *process(current);
+            process.state = State::Ready;
+            process.resume = Resume::Kernel;
+        }
+
+        prepare(next);
+        SWITCHES += 1;
+        YIELD_SWITCHES += 1;
+
+        // The call returns here when this context is resumed; `ofs_switch` writes
+        // this call's kernel stack pointer into `rsp` on the way out.
+        ofs_switch(
+            &mut (*process(current)).rsp,
+            (*process(next)).rsp,
+            (*process(next)).resume.code(),
+        );
+        0
+    }
+}
+
+/// `thread_setaffinity(tid, mask)`: with one CPU there is nothing to store
+/// (`specs/threads.md` T15).
+///
+/// The call answers anyway, because a program that sets an affinity and is refused
+/// has to be able to tell that from one that was accepted; when there is a second
+/// CPU the mask becomes a real constraint and the answer does not change.
+pub fn thread_setaffinity(tid: u64, mask: u64) -> u64 {
+    if mask & 1 == 0 {
+        return EINVAL;
+    }
+    // SAFETY: single-threaded; every index is in range.
+    unsafe {
+        let group = (*process(CURRENT)).group as usize;
+        for index in 0..MAX_PROCESSES {
+            let process = &*process(index);
+            if process.state == State::Free || process.group as usize != group {
+                continue;
+            }
+            if process.tid == tid {
+                return 0;
+            }
+        }
+    }
+    ESRCH
+}
+
+/// Threads created, threads ended, yields that had somewhere to go, and the ones
+/// that switched (`T18`).
+pub fn thread_stats() -> (u64, u64, u64, u64) {
     // SAFETY: single-threaded.
-    unsafe { (*process(CURRENT)).pid }
+    unsafe { (THREADS_CREATED, THREADS_ENDED, YIELDS, YIELD_SWITCHES) }
+}
+
+/// Forgets the thread counters, so a test reports on its own threads.
+pub fn reset_thread_stats() {
+    // SAFETY: single-threaded, and the previous test has finished.
+    unsafe {
+        THREADS_CREATED = 0;
+        THREADS_ENDED = 0;
+        YIELDS = 0;
+        YIELD_SWITCHES = 0;
+    }
 }
 
 /// Runs processes until the last one ends.
@@ -1839,4 +2254,108 @@ pub fn exec_self_test() {
     console::print_dec(free_after);
     console::println(" free");
     console::println("[ofs-kernel] sched: exec self test passed");
+}
+
+/// The self test for threads (`specs/threads.md` §5).
+///
+/// Two processes run: `user/thread.asm`, whose leader creates four threads for what
+/// only two contexts at a time can check, and `user/threadfault.asm`, whose thread
+/// executes an invalid instruction. Everything a program cannot see is asserted
+/// here: that every thread created also ended, that every yield that had somewhere
+/// to go switched, that the fault ended the process rather than the thread, and that
+/// each process reported one outcome however many contexts it had.
+pub fn thread_self_test() {
+    console::println("[ofs-kernel] thread self test");
+    reset_outcomes();
+    reset_thread_stats();
+
+    let free_before = frame::stats().1;
+
+    if create(user::THREAD_IMAGE, false).is_none() {
+        crate::panic::panic_now("cannot create the thread test process");
+    }
+    // And one whose thread faults, which has to end the process that owns it rather
+    // than the thread alone (`T10`).
+    if create(user::THREADFAULT_IMAGE, false).is_none() {
+        crate::panic::panic_now("cannot create the faulting thread test process");
+    }
+
+    run();
+
+    let (created, ended, yields, switched) = thread_stats();
+    console::print("[ofs-kernel] sched: ");
+    console::print_dec(created);
+    console::print(" thread(s) created, ");
+    console::print_dec(ended);
+    console::print(" ended, ");
+    console::print_dec(yields);
+    console::print(" yield(s), ");
+    console::print_dec(switched);
+    console::println(" switched");
+
+    let outcomes = outcomes();
+    console::print("[ofs-kernel] sched: ");
+    console::print_dec(outcomes.len() as u64);
+    console::println(" outcome(s) from the thread tests");
+    let mut clean = 0;
+    let mut faulted = 0;
+    let mut vector = 0;
+    for outcome in outcomes {
+        console::print("[ofs-kernel] sched: pid ");
+        console::print_dec(outcome.pid);
+        if outcome.faulted {
+            console::print(" faulted, vector ");
+            console::print_dec(outcome.value);
+            faulted += 1;
+            vector = outcome.value;
+        } else {
+            console::print(" exited with status ");
+            console::print_dec(outcome.value);
+            clean += 1;
+        }
+        console::println("");
+        if !outcome.faulted && outcome.value != 0 {
+            crate::panic::panic_now("the thread test reported a failed check");
+        }
+    }
+    // Three: the thread test's child (which the test forks to have something to
+    // wait for), the thread test itself, and the process whose thread faults.
+    if outcomes.len() != 3 || clean != 2 {
+        crate::panic::panic_now("the thread tests did not report two clean exits and one fault");
+    }
+    // #UD, and the whole process with it: a fault in a thread is the process's
+    // fault, and the recorded vector says so (`T10`).
+    if faulted != 1 || vector != 6 {
+        crate::panic::panic_now("a fault in a thread did not end its process with vector 6");
+    }
+
+    // A thread that ended and a thread that never ended are the same number if
+    // nothing counts them separately.
+    if created != ended {
+        crate::panic::panic_now("a thread was created and never ended");
+    }
+    if created != 5 {
+        crate::panic::panic_now("the thread tests did not create five threads");
+    }
+    // The worker's yields are all made while the main thread is spinning on a flag,
+    // so each of them has somewhere to go and each of them must switch. A yield that
+    // returned without switching would leave the two numbers different.
+    if yields == 0 || switched != yields {
+        crate::panic::panic_now("a yield returned without switching to a ready context");
+    }
+
+    let free_after = frame::stats().1;
+    if free_after != free_before {
+        console::print("[ofs-kernel] sched: frame count went from ");
+        console::print_dec(free_before);
+        console::print(" to ");
+        console::print_dec(free_after);
+        console::println("");
+        crate::panic::panic_now("the thread test leaked frames");
+    }
+
+    console::print("[ofs-kernel] sched: frames returned, ");
+    console::print_dec(free_after);
+    console::println(" free");
+    console::println("[ofs-kernel] thread self test passed");
 }

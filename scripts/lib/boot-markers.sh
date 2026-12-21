@@ -65,6 +65,23 @@ check_line() {
     return 1
 }
 
+# check_absent LOG TEXT
+#
+# Requires the text to appear nowhere in the log. One assertion needs this: the
+# thread test's survivor prints only if the leader's exit failed to end it, so the
+# line's absence is the proof. A timeout would be the same fact 60 seconds later
+# and would say less about which fact it was.
+check_absent() {
+    local log="$1"
+    local text="$2"
+    if grep -qF -- "$text" "$log"; then
+        echo "  FAIL $text (present, and it must not be)"
+        return 1
+    fi
+    echo "  ok   no $text"
+    return 0
+}
+
 # check_kernel LOG QEMU_STATUS
 #
 # The kernel bring-up markers, the panic guard, and the exit status. QEMU is
@@ -396,6 +413,77 @@ check_kernel() {
         echo "  ok   pipe counters line"
     fi
     check_marker "$log" "[ofs-kernel] pipe self test passed" || fail=1
+
+    # --- threads: several contexts in one process -------------------------
+    # specs/threads.md §5 maps each marker to the requirement it proves.
+    # T6: the new context started at the entry the caller named, with its argument
+    # in %rdi and its own stack in %rsp.
+    check_marker "$log" "thread: the new context started at its entry with its argument" || fail=1
+    # T1: a write from one thread is visible in another with no call in between.
+    check_marker "$log" "thread: the thread found the main thread's memory" || fail=1
+    # T2: the handle the leading thread opened is usable, and its position is
+    # shared, so the two reads see consecutive bytes of one file.
+    check_marker "$log" "thread: the thread read the handle the main thread opened" || fail=1
+    # T3: a thread is not a process, so the pid is the process's.
+    check_marker "$log" "thread: the thread was told the process's pid" || fail=1
+    # T13: a yield returns zero, and (T18) every yield that had a ready context to
+    # go to switched -- the two counters are equal.
+    check_marker "$log" "thread: yield returned zero" || fail=1
+    # The two equalities are the assertion: every thread that was created ended,
+    # and every yield that had somewhere to go switched. The numbers come out of
+    # the line by name, so a change to the wording fails the match instead of
+    # shifting a positional parameter onto the wrong comparison.
+    counters=$(grep -oE 'sched: [0-9]+ thread[(]s[)] created, [0-9]+ ended, [0-9]+ yield[(]s[)], [0-9]+ switched' "$log" | head -1)
+    if [[ "$counters" =~ ([0-9]+)\ thread\(s\)\ created,\ ([0-9]+)\ ended,\ ([0-9]+)\ yield\(s\),\ ([0-9]+)\ switched ]]; then
+        created=${BASH_REMATCH[1]}
+        ended=${BASH_REMATCH[2]}
+        yields=${BASH_REMATCH[3]}
+        switched=${BASH_REMATCH[4]}
+        if [[ "$created" -eq 5 && "$created" -eq "$ended" && "$yields" -gt 0 && "$yields" -eq "$switched" ]]; then
+            echo "  ok   $created thread(s) created and ended, $yields yield(s) and switched"
+        else
+            echo "  FAIL $created created, $ended ended, $yields yield(s), $switched switched"
+            fail=1
+        fi
+    else
+        echo "  FAIL no thread counters line of the expected form"
+        fail=1
+    fi
+    # T8/T9: a thread ended on its own and the process went on using its pid, its
+    # handles and its memory.
+    check_marker "$log" "thread: a thread ended and the process kept running" || fail=1
+    # T16/T17: two live contexts, one row in the process table.
+    check_marker "$log" "thread: ps showed one process with two threads" || fail=1
+    # T5: every create that cannot be honoured is refused before a slot is taken.
+    # The count below is the check on "creating nothing": five, not more.
+    check_marker "$log" "thread: every create that could not be honoured was refused" || fail=1
+    # T11: both calls are refused in a thread, because each would have to touch an
+    # address space another context is standing in.
+    check_marker "$log" "thread: fork and exec are refused in a thread" || fail=1
+    # T14/T16: the leading thread blocks in `proc_wait`, a thread of the same
+    # process runs, and `ps` reports the process as running because that thread is.
+    check_marker "$log" "thread: ps showed the process running while the main thread waited" || fail=1
+    # T10: a fault in a thread ends the whole process, with the faulting vector as
+    # its outcome; and the thread that executed the invalid instruction never
+    # reaches the end of its own spin.
+    check_marker "$log" "thread: a fault in a thread ends its process" || fail=1
+    check_absent "$log" "thread: the process survived a fault in its thread" || fail=1
+    if ! grep -qE '^\[ofs-kernel\] sched: pid [0-9]+ faulted, vector 6$' "$log"; then
+        echo "  FAIL no process reported an invalid opcode as its outcome"
+        fail=1
+    else
+        echo "  ok   a fault in a thread ended its process with vector 6"
+    fi
+    # Five threads were created, and the kernel counted every one of them ending.
+    check_marker_count "$log" "[ofs-kernel] sched: thread tid " 5 || fail=1
+    # T15: the mask is accepted for a thread of this process and refused for a
+    # mask without CPU 0 and for a tid that is not a thread here.
+    check_marker "$log" "thread: affinity was accepted, and a zero mask and a stranger's tid refused" || fail=1
+    check_marker "$log" "thread: the process is still alive with one thread left" || fail=1
+    # T9's harder half, as an absence: the thread the leader was still holding when
+    # it exited never runs again, so it never prints.
+    check_absent "$log" "thread: the spinner survived the leader" || fail=1
+    check_marker "$log" "[ofs-kernel] thread self test passed" || fail=1
 
     check_marker "$log" "[ofs-kernel] P1 slice complete" || fail=1
 

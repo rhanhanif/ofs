@@ -47,6 +47,13 @@ pub const PIPE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pipe.elf
 pub const READER_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ttyread.elf"));
 /// The image that exercises the filesystem calls.
 pub const FS_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fs.elf"));
+/// The image whose thread faults, and whose process is what dies.
+pub const THREADFAULT_IMAGE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/threadfault.elf"));
+/// The image that runs four contexts in one address space. Not in [`IMAGES`]: it is
+/// run by the kernel's own test, not reached by name, the same as the shell and the
+/// pipe test.
+pub const THREAD_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/thread.elf"));
 
 /// Most arguments or environment entries a program may pass to `proc_exec`, and
 /// the longest of each. Limits of the ABI, not of the kernel's buffer: the buffer
