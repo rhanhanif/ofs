@@ -50,6 +50,12 @@ cp "$ROOT/boot/uefi/target/x86_64-unknown-uefi/release/bootx64.efi" "$ESP/EFI/BO
 cp "$KERNEL" "$ESP/EFI/OFS/KERNEL.ELF"
 cp "$OVMF_VARS" "$OUT/OVMF_VARS.fd"
 
+# QEMU serves this directory to the guest itself, so its reads are the host's reads:
+# this repository is on a spinning disk, and a cold read of the kernel inside the
+# firmware's timeout produced a boot with no kernel output at all. Reading the files
+# once here keeps that out of the run (`specs/resilience.md` §5.4).
+cat "$ESP/EFI/BOOT/BOOTX64.EFI" "$ESP/EFI/OFS/KERNEL.ELF" >/dev/null
+
 echo "[4/5] booting QEMU (UEFI, headless)"
 set +e
 timeout 60 qemu-system-x86_64 \

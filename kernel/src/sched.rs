@@ -874,6 +874,16 @@ static mut PENDING_COUNT: [u8; crate::cpu::percpu::MAX_CPUS] =
 fn defer_release(index: usize) {
     // SAFETY: the lock is held, and this CPU is the only writer of its own row.
     unsafe {
+        // The slot stops being runnable here, not when the loop returns it. A
+        // thread of a process that is ending is retirable while it is `Ready`, and
+        // `Ready` is exactly what `pick_ready` looks for: leaving the state alone
+        // would let another CPU start a context whose address space has just been
+        // destroyed, in a slot this CPU is about to hand to somebody else
+        // (`specs/resilience.md` §5.4).
+        let process = &mut *process(index);
+        process.state = State::Dead;
+        process.cpu = NONE_CPU;
+
         let cpu = crate::cpu::percpu::this() as usize;
         let count = PENDING_COUNT[cpu] as usize;
         if count >= MAX_PROCESSES {

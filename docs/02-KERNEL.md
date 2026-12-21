@@ -974,6 +974,19 @@ honestly, together with the four other breaks that changed nothing; what the run
 does prove is the per-CPU counters, the contended take, the missing owner check
 and the empty CPU that must take work.
 
+**A window, not a coincidence, and a deadline, not a hang.** The claim "the timer
+preempted on more than one CPU" used to rest on how long three writes took: four
+writers finished in a millisecond or two, leaving nothing ready to preempt except
+on the CPU that happened to be interrupted. It passed for a whole slice and then
+failed a CI run, which is the definition of a flaky assertion. The writers and the
+spinner now wait in ring 3 for a fifty-millisecond window that the leader holds
+open on the clock, so the state the assertion is about exists for five ticks
+instead of for however long the writes take. Every wait in the test is bounded on
+the same clock: a count that never arrives ends the process with status 198 instead
+of spinning forever, because a test whose failure mode is a hang reports nothing —
+and this test has hung twice for real reasons
+([`specs/smp.md`](../specs/smp.md) §5.3).
+
 #### 2.2.10 Boot budget and the stress run
 
 P1 ends with a number and a loop, not with an opinion.
@@ -984,8 +997,9 @@ tick counter is the only clock the system had, so "how long did the boot take" w
 a question nothing could answer; the tick's 10 ms grain is also why the boot looked
 slower than it was. `boot: N us to P1 slice complete` is now measured from that
 first instruction to the last self-test marker, self tests included, because those
-are boot. Under KVM it reads about **1.5 s** against the 2 s the specification asks
-for, and `scripts/test-boot-budget.sh` refuses a run over the line. CI does not
+are boot. Under KVM it reads **1.6–1.8 s** against the 2 s the specification asks
+for — the spread is the host's, because under KVM the guest's clock is the host's —
+and `scripts/test-boot-budget.sh` refuses a run over the line. CI does not
 assert it: a TCG run of the same image takes ~19 s and says so, because the number
 is a claim about the kernel's work and not about the emulator's speed.
 
@@ -1030,6 +1044,33 @@ runs on the loop's own stack, and `Process::release` panics if the slot still na
 a CPU (`specs/resilience.md` §5.3). No unit test this system can write produces a
 fifty-minute race, which is the whole argument for `make stress` being part of the
 acceptance line rather than a nice-to-have.
+
+**The third run passed, and the number is the verdict:**
+`168 726 iterations, no failure` in 3 600 s, `frames 126475 -> 126475`,
+`heap 4/2096016 -> 4/2096016`, `slots 0/0`, `zombies 0/0`. The two runs before it
+had stopped at ~226 900 and ~102 000 iterations with a crash; this one stopped only
+because the clock said so. That is what "resilient" means here: not that the loop
+ran, but that it ran past the point where the last two versions died.
+
+**The next run found a fourth, and it was mine.** Deferring the release was right
+about *when* a slot may go back to the pool and wrong about what the slot says until
+then. A thread of a process that is ending is retired while it is `Ready` — that is
+what `T9` asks for — and `Ready` is exactly what `pick_ready` looks for, so another
+CPU started a context whose address space had just been destroyed, in a slot the
+dying CPU was about to hand back. Twenty minutes in, a CPU released the kernel lock
+it did not hold, while another was inside `fork`'s copy-on-write. `defer_release`
+now marks the slot `Dead` before recording it: what waits for the loop is the return
+to the pool, and the slot stops being runnable the moment it is retired
+(`specs/resilience.md` §5.4). The same round of testing found the boot harness
+itself flaky — one boot in ten started the firmware and nothing else, because the
+ESP is served from this repository's spinning disk — which is why the scripts read
+their images once before booting.
+
+Two assertions in the timer and the console were also found to be unfalsifiable
+and were deleted rather than kept: a keystroke counter that nothing in the loop
+could ever increment, and a reader count that was a literal `2` printed by the
+kernel. `specs/resilience.md` §5.1 records both, and the count that replaced the
+second one is measured.
 
 ### 2.3 Scheduler
 

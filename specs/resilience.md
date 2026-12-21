@@ -257,9 +257,10 @@ assertion can fail.
 ### 5.1 How each was verified
 
 Every row below is a break that was applied to the tree, built, booted, and then
-reverted. The line after the arrow is what the run printed. Three rows are honest
+reverted. The line after the arrow is what the run printed. Five rows are honest
 results that are not a clean failure: one is a removal, one hangs before it can
-report, one is a number the host produced. Each says so in place of pretending.
+report, one is a number the host produced, one is a race no boot test reaches, and
+one is a harness flake no green run can show. Each says so in place of pretending.
 
 | Requirement | Break | Result |
 |---|---|---|
@@ -275,6 +276,8 @@ report, one is a number the host produced. Each says so in place of pretending.
 | R9, both readers blocked | the first character's gate was lowered to `AfterBlocks(1)` | `tty: 1 reader(s) blocked before the first character` + `PANIC: the first reader character did not wait for both readers to block`, and the harness failed on the marker |
 | R9, the reader character count | the second character was never armed | the test hung instead of failing: the second reader waited for a character that no longer existed, the log ended mid-run, and the harness failed on every marker after it. The count assertion is downstream of the wait and cannot be reached by deleting the character, so this row records the hang |
 | R7, the budget | the kernel printed twice the boot time it took | `FAIL budget: kvm 4066954 us, over 2000000` |
+| R12, slot lifetime (§5.4) | `defer_release` records the slot and leaves its state alone | no difference: `2/2` boot tests green, because the boot never ends a process while a `Ready` thread of its group is in the table. The hour run is the test that reaches it |
+| R7, the harness | the boot scripts do not read their images before starting QEMU | no difference in a green run. The evidence is the two boots in ten that never reached the kernel, and the spread a cold image adds between two budgets (§5.4) |
 | R7, the budget, honestly | nothing: the same image was booted while another four-vCPU guest ran beside it | `2126434 us`, over the line with no break in the tree. The guest's clock under KVM is the host's, so an idle 1.69 s boot became 2.13 s of a loaded host's queue. The harness now prints the load average and refuses to assert when it exceeds the CPU count, rather than turning a busy host into a kernel defect |
 
 ### 5.2 What the stress run found
@@ -289,10 +292,30 @@ what proved them, not a unit test.
 | Under TCG, `4/8` boots panicked mid-loop in `prepare` (page fault at `0x12f8`, `%rbx` zero): a context resumed onto a stack image that had never been saved for it | `thread_yield` released the kernel lock *before* `ofs_switch` stored this context's stack pointer. The context was already `Ready`, so another CPU could pick it up and resume the stack pointer it parked with last time — which this CPU then overwrote | the store and the release moved into `ofs_switch`, in the order `ofs_park` already used: store, then release, then enter. Verified: TCG `0/8` → `12/12` and `8/8` clean boots |
 | Rarely, `QEMU exit 0` (a guest reset) immediately after `stress: target N s` | `create()` mutated the process table with no kernel lock held. It is the one entry point called by a self test rather than by a syscall, and the application processors are already scanning for work, so an AP could pick the slot up between `state = Ready` and the stack pointer and address space being written | `create()` takes the kernel lock for its whole body (`create_locked`). Verified: `8/8` clean boots, `222` assertions each |
 
+### 5.2.1 The run that passed
+
+```
+[ofs-user pid 36] stress: 168726 iterations, no failure
+[ofs-kernel] stress: frames 126475 -> 126475, heap 4/2096016 -> 4/2096016, slots 0/0, zombies 0/0
+[ofs-kernel] stress self test passed
+```
+
+`OFS_STRESS_SECONDS=3600 ./scripts/test-stress.sh`, KVM, four vCPUs, exit 33. The
+boot that preceded it measured `1 684 084 us to P1 slice complete`, and the log is
+1 550 158 lines (121 MiB, kept in `build/stress-hour/serial-3600s.log`).
+
+The number is the point: the run that this slice started with failed at ~226 900
+iterations, and the one after it at ~102 000. This one went past both and stopped
+only because the clock said so — 168 726 iterations in 3 600 s, about 47 per
+second, each one a pipe, a `fork`, a write and a read through it, a `wait`, a thread
+and a join, and every fourth time an `exec`. Nothing leaked in any of them: the
+frame count is identical before and after, the heap holds the same four blocks of
+its 2 MiB, and no slot or zombie is left behind.
 
 ### 5.3 What the hour run found
 
-The first full hour run did not pass, which is the reason it exists. It ended after
+The first full hour run did not pass, which is the reason it exists. (The run after
+it did not either, for a different reason; that one is §5.4.) It ended after
 about 226 900 iterations — fifty minutes — with the guest at `rip 0` and no process
 behind it:
 
@@ -321,6 +344,29 @@ run either hits in fifty minutes or does not. There is no shorter unit test for 
 that this system can write — which is the argument for the hour being part of the
 acceptance line.
 
+### 5.4 What the second hour run found
+
+The first fix (§5.3) was right about *when* a slot may go back to the pool, and
+wrong about *what* the slot says until then. The next full hour run ended after
+about 102 000 iterations — twenty minutes — with the console interleaved between
+two CPUs:
+
+```
+[ofs-kernel] sched: cow: page 0x00000000009ff000 copied for pid 36 -> 0x0000000000e00000
+[ofs-kernel] PANIC: releasing the kernel lock a CPU does not hold
+```
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| ~102 000 iterations in, a CPU released the kernel lock without holding it, while another CPU was inside `fork`'s copy-on-write | `defer_release` recorded the slot and left its state alone. A thread of a process that is ending is retired while it is `Ready` — that is what `T9` asks for — and `Ready` is exactly what `pick_ready` looks for: another CPU started a context in the slot whose address space had just been destroyed, in a slot the dying CPU was about to return to the pool. Its fault ended a process that had already ended, and the second retirement released a lock the exception dispatcher still held | `defer_release` marks the slot `Dead` before recording it. What waits for the loop is only the return to the pool; the slot stops being runnable the moment it is retired |
+| One boot in ten produced no kernel output at all, only the firmware's terminal escapes — twice while this was being written | The ESP is this repository's own directory, served to the guest by QEMU's vvfat driver, so the kernel's 1.2 MB read is the host's read of a spinning disk. When it did boot, the same cold read made the measurement a quarter of a second longer than the run that followed it | the boot scripts read the bootloader, the kernel and the variables file once before starting QEMU. The storage device is not part of a number or a run that is supposed to be about the kernel |
+
+The first row is a race with no test shorter than the hour: it needs enough
+iterations to have a process ending on one CPU at the same instant as a
+`pick_ready` on another. The second row is the harness's own flakiness, and it is
+recorded because a boot test that silently boots nothing is worse than one that
+fails.
+
 ## 6. Deliberate limitations
 
 - The boot clock is the TSC as this CPU counts it. On a machine whose TSC is not
@@ -335,9 +381,16 @@ acceptance line.
 - A thread whose process ends while that thread is running on another CPU is not
   stopped by the kernel: its address space is destroyed under it, so it faults and
   ends on its own CPU, which returns its slot. The slot is never freed under it
-  (§5.3). Killing a running context on demand — an inter-processor request the
-  scheduler honours at the next entry — is the mechanism that would make this
-  orderly, and it belongs to the slice that needs it.
+  (§5.3), and a thread that is only `Ready` is retired with the rest of the group
+  immediately (§5.4). Killing a running context on demand — an inter-processor
+  request the scheduler honours at the next entry — is the mechanism that would
+  make this orderly, and it belongs to the slice that needs it. Until then such a
+  thread is *stale*: its `group` names a slot the leader has already handed back,
+  and the table reuses slots, so between the leader's release and the fault the
+  field can name a different process. The fault path and any syscall it makes in
+  that window (`handles()`, for one) read the slot the number points at, not the
+  process the thread belonged to. The window is closed by the same inter-processor
+  kill: with it there is no surviving thread to be stale.
 - The hour cannot live in CI: the runner would pay an hour per push. CI runs 60 s,
   which catches leaks that show in the first minute, and `make stress` is the hour.
 - No HPET and no tickless idle: the boot clock is the TSC and the scheduler's clock

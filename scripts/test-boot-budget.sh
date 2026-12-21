@@ -55,6 +55,16 @@ cp "$ROOT/boot/uefi/target/x86_64-unknown-uefi/release/bootx64.efi" "$ESP/EFI/BO
 cp "$KERNEL" "$ESP/EFI/OFS/KERNEL.ELF"
 cp "$OVMF_VARS" "$OUT/OVMF_VARS.fd"
 
+# The ESP is this repository's own directory, served to the guest by QEMU's vvfat
+# driver, which reads it on the host's clock like any other file. This repository
+# lives on a spinning disk, so a cold read of a 1.2 MB kernel is a stall the guest
+# would measure as boot time and the firmware would meet as a timeout: one run in
+# ten produced no kernel output at all, and a run that did boot was a quarter of a
+# second slower than the same run with the pages already in cache. Reading the two
+# files here takes the storage device out of a number that is supposed to be about
+# the kernel.
+cat "$ESP/EFI/BOOT/BOOTX64.EFI" "$ESP/EFI/OFS/KERNEL.ELF" "$OUT/OVMF_VARS.fd" >/dev/null
+
 # KVM is used when this user can open it. Writing to /dev/kvm is the permission that
 # matters, so the test is `-w`, not `-r`.
 ACCEL_ARGS=()

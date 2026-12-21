@@ -88,6 +88,18 @@ PS/2, serial and framebuffer console.
 `cat`, `echo`, `ps`; one hour of stress without a crash; boot under 2 seconds.
 **Demo:** interactive shell on an old laptop.
 
+Each of those four is now a number rather than a claim (`specs/resilience.md` §5.2.1):
+
+| Clause | Evidence |
+|---|---|
+| the `fork`/`exec`/`wait`/`pipe` suite | 222 boot assertions on UEFI, 230 on BIOS, 441 from the hybrid ISO |
+| the shell | `ls`, `cat`, `echo`, `ps`, `help`, `exit`, and a session that echoes and exits cleanly |
+| one hour without a crash | `168 726 iterations, no failure` in 3 600 s; `frames 126475 -> 126475`, `heap 4/2096016 -> 4/2096016`, `slots 0/0`, `zombies 0/0` |
+| boot under 2 seconds | 1 590 164–1 866 757 µs under KVM, host load printed with it; TCG reports and does not assert |
+
+The one owed check from P0 is still owed here: the boot has been proven on QEMU on
+both firmwares and from both media paths, not yet on the physical laptop.
+
 ### P2 — Storage, OFSFS, init (3–5 months)
 
 OFSFS v1 (COW, checksums, snapshots) · VFS · AHCI/NVMe/virtio-blk · GPT ·

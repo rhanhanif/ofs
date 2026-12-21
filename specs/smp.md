@@ -251,7 +251,29 @@ the four writers writes twelve sixteen-byte blocks of its own byte into one pipe
 the spinner keeps a context ready so the timer preempts on more than one CPU while
 the writers are running. The leader reads the pipe back while the other writers
 are still writing, and counts each byte; with the lock every count is exactly what
-was written. The pipe's ring is shared kernel state with a read-modify-write on
+was written.
+
+The writers do not exit when their rounds are written. They spin in ring 3 on a
+`release` flag, and so does the spinner, until the leader has held a *window* of
+five ticks open; then all five contexts leave. The window is the difference between
+a preemption assertion and a preemption accident. A tick only preempts when
+another context is ready (`sched::on_tick` returns early otherwise), and a window
+that closes as soon as the work is done is a few milliseconds long — usually zero
+ticks on any CPU but the one that happens to be interrupted. That version passed
+locally and failed a CI run with `smp: 1 preemption(s) over 1 cpu(s)`
+(§5.3). The window is measured on the clock `clock_get` reports, so it is the same
+five ticks on a fast machine and a slow one; the loop spins `pause` between
+readings, because a clock read is a syscall and the kernel lock it takes is what
+the four spinning writers are contending for.
+
+Every wait in the program is bounded by the same clock: a wait that is still
+waiting past the deadline ends the process with `STATUS_STUCK` (198). A test whose
+failure mode is a hang cannot report anything, and this test has hung for real
+reasons — a count that never arrived, and a leader that counted itself differently
+from the threads (§5.3). With the deadline each of those becomes a line in the log
+and a panicking kernel; the break row in §5.1 is the second of them.
+
+The pipe's ring is shared kernel state with a read-modify-write on
 `head`, `tail` and `count`, so two CPUs inside `pipe_write` at the same time lose
 or duplicate bytes. Nothing needs a new syscall, a new page, or a new kind of
 test: threads already share a process, and a pipe is already the one object they
@@ -302,6 +324,8 @@ got a chance to print.
 | M13 (online) | mark online and print without taking the lock | `PANIC: releasing the kernel lock a CPU does not hold` (the unmatched release), `FAIL 2 application processor online line(s), expected 3 for cpu 1..3` |
 | M14 | no CPU counts its halt | `PANIC: a CPU never halted while it had nothing to run` |
 | M15 (preemption) | every CPU's preemption is credited to CPU 0 | `FAIL preemption totals: aggregate 8/1, per-CPU 8/1`, `PANIC: the timer only preempted on one CPU: preemption was not per CPU` |
+| M15 (window) | `PREEMPT_WINDOW_MS` set to 0: the writers and the spinner leave as soon as the work is done | no difference in 3 of 3 local runs — the run is a race, and the race did not lose that day. The CI run that did lose it is the evidence (§5.3): `smp: 1 preemption(s) over 1 cpu(s)` with `PANIC: the timer only preempted on one CPU: preemption was not per CPU` |
+| M15 (deadline) | the leader does not count its own round in `writers_done`, so the wait asks for a count that only three threads can produce | with `stuck_check` in place: `smp: a writer's bytes did not all arrive`, `pid 31 exited with status 198`, `PANIC: the smp test reported a failed check`, boot test exit 1. The same break without the deadline is the hang recorded in §5.3 |
 | M15 (interrupts) | no CPU counts an interrupt | `PANIC: a CPU took no interrupt at all: its timer is not running` |
 | M16 | an application processor never takes a context | `FAIL only 1 of 4 CPUs ran a context`, `PANIC: only one CPU ran a context: the test proved nothing about smp` |
 | M17 (wall) | every CPU advances `TICKS` | `PANIC: the wall tick and CPU 0's timer disagree: a tick was lost or counted twice` |
@@ -337,6 +361,43 @@ check, so the check itself was not what noticed. The IST break did reach its
 check, and the TSS and AP-stack checks stay for the case where sharing the
 structure does not immediately fault — a crash is still a failed boot, which is
 what M12 asks for.
+
+### 5.3 The preemption assertion that was a coin flip
+
+The M15 marker — *at least two CPUs must have preempted a context* — passed for the
+whole SMP slice and then failed the first CI run of the next one, in the `bios`
+job, with the other two jobs green:
+
+```
+smp: cpu 0 ran 3 context(s), took 32 interrupt(s), timer 30 tick(s), preempted 1 context(s), halted 4 time(s), apic id 0
+smp: cpu 1 ran 1 context(s), took 29 interrupt(s), timer 28 tick(s), preempted 0 context(s), halted 29 time(s), apic id 1
+smp: 1 preemption(s) over 1 cpu(s)
+PANIC: the timer only preempted on one CPU: preemption was not per CPU
+```
+
+Every CPU had taken its own timer interrupts; only CPU 0 had one arrive while it
+had a context to switch to. The kernel was right — the *test* was timing-dependent:
+four writers finish in a millisecond or two, the leader is blocked reading, and a
+CPU with nothing else ready has nothing to preempt for. The fix is in
+`user/smp.asm`, not in the scheduler: the writers and the spinner now wait in ring 3
+until the leader has held a five-tick window open, so the state the assertion is
+about exists for 50 ms instead of for however long three writes take. The window
+costs about 60 ms of boot time, measured by running the budget with the window at 0
+and at 50 ms (1.68 s → 1.74 s).
+
+A second bug came with the first fix and was found by the same boot test: the
+leader counted itself in `finished` (four writers) but waited for four entries of
+`writers_done`, which only the three *threads* increment. The run stopped with the
+leader spinning at `wait_workers`, three CPUs idle and one context running — the
+symptom that looks exactly like a scheduler that never picks a ready context, and
+was a number in the test program, not in the kernel.
+
+That hang is why every wait in the program now has a deadline. The same break
+applied after the deadline existed produces a boot test that fails in two seconds
+with `smp: a writer's bytes did not all arrive`, `pid 31 exited with status 198` and
+`PANIC: the smp test reported a failed check` — a number, and the row in §5.1.
+The difference between those two runs is the whole argument for the deadline: the
+first needed a guest stopped in a debugger to see what it was waiting for.
 
 ## 6. Deliberate limitations
 

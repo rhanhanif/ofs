@@ -11,10 +11,15 @@
 ; four writers have finished, this context reads the pipe back and counts. With the
 ; lock every count is exactly the number of bytes that writer wrote.
 ;
-; A fifth context spins until the four writers count themselves done. With five
-; contexts on four CPUs one context is always ready while another runs, so the
-; timer has to preempt a running context on a CPU without disturbing the context
-; on any other CPU (`specs/smp.md` M15, M16).
+; A fifth context spins in ring 3 until this one releases it. The release waits
+; for a fixed window of ticks rather than for an event, because a tick only
+; preempts when another context is ready: the claim "the timer preempted on more
+; than one CPU" is a claim about a window in which five contexts are alive on four
+; CPUs, all of them in ring 3 with interrupts on. An event-bounded window -- exit
+; as soon as the work is done -- is a few milliseconds long, and a few milliseconds
+; is usually zero ticks on any CPU but the one that happens to be interrupted. That
+; is not a weaker assertion, it is a flaky one, and it failed a CI run before the
+; window existed (`specs/smp.md` §5.3).
 ;
 ; Each writer builds its block on its own stack. A buffer in the data segment would
 ; be shared by all four contexts in this address space, so two writers would fill
@@ -33,7 +38,26 @@ default rel
 %define SYS_THREAD_EXIT    0x0021
 %define SYS_THREAD_YIELD   0x0022
 %define SYS_PIPE           0x0204
+%define SYS_CLOCK_GET      0x0303
 %define SYS_LOG_WRITE      0x0900
+
+; How long the preemption window is held open. Five ticks at 100 Hz: long enough
+; that every CPU that is running a ring-3 spinner is interrupted with something
+; else ready at least once, and short enough to cost the boot five hundredths of a
+; second.
+%define PREEMPT_WINDOW_MS  50
+
+; How long the window's loop spins between two readings of the clock. A clock read
+; is a syscall, a syscall takes the kernel lock, and during the window four ring-3
+; contexts are competing for that lock: asking every few microseconds made the
+; window cost three times its length in boot time. The count only decides how often
+; the deadline is *checked*; the deadline itself is the clock.
+%define WINDOW_SPINS       200000
+
+; How long a wait in this test may poll before it is declared stuck. Two seconds
+; is two hundred ticks: an order of magnitude more than the work takes, and small
+; enough that a broken run fails instead of hanging the boot.
+%define STUCK_MS           2000
 
 ; One value per writer, and the same value in every byte that writer sends.
 %define VALUE_LEADER    0x11
@@ -53,6 +77,7 @@ default rel
 %define STATUS_READ     0xC4
 %define STATUS_COUNT    0xC5
 %define STATUS_STUCK    0xC6
+%define STATUS_CLOCK    0xC7
 
 section .text
 global _start
@@ -136,15 +161,43 @@ read_loop:
 read_done:
 
     ; --- wait until every writer has sent everything --------------------------
+    ; Bounded, because a writer that failed and ended would leave this waiting for
+    ; a count that never arrives: the test's own rule is that a failure is a
+    ; number, and a loop with no deadline is a hang (`specs/smp.md` §5).
+    mov     qword [deadline], 0
 wait_writers:
     cmp     qword [finished], WRITERS
-    jb      wait_writers
+    jae     all_writers_in
+    call    stuck_check                     ; dies as STATUS_STUCK past the deadline
+    jmp     wait_writers
+all_writers_in:
 
-    ; The spinner leaves after it sees the same count; wait for it to say so and
-    ; then yield, so its own `thread_exit` is not raced by this process exiting.
-wait_spinner:
+    ; --- hold the preemption window open for a fixed number of ticks -----------
+    ; The writers and the spinner are in ring-3 loops waiting on `release`, so from
+    ; here until the line below there are five contexts alive on four CPUs: every
+    ; timer tick finds a ready context and preempts, on whichever CPU it fires.
+    ; This is the state `specs/smp.md` M15 and M16 are about, and the window is
+    ; measured in ticks so the assertion behind it is not an accident of speed.
+    mov     edi, PREEMPT_WINDOW_MS
+    call    wait_ms
+    mov     qword [release], 1
+    ; Four writers finish, not three: this context wrote the first round of blocks
+    ; before it read anything, so it counts itself here too.
+    lock inc qword [writers_done]
+
+    ; Everyone leaves after they see the same flag; wait for all five to say so
+    ; and then yield, so their `thread_exit` is not raced by this process exiting.
+    ; Bounded for the same reason as the wait above.
+    mov     qword [deadline], 0
+wait_workers:
+    cmp     qword [writers_done], WRITERS
+    jb      workers_pending
     cmp     qword [spinner_done], 1
-    jb      wait_spinner
+    jae     all_workers_gone
+workers_pending:
+    call    stuck_check
+    jmp     wait_workers
+all_workers_gone:
     mov     r12d, 16
 yield_once:
     mov     rax, SYS_THREAD_YIELD
@@ -249,13 +302,23 @@ writer:
     push    rdi                                 ; the value, from the request
     call    write_rounds
     lock inc qword [finished]
+    ; Then stay in ring 3 until the leader has held the preemption window open.
+    ; Exiting here instead would leave the machine with four contexts on four CPUs
+    ; and nothing ready, so no tick could preempt anything.
+wait_release:
+    cmp     qword [release], 1
+    jb      wait_release
+    lock inc qword [writers_done]
     xor     edi, edi
     mov     rax, SYS_THREAD_EXIT
     syscall
 
-; --- a fifth context: spin until four writers say they are done, then leave --
+; --- a fifth context: spin in ring 3 until the leader releases it, then leave --
+;
+; The one context whose only job is to be ready. With it alive there is always a
+; context for a tick to switch to, on any CPU, for as long as the window is open.
 spinner:
-    cmp     qword [finished], WRITERS
+    cmp     qword [release], 1
     jb      spinner
     lock inc qword [spinner_done]
     xor     edi, edi
@@ -379,6 +442,95 @@ line_send:
     mov     rdx, [line_len]
     jmp     say
 
+; --- now_ms: milliseconds since boot in %rax ---------------------------------
+;
+; The kernel's only clock is the timer tick, and `clock_get` reports it as a
+; timespec whose nanosecond field carries the tick's grain. Multiplying the
+; seconds and dividing the nanoseconds are exact, so a window measured with this
+; is the same number of ticks the kernel would count (`specs/syscall-ofs.md` §4).
+now_ms:
+    sub     rsp, 24
+    mov     rax, SYS_CLOCK_GET
+    xor     edi, edi
+    mov     rsi, rsp
+    syscall
+    test    rax, rax
+    jnz     now_bad
+
+    mov     rax, [rsp]
+    mov     rcx, 1000
+    mul     rcx                         ; rdx:rax = seconds * 1000
+    mov     r8, rax
+    mov     rax, [rsp + 8]
+    xor     edx, edx
+    mov     rcx, 1000000
+    div     rcx                         ; rax = nanoseconds / 10^6
+    add     rax, r8
+    add     rsp, 24
+    ret
+now_bad:
+    add     rsp, 24
+    mov     edi, STATUS_CLOCK
+    jmp     die
+
+; --- stuck_check: the deadline every wait in this test runs on -----------------
+;
+; Called from a ring-3 polling loop. The first call records the deadline; every
+; call after it compares the clock against that deadline and dies with
+; `STATUS_STUCK` once it passes. A test whose failure mode is a hang tells nobody
+; anything (`specs/smp.md` §5).
+stuck_check:
+    mov     rax, [deadline]
+    test    rax, rax
+    jnz     stuck_compare
+    call    now_ms
+    add     rax, STUCK_MS
+    mov     [deadline], rax
+    ret
+stuck_compare:
+    push    rdi
+    push    rbx
+    mov     rbx, rax                        ; the deadline, from before the call
+    call    now_ms
+    cmp     rax, rbx
+    jb      stuck_return
+    pop     rbx
+    pop     rdi
+    mov     edi, STATUS_STUCK
+    jmp     die
+stuck_return:
+    pop     rbx
+    pop     rdi
+    ret
+
+; --- wait_ms: spin in ring 3 for the number of milliseconds in %edi ----------
+;
+; A ring-3 loop and not a kernel sleep: the point is to be interruptible, so that
+; the timer finds this context where a program lives.
+wait_ms:
+    push    rbx
+    push    r12
+    push    rdi
+    call    now_ms
+    pop     rdi
+    mov     rbx, rax
+    mov     r12d, edi
+    add     rbx, r12                    ; the deadline
+wait_ms_loop:
+    call    now_ms
+    cmp     rax, rbx
+    jae     wait_ms_done
+    mov     ecx, WINDOW_SPINS
+wait_ms_pause:
+    pause
+    dec     ecx
+    jnz     wait_ms_pause
+    jmp     wait_ms_loop
+wait_ms_done:
+    pop     r12
+    pop     rbx
+    ret
+
 ; --- failures ----------------------------------------------------------------
 fail_pipe:
     mov     edi, STATUS_PIPE
@@ -393,11 +545,16 @@ fail_count:
     mov     edi, STATUS_COUNT
     jmp     die
 die:
+    ; `say` sets %edi to the console's file descriptor, so the status is pushed
+    ; around it: the exit value is the number that names the failure, and a status
+    ; of zero from a failed test is worse than no status at all.
+    push    rdi
     mov     rsi, message_fail
     mov     rdx, message_fail_len
     call    say
-    ; The status is the exit value, so the kernel's own log line carries it too.
-    mov     eax, edi
+    pop     rdi
+    ; The status stays in %edi, which is where `proc_exit` reads it: the kernel's
+    ; own "pid 31 exited with status N" line then names the failure.
     mov     rax, SYS_PROC_EXIT
     syscall
 
@@ -421,7 +578,13 @@ request:
     resq 4
 finished:
     resq 1
+release:
+    resq 1
+writers_done:
+    resq 1
 spinner_done:
+    resq 1
+deadline:
     resq 1
 received:
     resb TOTAL
