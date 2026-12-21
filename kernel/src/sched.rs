@@ -36,7 +36,9 @@ use crate::console;
 use crate::fs::{OpenFile, MAX_HANDLES};
 use crate::cpu::gdt;
 use crate::cpu::idt::InterruptFrame;
-use crate::mem::address_space::{AddressSpace, WINDOW_SLOTS};
+use crate::mem::address_space::{
+    slot_name, AddressSpace, Page, SLOT_PAGES, TABLE_SLOTS, WINDOW_SLOTS,
+};
 use crate::mem::frame;
 use crate::mem::paging;
 use crate::panic;
@@ -225,6 +227,15 @@ static mut THREADS_CREATED: u64 = 0;
 static mut THREADS_ENDED: u64 = 0;
 static mut YIELDS: u64 = 0;
 static mut YIELD_SWITCHES: u64 = 0;
+/// How many pages a fork shared and how many a fault had to copy or fill
+/// (`specs/cow.md` D5). The counts are the assertion the log line carries: a fork
+/// that copied nothing shares pages, and a fault that served nothing would leave
+/// the program dead.
+static mut COW_SHARED: u64 = 0;
+static mut COW_COPIED: u64 = 0;
+static mut COW_FILLED: u64 = 0;
+/// Frames the last fork took, which must all be page tables (`specs/cow.md` C2).
+static mut FORK_FRAMES: u64 = 0;
 
 /// The frame `exec` enters a new image through.
 ///
@@ -487,13 +498,12 @@ pub fn create(image: &[u8], poison: bool) -> Option<u64> {
         }
     };
 
-    let Some(stack) = frame::alloc_huge_zeroed() else {
-        space.destroy();
-        // SAFETY: single-threaded, and nothing else has used this pid.
-        unsafe { NEXT_PID -= 1 };
-        return None;
-    };
-    space.map_window(2, stack, true, false);
+    // D1: the stack is a promise, not a frame. A program touches the few pages at
+    // the top of it, and the pages it never touches cost nothing at all
+    // (`specs/cow.md` D1).
+    for page in 0..SLOT_PAGES {
+        space.promise_page(2, page, true, false);
+    }
 
     let top = kernel_top(index);
     let rsp = entry_frame(top, loaded.entry, user::STACK_TOP, 0);
@@ -1316,12 +1326,62 @@ pub fn block_until(reason: WaitFor) {
 /// handed arguments still has a stack to use (`specs/exec.md` E9).
 const EXEC_STACK_HEADROOM: u64 = 4096;
 
-/// Writes one string into the new stack page, below `top`, and records its address.
+/// Writes `bytes` at a user address, filling promised pages as it crosses them.
 ///
-/// SAFETY: `stack_phys` is the frame mapped at `user::STACK_BASE`, `*top` is inside
-/// the window, and `addresses` is long enough for `strings`.
-unsafe fn place_string(
-    stack_phys: u64,
+/// The kernel writes through the direct map, so the entry's permission does not
+/// matter here; what matters is that the frame exists, which a promised page does
+/// not until it is filled (`specs/cow.md` D2). A page that is neither present nor
+/// promised is an address the process does not own, and the write fails rather
+/// than allocating something for a caller that got its arithmetic wrong.
+fn write_user(space: &mut AddressSpace, address: u64, bytes: &[u8]) -> bool {
+    let mut done = 0usize;
+    while done < bytes.len() {
+        let at = address + done as u64;
+        let Some((slot, index)) = AddressSpace::locate(at) else {
+            return false;
+        };
+        let frame = match space.page(slot, index) {
+            Page::Promise { .. } => match space.fill_page(slot, index) {
+                Some(frame) => {
+                    // The argument block of an `exec` is written before the
+                    // program exists, so this is the one fill that no process
+                    // asks for; it is still a page the kernel gave a process, and
+                    // `specs/cow.md` D5 wants every one of those on the record.
+                    report_page(false, at, current_pid(), frame);
+                    frame
+                }
+                None => return false,
+            },
+            Page::Private { .. } | Page::Shared { .. } => {
+                match space.page_phys(slot, index) {
+                    Some(frame) => frame,
+                    None => return false,
+                }
+            }
+            Page::Absent => return false,
+        };
+        let page = paging::page_base(at);
+        let chunk = ((page + paging::PAGE_SIZE - at) as usize).min(bytes.len() - done);
+        // SAFETY: the frame belongs to this process and the direct map covers it,
+        // so this writes inside one page of memory nothing else owns.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                bytes.as_ptr().add(done),
+                (paging::phys_to_virt(frame) + (at - page)) as *mut u8,
+                chunk,
+            );
+        }
+        done += chunk;
+    }
+    true
+}
+
+/// Writes one string into the new stack, below `top`, and records its address.
+///
+/// `false` means the string would not fit in the stack the window leaves, and the
+/// caller turns that into `-EINVAL`.
+fn place_string(
+    space: &mut AddressSpace,
     top: &mut u64,
     text: &[u8],
     addresses: &mut [u64],
@@ -1332,21 +1392,19 @@ unsafe fn place_string(
         return false;
     }
     *top -= size;
-    let destination = (stack_phys + (*top - user::STACK_BASE)) as *mut u8;
-    core::ptr::copy_nonoverlapping(text.as_ptr(), destination, text.len());
     // The terminator is part of what the kernel promises, so it is written rather
-    // than left to the zeroed frame.
-    *destination.add(text.len()) = 0;
+    // than left to a zeroed frame: a promise is zeroed when it is filled, and a
+    // frame that was already there is not.
+    if !write_user(space, *top, text) || !write_user(space, *top + text.len() as u64, &[0]) {
+        return false;
+    }
     addresses[index] = *top;
     true
 }
 
 /// Writes one 8-byte word of the argument block.
-///
-/// SAFETY: `address` is inside the stack window and 8-byte aligned.
-unsafe fn write_word(stack_phys: u64, address: u64, value: u64) {
-    let destination = (stack_phys + (address - user::STACK_BASE)) as *mut u64;
-    core::ptr::write(destination, value);
+fn write_word(space: &mut AddressSpace, address: u64, value: u64) -> bool {
+    write_user(space, address, &value.to_le_bytes())
 }
 
 /// `proc_exec`: replaces the running process's image and never returns.
@@ -1420,12 +1478,11 @@ fn exec_replace(
             }
         };
 
-        let Some(stack) = frame::alloc_huge_zeroed() else {
-            space.destroy();
-            return ENOMEM;
-        };
-        space.map_window(2, stack, true, false);
-        let stack_phys = paging::phys_to_virt(stack);
+        // D1 again: `exec` promises the stack and lets the argument block fill
+        // only the pages it is actually written into.
+        for page in 0..SLOT_PAGES {
+            space.promise_page(2, page, true, false);
+        }
 
         // --- the argument block --------------------------------------------
         //
@@ -1437,13 +1494,13 @@ fn exec_replace(
         let mut environment_addresses = [0u64; user::MAX_EXEC_ARGS];
 
         for (index, text) in envp.iter().enumerate() {
-            if !place_string(stack_phys, &mut top, text, &mut environment_addresses, index) {
+            if !place_string(&mut space, &mut top, text, &mut environment_addresses, index) {
                 space.destroy();
                 return EINVAL;
             }
         }
         for (index, text) in argv.iter().enumerate() {
-            if !place_string(stack_phys, &mut top, text, &mut argument_addresses, index) {
+            if !place_string(&mut space, &mut top, text, &mut argument_addresses, index) {
                 space.destroy();
                 return EINVAL;
             }
@@ -1464,19 +1521,23 @@ fn exec_replace(
         }
 
         let mut at = rsp;
-        write_word(stack_phys, at, argv.len() as u64);
+        let mut written = write_word(&mut space, at, argv.len() as u64);
         at += 8;
         for index in 0..argv.len() {
-            write_word(stack_phys, at, argument_addresses[index]);
+            written &= write_word(&mut space, at, argument_addresses[index]);
             at += 8;
         }
-        write_word(stack_phys, at, 0);
+        written &= write_word(&mut space, at, 0);
         at += 8;
         for index in 0..envp.len() {
-            write_word(stack_phys, at, environment_addresses[index]);
+            written &= write_word(&mut space, at, environment_addresses[index]);
             at += 8;
         }
-        write_word(stack_phys, at, 0);
+        written &= write_word(&mut space, at, 0);
+        if !written {
+            space.destroy();
+            return EINVAL;
+        }
 
         // --- the entry frame ------------------------------------------------
         //
@@ -1562,21 +1623,64 @@ pub fn fork_current(args: &syscall::SyscallArgs) -> u64 {
         let Some(parent_space) = (*process(current)).space.as_ref() else {
             return ENOMEM;
         };
-        let Some(space) = parent_space.clone_space() else {
-            return ENOMEM;
-        };
-
-        // L3, stated as an assertion because a shared window is a fork that is
-        // wrong only until the first write.
-        for slot in 0..WINDOW_SLOTS {
-            let (Some(before), Some(after)) =
-                (parent_space.window[slot], space.window[slot])
-            else {
-                continue;
+        let free_before = frame::stats().1;
+        let space = {
+            let parent = &mut *process(current);
+            let Some(parent) = parent.space.as_mut() else {
+                return ENOMEM;
             };
-            if before.phys == after.phys {
-                space.destroy();
-                panic::panic_now("fork mapped the parent's frame into the child");
+            let Some(space) = parent.clone_space() else {
+                return ENOMEM;
+            };
+            space
+        };
+        let tables_taken = free_before.wrapping_sub(frame::stats().1);
+
+        // C2, stated as an assertion: a fork that copied a page is a fork that paid
+        // the price this slice removes. The only frames it may take are the three
+        // tables of the new space and one page table per slot that has pages.
+        let tables_allowed = (TABLE_SLOTS + WINDOW_SLOTS) as u64;
+        if tables_taken > tables_allowed {
+            space.destroy();
+            panic::panic_now("fork took a frame that is not a page table");
+        }
+
+        // C3, stated as an assertion because a writable shared page is a fork that
+        // is wrong only until someone writes: every page two spaces now map must be
+        // read-only in both, and its count must say how many spaces that is.
+        for slot in 0..WINDOW_SLOTS {
+            for index in 0..SLOT_PAGES {
+                let (parent_page, child_page) = (parent_space.page(slot, index), space.page(slot, index));
+                let (parent_phys, child_phys) = match (parent_page, child_page) {
+                    (Page::Shared { .. }, Page::Shared { .. }) => {
+                        let (Some(a), Some(b)) =
+                            (parent_space.page_phys(slot, index), space.page_phys(slot, index))
+                        else {
+                            space.destroy();
+                            panic::panic_now("fork shared a page with no frame behind it");
+                        };
+                        (a, b)
+                    }
+                    (Page::Private { .. }, _) => {
+                        space.destroy();
+                        panic::panic_now("fork left the parent's page writable");
+                    }
+                    (Page::Absent, Page::Absent) | (Page::Promise { .. }, Page::Promise { .. }) => {
+                        continue
+                    }
+                    _ => {
+                        space.destroy();
+                        panic::panic_now("fork copied the parent's window instead of sharing it");
+                    }
+                };
+                if parent_phys != child_phys {
+                    space.destroy();
+                    panic::panic_now("fork shared a page and gave the child another frame");
+                }
+                if frame::refs(parent_phys) < 2 {
+                    space.destroy();
+                    panic::panic_now("fork shared a frame without taking a reference to it");
+                }
             }
         }
 
@@ -1618,29 +1722,183 @@ pub fn fork_current(args: &syscall::SyscallArgs) -> u64 {
         console::print(" in slot ");
         console::print_dec(index as u64);
         let child_space = (*process(index)).space.as_ref().unwrap();
+        let mut shared = 0u64;
         for slot in 0..WINDOW_SLOTS {
-            let (Some(before), Some(after)) =
-                (parent_space.window[slot], child_space.window[slot])
-            else {
-                continue;
-            };
+            let mut pages = 0u64;
+            for page_index in 0..SLOT_PAGES {
+                if let (Some(a), Some(b)) = (
+                    parent_space.page_phys(slot, page_index),
+                    child_space.page_phys(slot, page_index),
+                ) {
+                    debug_assert_eq!(a, b, "fork gave the child a different frame");
+                    pages += 1;
+                }
+            }
+            shared += pages;
             console::print(", ");
-            console::print(if slot == 0 {
-                "code"
-            } else if slot == 1 {
-                "data"
-            } else {
-                "stack"
-            });
+            console::print(slot_name(slot));
             console::print(" ");
-            console::print_hex(before.phys);
-            console::print(" -> ");
-            console::print_hex(after.phys);
+            console::print_dec(pages);
+            console::print(" page(s)");
         }
         console::println("");
+        console::print("[ofs-kernel] sched: pid ");
+        console::print_dec(pid);
+        console::print(" shares ");
+        console::print_dec(shared);
+        console::print(" frame(s) with pid ");
+        console::print_dec(parent_pid);
+        console::println("");
+        COW_SHARED += shared;
+        FORK_FRAMES = tables_taken;
+        // The parent is the one that keeps running, and its entries just lost their
+        // writable bit: a stale writable translation would let it write the frame
+        // the child is now looking at.
+        (*process(current)).space.as_ref().unwrap().activate();
 
         pid
     }
+}
+
+/// Counts and reports a page the kernel gave a process.
+///
+/// The fault path and the syscall path both go through here. A page that arrived
+/// without a line in the log is a page a reader of the log cannot account for, and
+/// the counters are only worth reading if each count has a line behind it
+/// (`specs/cow.md` D5).
+fn report_page(copied: bool, address: u64, pid: u64, frame: u64) {
+    // SAFETY: single-threaded.
+    unsafe {
+        if copied {
+            COW_COPIED += 1;
+        } else {
+            COW_FILLED += 1;
+        }
+    }
+    console::print("[ofs-kernel] sched: cow: page ");
+    console::print_hex(address & !(paging::PAGE_SIZE - 1));
+    console::print(if copied {
+        " copied for pid "
+    } else {
+        " filled for pid "
+    });
+    console::print_dec(pid);
+    console::print(" -> ");
+    console::print_hex(frame);
+    console::println("");
+}
+
+/// Serves a ring-3 page fault the window can answer, returning whether the
+/// faulting instruction may be resumed (`specs/cow.md` §3.3).
+///
+/// Two states are servable: a promised page that is not present yet, and a shared
+/// page that someone tried to write. Everything else is a pointer the process does
+/// not own, or a permission it does not have, and `false` sends it to the caller,
+/// which ends the process the way any other fault does.
+///
+/// The error code and `%cr2` are passed in because the dispatcher already has
+/// them; reading `%cr2` twice would be two chances to read it after something
+/// else has run.
+pub fn serve_page_fault(error: u64, address: u64) -> bool {
+    let present = error & 1 != 0;
+    let write = error & 2 != 0;
+
+    // SAFETY: single-threaded; the fault came from the running context, and its
+    // group is the slot that owns the address space.
+    let (group, pid) = unsafe { ((*process(CURRENT)).group as usize, current_pid()) };
+    let Some((slot, index)) = AddressSpace::locate(address) else {
+        return false;
+    };
+    // SAFETY: single-threaded, and `group` is an index into the table.
+    let space = unsafe { (*process(group)).space.as_mut() };
+    let Some(space) = space else {
+        return false;
+    };
+
+    match space.page(slot, index) {
+        Page::Promise { .. } if !present => match space.fill_page(slot, index) {
+            Some(frame) => {
+                report_page(false, address, pid, frame);
+                // The page was not present a moment ago and the CPU may have
+                // cached that translation.
+                paging::flush_tlb_current();
+                true
+            }
+            // Out of frames, or a slot table that could not be allocated: the
+            // process dies rather than resuming an instruction that faults again.
+            None => false,
+        },
+        Page::Shared { writable: true, .. } if present && write => {
+            match space.copy_page(slot, index) {
+                Some(frame) => {
+                    report_page(true, address, pid, frame);
+                    paging::flush_tlb_current();
+                    true
+                }
+                None => false,
+            }
+        }
+        // A write to read-only private memory is a permission violation, not a
+        // copy: the promise a page holds is about who wrote it first, not about
+        // what the segment may do (`specs/cow.md` C4).
+        _ => false,
+    }
+}
+
+/// Makes every page of a user range present, and private when the kernel is about
+/// to write it.
+///
+/// The kernel reads user memory through the direct map, so a promised page has to
+/// exist before the kernel can look at it — the CPU would fault at CPL 0, which is
+/// a panic, on memory the process is perfectly entitled to. A write goes further:
+/// a shared page is read-only in the table, so the kernel makes the same private
+/// copy the fault path would, in the process's own space, and only then writes
+/// (`specs/cow.md` C4, D2).
+///
+/// `false` means the range is not entirely inside the window or a page is absent,
+/// which the callers turn into `-EFAULT` (`specs/cow.md` P3).
+pub fn touch_user_range(start: u64, end: u64, for_write: bool) -> bool {
+    // SAFETY: single-threaded; the caller is the running context's process.
+    unsafe {
+        let group = (*process(CURRENT)).group as usize;
+        let Some(space) = (*process(group)).space.as_mut() else {
+            return false;
+        };
+        let mut address = paging::page_base(start);
+        while address < end {
+            let Some((slot, index)) = AddressSpace::locate(address) else {
+                return false;
+            };
+            let pid = current_pid();
+            match space.page(slot, index) {
+                Page::Absent => return false,
+                Page::Promise { .. } => {
+                    let Some(frame) = space.fill_page(slot, index) else {
+                        return false;
+                    };
+                    report_page(false, address, pid, frame);
+                    // Nothing is loaded differently, but the current space's TLB
+                    // may hold the not-present translation for a page its own
+                    // process is about to read through a syscall.
+                    paging::flush_tlb_current();
+                }
+                Page::Private { .. } => {}
+                Page::Shared { writable, .. } if for_write && writable => {
+                    let Some(frame) = space.copy_page(slot, index) else {
+                        return false;
+                    };
+                    report_page(true, address, pid, frame);
+                    paging::flush_tlb_current();
+                }
+                // Read-only for this process: the caller's writability check
+                // turns the write into `-EFAULT`, which is the answer a program
+                // that tried to have the kernel write to its code should get.
+                Page::Shared { .. } => {}
+            }
+            address += paging::PAGE_SIZE;
+        }
+    }
+    true
 }
 
 /// Called by the exception dispatcher when the fault came from ring 3. Ends only
@@ -2254,6 +2512,191 @@ pub fn exec_self_test() {
     console::print_dec(free_after);
     console::println(" free");
     console::println("[ofs-kernel] sched: exec self test passed");
+}
+
+/// The self test for shared pages and demand fills (`specs/cow.md` §5).
+///
+/// The program proves what two processes can see of each other. What it cannot see
+/// is asserted here: that the fork took no page frame, that the counters agree with
+/// what the program did, and that every page came back when the last space died.
+pub fn cow_self_test() {
+    console::println("[ofs-kernel] sched: cow self test");
+
+    // The previous test's outcomes stay in the array; this one reports on its own.
+    // SAFETY: single-threaded, and the previous test has finished.
+    unsafe {
+        OUTCOME_COUNT = 0;
+        FORKS = 0;
+        BLOCKS = 0;
+        WAKES = 0;
+        COW_SHARED = 0;
+        COW_COPIED = 0;
+        COW_FILLED = 0;
+        FORK_FRAMES = 0;
+    }
+
+    let free_before = frame::stats().1;
+    if create(user::COW_IMAGE, false).is_none() {
+        crate::panic::panic_now("cannot create the cow test process");
+    }
+    run();
+
+    let (shared, copied, filled) = cow_stats();
+    let outcomes = outcomes();
+    let forks = unsafe { FORKS };
+    let fork_frames = unsafe { FORK_FRAMES };
+
+    console::print("[ofs-kernel] sched: ");
+    console::print_dec(shared);
+    console::print(" frame(s) shared, ");
+    console::print_dec(copied);
+    console::print(" copied, ");
+    console::print_dec(filled);
+    console::println(" filled");
+    console::print("[ofs-kernel] sched: fork took ");
+    console::print_dec(fork_frames);
+    console::print(" frame(s), all of them tables");
+    console::println("");
+
+    let mut outcomes_clean = 0;
+    for outcome in outcomes {
+        console::print("[ofs-kernel] sched: pid ");
+        console::print_dec(outcome.pid);
+        console::print(" exited with status ");
+        console::print_dec(outcome.value);
+        if outcome.faulted {
+            console::print(" (faulted)");
+        }
+        console::println("");
+        if outcome.faulted || outcome.value != 0 {
+            crate::panic::panic_now("the cow test process reported a failed check");
+        }
+        outcomes_clean += 1;
+    }
+
+    // Two: the parent and the child it forked.
+    if outcomes_clean != 2 || forks != 1 {
+        crate::panic::panic_now("the cow test did not fork once and report two clean exits");
+    }
+
+    // C2: a fork shares what the parent has and takes nothing else. The tables are
+    // the three of the new space and one page table per slot that has pages, which
+    // for this program is two.
+    if fork_frames > (TABLE_SLOTS + WINDOW_SLOTS) as u64 {
+        crate::panic::panic_now("the fork test took a frame that is not a page table");
+    }
+    if fork_frames < TABLE_SLOTS as u64 {
+        crate::panic::panic_now("the fork test took fewer frames than an address space needs");
+    }
+
+    // C1/C2: the fork shared the pages the program had, and no more.
+    if shared == 0 {
+        crate::panic::panic_now("the fork shared no pages at all");
+    }
+    // C4: both sides wrote the same cell, so the same page must have been copied
+    // for each of them, and no other page was written by anybody.
+    if copied != 2 {
+        crate::panic::panic_now("the cow test did not copy one page for each side");
+    }
+    // D2/D5: every fill this program can account for, and no more. Three pages:
+    // the parent's call frame and its 8 KiB probe (0x9ff000 and 0x9fe000), and the
+    // child's 12 KiB probe (0x9fd000), which it inherited as a promise and first
+    // touches through a syscall. A kernel that counted a page it did not fill, or
+    // filled a page twice, or filled one without saying so, would move this number.
+    if filled != 3 {
+        console::print("[ofs-kernel] sched: the cow test filled ");
+        console::print_dec(filled);
+        console::println(" page(s), not 3");
+        crate::panic::panic_now("the cow test did not fill exactly the pages it touched");
+    }
+
+    // C5, C6: every page the test took came back when the last space was destroyed.
+    let free_after = frame::stats().1;
+    if free_after != free_before {
+        console::print("[ofs-kernel] sched: frame count went from ");
+        console::print_dec(free_before);
+        console::print(" to ");
+        console::print_dec(free_after);
+        console::println("");
+        crate::panic::panic_now("the cow test leaked frames");
+    }
+
+    console::print("[ofs-kernel] sched: frames returned, ");
+    console::print_dec(free_after);
+    console::println(" free");
+
+    // --- the faults the window must not answer ----------------------------
+    // A program that is killed cannot report anything, so the only witness is the
+    // kernel: these two print a line, fault, and a line they must never reach.
+    // One faults past every segment of a slot, the other outside every slot; the
+    // first is an absent page and the second is not the process's at all, and both
+    // must end the process (`specs/cow.md` P2, P3).
+    // SAFETY: single-threaded, and the previous phase has finished.
+    unsafe {
+        OUTCOME_COUNT = 0;
+        COW_SHARED = 0;
+        COW_COPIED = 0;
+        COW_FILLED = 0;
+    }
+
+    let free_before = frame::stats().1;
+    if create(user::PAGEGAP_IMAGE, false).is_none() {
+        crate::panic::panic_now("cannot create the page gap test process");
+    }
+    if create(user::PAGEOUTSIDE_IMAGE, false).is_none() {
+        crate::panic::panic_now("cannot create the outside window test process");
+    }
+
+    run();
+
+    let mut faulted = 0;
+    for outcome in crate::sched::outcomes() {
+        console::print("[ofs-kernel] sched: pid ");
+        console::print_dec(outcome.pid);
+        if !outcome.faulted {
+            console::print(" exited with status ");
+            console::print_dec(outcome.value);
+            console::println("");
+            crate::panic::panic_now("a page the window does not cover did not end the process");
+        }
+        console::print(" faulted, vector ");
+        console::print_dec(outcome.value);
+        console::println("");
+        // A page fault, and only a page fault: any other vector would mean the
+        // read never happened and the process died of something else.
+        if outcome.value != 14 {
+            crate::panic::panic_now("a page the window does not cover ended a process with the wrong vector");
+        }
+        faulted += 1;
+    }
+    if faulted != 2 {
+        crate::panic::panic_now("the two faulting programs did not both end");
+    }
+
+    // A fault the window cannot answer must not allocate anything: no page was
+    // filled and no page was copied for either process (`P2`, `P3`).
+    let (shared, copied, filled) = cow_stats();
+    if shared != 0 || copied != 0 {
+        crate::panic::panic_now("a fault the window cannot answer shared or copied a page");
+    }
+    // Their own stack pages are the only fills: each program called `say` once
+    // before the fault.
+    if filled != 2 {
+        crate::panic::panic_now("a fault the window cannot answer filled a page it should not have");
+    }
+
+    let free_after = frame::stats().1;
+    if free_after != free_before {
+        crate::panic::panic_now("the faulting programs leaked frames");
+    }
+
+    console::println("[ofs-kernel] cow self test passed");
+}
+
+/// How many pages the last cow test shared, copied and filled.
+pub fn cow_stats() -> (u64, u64, u64) {
+    // SAFETY: single-threaded, and the counts are only read after the test.
+    unsafe { (COW_SHARED, COW_COPIED, COW_FILLED) }
 }
 
 /// The self test for threads (`specs/threads.md` §5).

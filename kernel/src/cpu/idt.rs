@@ -652,6 +652,13 @@ pub extern "C" fn ofs_exception_dispatch(frame: *mut InterruptFrame) -> u64 {
     // fault with CPL 0 falls through to the panic below, because in ring 0 it is
     // a kernel bug and continuing after one is worse than stopping.
     if f.cs & 3 == 3 {
+        // A page fault is the one fault the kernel may be able to answer: a
+        // promised page becomes present, a shared page becomes private, and the
+        // instruction that faulted runs again (`specs/cow.md` §3.3). Everything
+        // the window cannot answer ends the process as any other fault does.
+        if f.vector == 14 && crate::sched::serve_page_fault(f.error, read_cr2()) {
+            return here;
+        }
         user_fault(f);
     }
 

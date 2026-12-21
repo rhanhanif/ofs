@@ -32,6 +32,7 @@ document changes first.
 | [`pipe.md`](pipe.md) | Anonymous pipes: the ring, the end counts, blocking and end of file | draft |
 | [`shell.md`](shell.md) | The shell's line, its four commands, and `proc_list` | draft |
 | [`threads.md`](threads.md) | Threads: one process, several contexts, one address space | draft |
+| [`cow.md`](cow.md) | Four-KiB pages, demand fill, pages shared until one side writes | draft |
 | [`higher-half.md`](higher-half.md) | Kernel at `0xFFFF_FFFF_8000_0000`, no identity map | draft |
 | [`syscall-ofs.md`](syscall-ofs.md) | Native syscall numbering and conventions | draft |
 | [`linux-abi.md`](linux-abi.md) | Linux syscall coverage, personality rules, vDSO | draft |

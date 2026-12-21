@@ -201,8 +201,9 @@ check_kernel() {
 
     # --- fork, wait, and blocking inside a syscall -------------------------
     # specs/process-lifecycle.md §6 maps each marker to the requirement it proves.
-    # L2/L3/L5: the child's three window frames are copies, not the parent's.
+    # L2/L3/L5: the child's window pages are the parent's, shared until written.
     check_marker "$log" "[ofs-kernel] sched: pid 5 forked: pid 6 in slot 1, code " || fail=1
+    check_marker "$log" "[ofs-kernel] sched: pid 6 shares 3 frame(s) with pid 5" || fail=1
     # L4/L6: the child sees what the parent wrote before the fork, and its own
     # write afterwards does not reach the parent.
     check_marker "$log" "[ofs-user pid 6] child says the copy is a copy" || fail=1
@@ -216,6 +217,70 @@ check_kernel() {
     check_marker "$log" "[ofs-kernel] sched: 1 fork(s), 1 block(s)" || fail=1
     check_marker "$log" "[ofs-kernel] sched: fork and wait self test passed" || fail=1
 
+    # --- pages shared until written: copy-on-write and demand fill ---------
+    # specs/cow.md §5 maps each marker to the requirement it proves.
+    # C1/C3: the child read the frame the parent wrote, before either wrote to it.
+    check_marker "$log" "[ofs-user pid 28] cow: the child read the page its parent wrote" || fail=1
+    # C4: the child's write made a private copy -- the log line says which page,
+    # for which process, and where the copy landed.
+    check_marker "$log" "[ofs-kernel] sched: cow: page 0x0000000000601000 copied for pid 28" || fail=1
+    # C4 again, from the other side: the parent's write did not reach the child,
+    # and the child's did not reach the parent.
+    check_marker "$log" "[ofs-user pid 28] cow: the parent's write after the child's did not reach the child" || fail=1
+    check_marker "$log" "[ofs-user pid 27] cow: the child's write did not reach the parent" || fail=1
+    # D1/D2/D3: the parent's stack page was a promise that a write filled, the
+    # fork shared it, and the child found the value in it.
+    check_marker "$log" "[ofs-kernel] sched: cow: page 0x00000000009fe000 filled for pid 27" || fail=1
+    check_marker "$log" "[ofs-user pid 27] cow: the child's stack came back with the value it left there" || fail=1
+    # P4/D2: the child's 12 KiB probe is a stack page neither side touched with an
+    # instruction -- the kernel filled it because a syscall was handed it. A kernel
+    # that trusted the tables alone would have answered EFAULT, and the run would
+    # have died at the promise check instead of reaching this line.
+    check_marker "$log" "[ofs-kernel] sched: cow: page 0x00000000009fd000 filled for pid 28" || fail=1
+    # C2/D5: the counts, read out of the line by name, and exact: three pages
+    # shared, the one page each side wrote copied, and the three pages the program
+    # touched filled. An extra count is a page that arrived without a reason.
+    counters=$(grep -oE 'sched: [0-9]+ frame[(]s[)] shared, [0-9]+ copied, [0-9]+ filled' "$log" | head -1)
+    if [[ "$counters" =~ ([0-9]+)\ frame\(s\)\ shared,\ ([0-9]+)\ copied,\ ([0-9]+)\ filled ]]; then
+        shared=${BASH_REMATCH[1]}
+        copied=${BASH_REMATCH[2]}
+        filled=${BASH_REMATCH[3]}
+        if [[ "$shared" -eq 3 && "$copied" -eq 2 && "$filled" -eq 3 ]]; then
+            echo "  ok   $shared frame(s) shared, $copied copied, $filled filled"
+        else
+            echo "  FAIL $shared shared, $copied copied, $filled filled"
+            fail=1
+        fi
+    else
+        echo "  FAIL no cow counters line of the expected form"
+        fail=1
+    fi
+    # C2: a fork takes tables and nothing else. Three for the space, one per slot
+    # that has pages: this program has pages in three of them.
+    fork_frames=$(grep -oE 'sched: fork took [0-9]+ frame[(]s[)]' "$log" | head -1)
+    if [[ "$fork_frames" =~ ([0-9]+)\ frame ]]; then
+        if [[ "${BASH_REMATCH[1]}" -ge 3 && "${BASH_REMATCH[1]}" -le 6 ]]; then
+            echo "  ok   the fork took ${BASH_REMATCH[1]} frames, all tables"
+        else
+            echo "  FAIL the fork took ${BASH_REMATCH[1]} frames"
+            fail=1
+        fi
+    else
+        echo "  FAIL no fork frame count in the log"
+        fail=1
+    fi
+    # P2/P3: a page inside a slot that no segment covers, and an address outside
+    # every slot, both end the process, and the kernel says which address it died
+    # on. The two lines each program prints after its fault must never appear: a
+    # kernel that answered either fault would let them run on.
+    check_marker "$log" "[ofs-user pid 29] pagefault: reading a page no segment covers" || fail=1
+    check_marker "$log" "address 0x00000000007f0000" || fail=1
+    check_marker "$log" "[ofs-user pid 30] pagefault: reading an address outside the window" || fail=1
+    check_marker "$log" "address 0x0000000000c00000" || fail=1
+    check_absent "$log" "pagefault: a page no segment covers was mapped" || fail=1
+    check_absent "$log" "pagefault: an address outside the window was served" || fail=1
+    check_marker "$log" "[ofs-kernel] cow self test passed" || fail=1
+
     # --- exec: replacing a process's image ---------------------------------
     # specs/exec.md §5 maps each marker to the requirement it proves.
     # E1/E4: the child became a different image in a different address space.
@@ -223,6 +288,17 @@ check_kernel() {
     # E8/E9/E14: the argument block is on the new stack with what the parent passed.
     check_marker "$log" "[ofs-kernel] sched: pid 8 exec: stack 0x" || fail=1
     check_marker "$log" ", argc 4, envc 1" || fail=1
+    # D5 (`specs/cow.md`): the argument block lands in a promised stack page, so
+    # `exec` fills one. The child touches the same page before it execs and again
+    # after, so the page must arrive twice: once because a fault asked for it and
+    # once because the kernel wrote the new image's arguments into it.
+    arg_fills=$(grep -c "sched: cow: page 0x00000000009ff000 filled for pid 8" "$log")
+    if [[ "$arg_fills" -eq 2 ]]; then
+        echo "  ok   exec filled the argument block page and said so"
+    else
+        echo "  FAIL the argument block page was filled ${arg_fills} time(s), not 2"
+        fail=1
+    fi
     # E7/E14: the new image's own view of the call.
     check_marker "$log" "[ofs-user pid 8] exec was given the arguments" || fail=1
     # E4: the address the previous image wrote is zero in the new one.

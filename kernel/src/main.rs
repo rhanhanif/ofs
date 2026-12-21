@@ -628,6 +628,12 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     // before it.
     sched::thread_self_test();
 
+    // --- 8h. the pages two processes share until one writes ---------------
+    // Last of the process tests, for the same reason the thread test is: every
+    // test above names its processes by pid in the boot markers, and a test that
+    // creates processes in the middle of the list renumbers them all.
+    sched::cow_self_test();
+
     // --- 9. the screen really has text on it ------------------------------
     let ink = console::self_test();
     console::print("[ofs-kernel] console self test: ");

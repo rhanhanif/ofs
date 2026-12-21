@@ -11,8 +11,9 @@ process can stop running without ending: it can give up the CPU and be resumed
 later, inside the same syscall.
 
 Out of scope: threads, priorities, signals, resource limits, file descriptors,
-copy-on-write, and waiting for anything other than a child process. Replacing a
-process's image is [`exec.md`](exec.md).
+and waiting for anything other than a child process. Replacing a process's image
+is [`exec.md`](exec.md), and what a fork does to the *frames* — sharing them until
+one side writes — is [`cow.md`](cow.md).
 
 ## 2. Why this exists
 
@@ -57,12 +58,15 @@ when the kernel created it.
 L1. `proc_fork` MUST return the child's pid in the parent and `0` in the child,
 and those MUST be the only observable difference at the point of return.
 
-L2. The child's user window MUST be a copy of the parent's: every byte the parent
-could read at a window address MUST be readable by the child at the same address,
-with the same permissions.
+L2. The child's user window MUST hold what the parent's held: every byte the
+parent could read at a window address MUST be readable by the child at the same
+address, with the same permissions. The two windows MAY be the same frames, mapped
+read-only in both (`cow.md` C1).
 
-L3. No physical frame in the child's window MAY be a frame in the parent's window.
-A fork that shares a page is a fork that is wrong exactly until the first write.
+L3. No page of the child's window MAY be writable by both processes, and no write
+either side makes MAY be visible to the other. A page both may write is a page the
+fork failed to separate; the separation happens on the first write, by copying it
+(`cow.md` C3, C4).
 
 L4. The child's user registers and flags at its first instruction MUST equal the
 parent's at the instruction after the `syscall`, except `%rax`. In particular its
@@ -175,7 +179,9 @@ kernel's `fork_self_test` panic prints it:
 
 | Marker | Proves |
 |---|---|
-| `sched: pid N forked: pid N in slot …, code 0x… -> 0x…, data …, stack …` | L2, L3, L5 |
+| `sched: pid N forked: pid N in slot …, code N page(s), data N page(s), stack N page(s)` | L2, L5 |
+| `sched: pid N shares N frame(s) with pid N` | L2, L3 (`cow.md` C1) |
+| `sched: cow: page 0x… copied for pid N` | L3, L6 (`cow.md` C4) |
 | `[ofs-user pid N] child says the copy is a copy` | L2, L4, L6, L17 |
 | `sched: pid N blocked in proc_wait for pid N` | L10 |
 | `sched: pid N is collectable by pid N` | L11, L12 |
@@ -184,10 +190,11 @@ kernel's `fork_self_test` panic prints it:
 | `sched: pid N exited with status 66` | L5, L8, L9, §5 |
 | `sched: fork and wait self test passed` | all of the above together |
 
-The kernel side asserts what a program cannot: the child's three window frames are
-distinct from the parent's (`L3`), the parent blocked at least once (`L10`), both
-processes reported one non-faulting outcome (`L1`), and the frame count is back to
-where it was before the fork (`L7`, `L11`, `scheduler.md` S19).
+The kernel side asserts what a program cannot: every frame in the child's window is
+also the parent's and marked read-only in both (`L3`), the fork took no frame but
+the new space's tables (`L2`, `cow.md` C2), the parent blocked at least once
+(`L10`), both processes reported one non-faulting outcome (`L1`), and the frame
+count is back to where it was before the fork (`L7`, `L11`, `scheduler.md` S19).
 
 ### 6.1 How each was verified
 
@@ -197,7 +204,7 @@ the break in place; the "seen" column is the actual result, not the intended one
 
 | Broken on purpose | Seen |
 |---|---|
-| `clone_space` maps the parent's frames instead of copying them | `PANIC: fork mapped the parent's frame into the child` — the kernel-side `L3` assertion. Sharing is not representable in `AddressSpace`, so the guard is what catches it | 
+| `clone_space` copies the parent's private pages instead of sharing them | `PANIC: fork took a frame that is not a page table` — the fork's own `L3` assertion, since a copied page is a frame the fork did not have before |
 | the child is entered as a kernel continuation (`Resume::Kernel`) instead of its frame | `exception 14 (page fault) error 0x10 rip 0x0` in ring 0, then `PANIC: unhandled cpu exception`; exit 63 |
 | `proc_wait` returns `-EAGAIN` instead of blocking | `sched: 1 fork(s), 0 block(s)`; the parent exits `0x52` (`STATUS_WAIT_PID`) and the test panics on the failed check |
 | a zombie is freed at once instead of retained (`parent == 0` branch widened to `true`) | the parent's wait sees no such child, exits `0x52`, and `sched: pid N is collectable` never appears |
@@ -213,9 +220,12 @@ stack is.
 
 ## 7. Deliberate limitations
 
-- No copy-on-write. A fork copies the whole window, so the cost is 6 MiB per
-  fork instead of a page-table copy. COW is P1 work of its own and needs a fault
-  handler that can tell a COW fault from a bad pointer.
+- A fork is cheap but not free: it takes the new space's three tables and one
+  page table per slot that has pages, and nothing else (`cow.md` C2). The pages
+  themselves are shared until one side writes.
+- What the child sees of the *frames* is decided per page and per write, not per
+  range: there is no `mprotect`, no `mmap`, and no way for a program to ask for a
+  page to be shared or private (see `cow.md` §6).
 - No `exec` here, so a forked child runs the same image as its parent until it
   calls `proc_exec` ([`exec.md`](exec.md)).
 - One child at a time can be waited for by pid; there is no `wait4` with options

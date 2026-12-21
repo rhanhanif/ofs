@@ -32,6 +32,15 @@ SECTIONS
         *(.data*)
     }
 
+    /* The `.bss` starts a page above `.data`, at a fixed address, for two reasons.
+     * A program's writable memory is what its segments declare, and nothing else:
+     * a page that no segment covers is not mapped, so an address the program has
+     * not declared is a fault rather than a page of zeroes that hides the bug.
+     * And the fixed address is what lets two images agree on one number -- exec's
+     * marker lives in the first word of `.bss`, so both the program and the image
+     * it becomes find it at the same place. */
+    . = 0x601000;
+
     .bss (NOLOAD) : {
         *(.bss*)
         *(COMMON)

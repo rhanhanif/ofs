@@ -7,10 +7,10 @@
 ;
 ; Layout comes from user/linker.ld: code at 0x400000, data at 0x600000.
 ;
-; The marker lives at MARKER_ADDRESS, far above anything this image's .data uses and
-; still inside the data page, so the parent and the child image cannot disagree
-; about where to look: the address is written in both files, not derived from a
-; linker symbol either image could lay out differently.
+; The marker lives at MARKER_ADDRESS, the first word of `.bss` (which
+; user/linker.ld places at a fixed address), so the parent and the child image
+; cannot disagree about where to look: the address is written in both files, not
+; derived from a linker symbol either image could lay out differently.
 
 BITS 64
 default rel
@@ -24,7 +24,7 @@ default rel
 %define SYS_PIPE        0x0204
 %define SYS_LOG_WRITE   0x0900
 
-%define MARKER_ADDRESS  0x60F000
+%define MARKER_ADDRESS  0x601000
 %define MARKER          0x600DF00D
 %define HAND_ME_DOWN    0xDEADBEEF      ; left in %r12 across the exec
 %define CHILD_STATUS    0x42
@@ -211,6 +211,11 @@ parent_message_len equ $ - parent_message
 survivor:   db 'k'
 
 section .bss
+; The word at MARKER_ADDRESS. Both this image and the one it becomes reserve it,
+; because after the exec the child must find it zero: a marker that survived would
+; mean the new image is standing in the old one's frames (`specs/exec.md` E5).
+marker_slot:
+    resq 1
 pipe_pair:  resq 2
 status:
     resd 1

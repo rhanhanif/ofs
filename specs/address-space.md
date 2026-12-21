@@ -13,12 +13,13 @@ things live.
 
 ## 2. Layout
 
-All addresses are virtual, canonical x86_64. Page sizes are given in the table;
-the current implementation uses 2 MiB pages exclusively.
+All addresses are virtual, canonical x86_64. Page sizes are given in the table.
+The kernel's own mappings are 2 MiB pages; a process's window is 4 KiB pages
+([`cow.md`](cow.md) §3.1), because that is where a program's footprint is decided.
 
 | Range | Size | Contents | Page size |
 |---|---|---|---|
-| `0x0000_0000_0000_0000` – `0x0000_7FFF_FFFF_FFFF` | 128 TiB | user space (per process) | 2 MiB, today |
+| `0x0000_0000_0000_0000` – `0x0000_7FFF_FFFF_FFFF` | 128 TiB | user space (per process) | 4 KiB in the window, 2 MiB for everything else |
 | `0xFFFF_8000_0000_0000` – `0xFFFF_8000_0000_0000 + phys_top` | up to 64 GiB | direct map (HHDM) of physical memory | 2 MiB |
 | `0xFFFF_FFFF_8000_0000` – `_kernel_end` | < 2 GiB | kernel text and data, linked here | 2 MiB |
 
@@ -66,7 +67,7 @@ kernel keeps no low mapping to share.
 | `AS/4.3` | `IA32_EFER.NXE` MUST be enabled before any table using the `NX` bit is loaded. |
 | `AS/4.4` | Every table MUST be zeroed before use; stale entries are a security bug, not a style bug. |
 | `AS/4.5` | A mapping whose physical range is not described by the boot memory map MUST NOT be created implicitly by a helper. MMIO is mapped explicitly, by the driver that owns it. |
-| `AS/4.6` | The kernel's own tables use static pools (`mem::paging`), which caps the kernel's tables at 96 × 1 GiB of 2 MiB mappings. A process's tables come from the frame allocator and are reached through the direct map (`mem::address_space`); the layout in §2 does not change. The pools are statics in the image, so an entry that names one holds its *physical* address, computed with `kernel_to_phys`. |
+| `AS/4.6` | The kernel's own tables use static pools (`mem::paging`), which caps the kernel's tables at 96 × 1 GiB of 2 MiB mappings. A process's tables come from the frame allocator and are reached through the direct map (`mem::address_space`); the layout in §2 does not change. The pools are statics in the image, so an entry that names one holds its *physical* address, computed with `kernel_to_phys`. The window's three slots each get a page table of 512 four-KiB entries, allocated on first use, so a slot that is only promised costs no table at all (`cow.md` §3.1). |
 | `AS/4.7` | Switching `CR3` MUST happen at an instruction whose code, stack and data operands are all mapped in the new tables. |
 | `AS/4.8` | A physical address is not a pointer. Every page-table address reached outside the kernel image MUST go through `phys_to_virt`; with one space per process, `%cr3` and every entry below it are physical, and the direct map is the only way to read them. |
 | `AS/4.9` | A process's space MUST contain every kernel top-level entry, verbatim, and MUST supply its own low half (a private page-directory-pointer table and page directory). The kernel has no low mapping to share, so nothing below `HHDM_BASE` is inherited. |

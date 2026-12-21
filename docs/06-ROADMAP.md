@@ -66,13 +66,14 @@ PS/2, serial and framebuffer console.
 | PS/2 keyboard: 8042, both scancode sets, 64-byte ring | done |
 | `tty_read`/`tty_write`: blocking input, waking a reader, ring-3 shell | done |
 | SMP: AP trampoline, per-CPU data | not started |
-| Demand paging, VMA tree | not started |
+| Demand paging: 4 KiB window pages, promised stack, copy-on-write `fork` | done |
+| VMA tree, `mmap`/`munmap`, file-backed pages, swap | not started |
 | ELF64 loader, per-process user window, `iretq` into ring 3 | done |
 | `syscall`/`sysretq` path, `proc_exit`/`proc_getpid`/`log_write` | done |
 | Ring 3 fault termination without a kernel panic | done |
 | Preemptive round-robin, one address space + kernel stack per process | done |
 | Kernel in the top 2 GiB, boot stub relocation, no identity map | done |
-| `fork` (eager copy), `wait`, zombie retention, blocking inside a syscall | done |
+| `fork` (shared pages, copy on write), `wait`, zombie retention, blocking in a syscall | done |
 | `exec`: new address space, Linux argument block, pid and slot preserved | done |
 | ramfs: flat namespace, 8 handles per process, `file_*`, `exec` through it | done |
 | `pipe`: 1024-byte ring, end counts, blocking read/write, end of file, `-EPIPE` | done |

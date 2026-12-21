@@ -433,7 +433,7 @@ fn walk_user_pages(start: u64, end: u64, require_writable: bool) -> bool {
     // `%cr3` holds a physical address; a pointer needs the direct map. With the
     // kernel's own tables both numbers were the same, which hid the difference.
     let pml4 = table_at(current_pml4());
-    let mut addr = align_down(start, HUGE_PAGE_SIZE);
+    let mut addr = page_base(start);
     while addr < end {
         let pml4_index = ((addr >> 39) & 0x1FF) as usize;
         let pdpt_index = ((addr >> 30) & 0x1FF) as usize;
@@ -453,13 +453,20 @@ fn walk_user_pages(start: u64, end: u64, require_writable: bool) -> bool {
                 } else {
                     let pd = table_at(pdpte);
                     let pde = *table_entry(pd, pd_index);
-                    let leaf = PRESENT | USER | HUGE;
-                    if pde & leaf != leaf {
+                    if pde & (PRESENT | USER) != (PRESENT | USER) {
                         false
-                    } else if require_writable {
-                        pde & WRITABLE != 0
+                    } else if pde & HUGE != 0 {
+                        // A huge leaf, which is how the kernel maps itself and the
+                        // direct map; no user window has one any more.
+                        leaf_matches(pde, require_writable)
                     } else {
-                        true
+                        let pt = table_at(pde);
+                        let pte = *table_entry(pt, pt_index(addr));
+                        if pte & (PRESENT | USER) != (PRESENT | USER) {
+                            false
+                        } else {
+                            leaf_matches(pte, require_writable)
+                        }
                     }
                 }
             }
@@ -468,9 +475,14 @@ fn walk_user_pages(start: u64, end: u64, require_writable: bool) -> bool {
         if !mapped {
             return false;
         }
-        addr += HUGE_PAGE_SIZE;
+        addr += PAGE_SIZE;
     }
     true
+}
+
+/// Whether a leaf entry is usable, and writable when the caller needs that.
+fn leaf_matches(leaf: u64, require_writable: bool) -> bool {
+    !require_writable || leaf & WRITABLE != 0
 }
 
 /// Empties the TLB.
@@ -505,8 +517,13 @@ fn flush_tlb() {
 /// Flags an entry may carry, as the caller spells them.
 pub const ENTRY_WRITABLE: u64 = WRITABLE;
 pub const ENTRY_USER: u64 = USER;
+/// No-execute: what every page that is not code carries.
+pub const ENTRY_NX: u64 = NX;
 /// Present, writable and user: what a pointer to a child table carries.
 pub const ENTRY_TABLE: u64 = PRESENT | WRITABLE | USER;
+
+/// One 4 KiB page.
+pub const PAGE_SIZE: u64 = 4096;
 
 /// Physical address of the kernel's own top-level table.
 ///
@@ -534,14 +551,33 @@ pub fn table_set(table: u64, index: usize, value: u64) {
     unsafe { core::ptr::write_volatile((phys_to_virt(table) as *mut u64).add(index), value) }
 }
 
-/// Builds a 2 MiB leaf entry for the physical page `phys`.
-pub fn huge_entry(phys: u64, flags: u64) -> u64 {
-    (phys & HUGE_ADDR_MASK) | flags | PRESENT | HUGE
+/// Builds a 4 KiB leaf entry for the physical page `phys`.
+pub fn page_entry(phys: u64, flags: u64) -> u64 {
+    (phys & ADDR_MASK) | flags | PRESENT
+}
+
+/// The physical address an entry points at.
+pub const fn entry_addr(entry: u64) -> u64 {
+    entry & ADDR_MASK
 }
 
 /// Index into the page directory of the 2 MiB page containing `virt`.
 pub const fn pd_index(virt: u64) -> usize {
     ((virt >> 21) & 0x1FF) as usize
+}
+
+/// Index into a page table of the 4 KiB page containing `virt`.
+pub const fn pt_index(virt: u64) -> usize {
+    ((virt >> 12) & 0x1FF) as usize
+}
+
+/// Base address of the 4 KiB page containing `address`.
+///
+/// A page is the unit the window is made of (`specs/cow.md` §3.1); a frame is the
+/// physical thing a page maps, which is why the allocator's functions say frame
+/// and the address helpers say page.
+pub const fn page_base(address: u64) -> u64 {
+    address & !(PAGE_SIZE - 1)
 }
 
 /// Loads `cr3`, which switches address space and flushes the TLB.
@@ -552,6 +588,15 @@ pub unsafe fn load_cr3(cr3: u64) {
     asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
 }
 
+/// Flushes the TLB for the address space that is loaded.
+///
+/// Called after a mapping is written into the space that is running, which is the
+/// case for every fill and every copy: the CPU may have cached the not-present
+/// translation that the write just replaced.
+pub fn flush_tlb_current() {
+    flush_tlb();
+}
+
 /// Physical address of the table the CPU is currently using.
 pub fn current_pml4() -> u64 {
     let cr3: u64;
@@ -560,8 +605,12 @@ pub fn current_pml4() -> u64 {
     cr3 & ADDR_MASK
 }
 
-/// Base address of the 2 MiB page containing `address`.
-pub const fn page_base(address: u64) -> u64 {
+/// Base address of the 2 MiB slot containing `address`.
+///
+/// The window is three slots, and the microarchitecture's own name for a 2 MiB
+/// mapping is a huge page; this kernel calls it a slot wherever an address is
+/// involved, because it is also the unit of permissions in the loader.
+pub const fn slot_base(address: u64) -> u64 {
     address & !(HUGE_PAGE_SIZE - 1)
 }
 

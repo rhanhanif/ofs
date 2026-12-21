@@ -862,6 +862,70 @@ to reject, and three string literals compared with `streq` were not
 NUL-terminated. Both were found by breaking the thing the check asserted and
 watching the check pass anyway.
 
+#### 2.2.8 Pages, promises, and the write that separates two processes
+
+[`specs/cow.md`](../specs/cow.md) is the contract. Three changes arrive together
+because they are one mechanism: the window's slots become page tables of 512
+four-KiB pages, the stack starts as a *promise* rather than a mapping, and `fork`
+stops copying and starts sharing.
+
+**Why the page size is the whole argument.** With one 2 MiB mapping per slot, a
+promise would be filled by the first stack push and the machine would learn
+nothing: a program always touches its stack. At 4 KiB, the pages a program costs
+are the pages it touched — a 3 KiB program is three pages instead of 6 MiB per
+process. The price is one more level of table, and a fault for every page that
+arrives.
+
+**A page is a state, and the state is what the fault handler reads.** `Absent`,
+`Promise { writable, executable }`, `Private { … }`, `Shared { … }`. The
+interesting field is the one `Shared` keeps: it records the permissions a *private*
+copy would have. A shared code page therefore keeps `writable: false`, so a write
+to it is a permission violation that ends the process rather than a copy — the
+shared bit says who owns the frame, and the recorded bit says what the segment
+allowed. Without that, a fork would quietly make every code page writable.
+
+**Frames are counted, not owned.** A byte per frame, two mebibytes of static for
+8 GiB, the same bet the allocator's bitmap makes. Every frame starts at one;
+`free` refuses a frame whose count is not one, so a shared frame cannot go back
+through the wrong door; `release` decrements and only the last owner frees.
+`clone_space` shares the parent's pages, retains each, and makes the parent's entry
+read-only in the same pass — the parent is left holding a read-only page that the
+TLB may still believe is writable, which is why the fork re-activates the parent's
+space before returning to it.
+
+**The kernel has to fill promises too.** A syscall receives pointers, and a program
+is entitled to hand it a stack page it has never written; the kernel reads it
+through the direct map, where a not-present page is a panic at CPL 0 and not a
+fault. So every user range the kernel touches goes through `touch_user_range`,
+which fills promises, and makes a shared page private *before* writing it, for the
+same reason the fault path does: the program asked for the write, and the kernel
+may not write a frame another space can see. The test's own clock is that page —
+one side signals with a byte read out of a page no instruction ever touched, and
+the other side's byte arrives on one. `exec` is the third such path: it writes the
+argument block into pages the new image has never touched, and it files those
+fills under the same counter and the same log line, so every page a process was
+given has a line behind it.
+
+**What the handler must refuse is as important as what it serves.** A page inside
+a slot that no segment covers is `Absent`, and a page outside every slot is not
+this process's memory at all; both end the process and log the address. Two
+programs exist only to fault that way, because a process that is killed cannot
+report on its own behalf: each prints a line, and the line it would print if it
+survived must never appear.
+
+Four of the first attempts at proving this changed nothing, and each was fixed
+rather than recorded as a pass:
+
+- A break that answered a fault outside the window by pointing at slot 0 page 0
+  still killed the process — that page holds code, so the fault was never served.
+  The program had to be written before the requirement could be observed.
+- A break that filled an absent page and *still* returned "not served" answered
+  the same way as before. The break has to answer, not just fill.
+- The fill count was asserted as "at least two", so an extra count was invisible.
+  It is now an exact number of pages the program can name.
+- A break that removed one report line left the other path printing the same
+  words, so the marker still matched. Both paths now go through one reporter.
+
 ### 2.3 Scheduler
 
 What ships in P1 is above: round-robin, one CPU, no priorities. What P2 adds:

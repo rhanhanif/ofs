@@ -19,7 +19,7 @@ default rel
 ; The same address the parent image wrote its marker to. An absolute address, not a
 ; symbol: the two images have different symbols and must still agree on where to
 ; look.
-%define MARKER_ADDRESS  0x60F000
+%define MARKER_ADDRESS  0x601000
 
 %define STATUS_EXIT      0x42
 %define STATUS_ARGC      0x71
@@ -243,9 +243,13 @@ message_pipe:
 message_pipe_len equ $ - message_pipe
 
 section .bss
+; The same word as exec.asm's, at the same fixed address: the parent wrote a marker
+; there, and this image must find zero. A zero proves the frames are new ones.
+marker_slot:
+    resq 1
+; Touched on purpose: an image with no writable segment gets no data page at all,
+; and then even this slot is not a zero, it is an unmapped page that faults.
 byte_slot:  resb 1
-; Touched on purpose: an image with no writable segment gets no data page, and then
-; the marker address below is not a zero, it is an unmapped page that faults.
 pid_slot:
     resq 1
 

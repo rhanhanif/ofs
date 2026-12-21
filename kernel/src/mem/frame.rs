@@ -29,6 +29,39 @@ const _: () = assert!(HUGE_FRAMES % 64 == 0);
 /// One bit per frame, 1 = in use. Starts fully allocated so that only ranges the
 /// memory map explicitly calls usable ever become free.
 static mut BITMAP: [u64; WORDS] = [u64::MAX; WORDS];
+
+/// One reference count per 4 KiB frame, indexed by `phys / 4 KiB`.
+///
+/// A count belongs to the frame, not to an address space: a fork shares pages
+/// between two spaces, and only the last space to drop one may return it
+/// (`specs/cow.md` C5). Every frame the allocator hands out starts at one, and
+/// `free` insists the frame it is given has exactly one owner, so a shared frame
+/// cannot be returned through the wrong door.
+///
+/// Two mebibytes of static storage tracks 8 GiB of RAM, which is the same bet the
+/// bitmap beside it makes. Eight slots of table make 255 unreachable, and a wider
+/// count is what a second CPU would want rather than what this one needs.
+static mut REFS: [u8; PAGE_COUNT] = [0; PAGE_COUNT];
+
+fn refs_ptr() -> *mut u8 {
+    // SAFETY: address of a plain static array.
+    (&raw mut REFS) as *mut u8
+}
+
+/// The bitmap index of `phys`, checking both alignment and range.
+fn checked_index(phys: u64) -> usize {
+    let index = (phys / PAGE_SIZE) as usize;
+    if phys % PAGE_SIZE != 0 || index >= PAGE_COUNT {
+        crate::panic::panic_now("a frame address is not a frame");
+    }
+    index
+}
+
+/// The reference count of the frame at `phys`, zero when it is not allocated.
+fn refs_at(phys: u64) -> u8 {
+    // SAFETY: `checked_index` bounds the index or does not return.
+    unsafe { *refs_ptr().add(checked_index(phys)) }
+}
 static mut TOTAL_PAGES: u64 = 0;
 static mut FREE_PAGES: u64 = 0;
 static mut ROVER: usize = 0;
@@ -123,6 +156,9 @@ pub fn alloc() -> Option<u64> {
             if ROVER >= WORDS {
                 ROVER = 0;
             }
+            // One owner: whoever took it. Sharing happens later and goes through
+            // `retain`, so zero here would be a frame nobody could free.
+            *refs_ptr().add(word_index * 64 + bit) = 1;
             return Some(((word_index * 64 + bit) * PAGE_SIZE as usize) as u64);
         }
     }
@@ -160,7 +196,14 @@ pub fn alloc_huge() -> Option<u64> {
                     *bitmap.add(word_index + offset) = u64::MAX;
                 }
                 FREE_PAGES -= HUGE_FRAMES;
-                return Some(((word_index * 64) as u64) * PAGE_SIZE);
+                let phys = ((word_index * 64) as u64) * PAGE_SIZE;
+                // One owner per frame, as every allocation leaves it. A huge run
+                // is never shared, so these counts are only ever cleared by the
+                // `free_huge` that returns the whole run.
+                for page in 0..HUGE_FRAMES as usize {
+                    *refs_ptr().add((phys / PAGE_SIZE) as usize + page) = 1;
+                }
+                return Some(phys);
             }
             word_index += HUGE_WORDS;
         }
@@ -169,9 +212,21 @@ pub fn alloc_huge() -> Option<u64> {
 }
 
 /// Returns a 2 MiB run allocated by `alloc_huge`.
+///
+/// Every frame in the run must still have exactly one owner. A 2 MiB run is never
+/// shared — the window's sharing is per 4 KiB page — so a count that is not one here
+/// is a leak or a double free, not a reference (`specs/cow.md` C5).
 pub fn free_huge(phys: u64) {
     if phys % HUGE_PAGE_SIZE != 0 {
         crate::panic::panic_now("freeing a huge page that is not 2 MiB aligned");
+    }
+    let first = (phys / PAGE_SIZE) as usize;
+    for page in 0..HUGE_FRAMES as usize {
+        // SAFETY: the run was allocated from the bitmap, so every index in it is
+        // a valid page index.
+        if unsafe { *refs_ptr().add(first + page) } != 1 {
+            crate::panic::panic_now("freeing a huge page that is still referenced");
+        }
     }
     let word_index = (phys / PAGE_SIZE / 64) as usize;
     if word_index + HUGE_WORDS > WORDS {
@@ -188,9 +243,61 @@ pub fn free_huge(phys: u64) {
         for offset in 0..HUGE_WORDS {
             *bitmap.add(word_index + offset) = 0;
         }
+        for page in 0..HUGE_FRAMES as usize {
+            *refs_ptr().add(first + page) = 0;
+        }
         FREE_PAGES += HUGE_FRAMES;
         ROVER = word_index / 64;
     }
+}
+
+/// Takes a second reference to a frame that is already allocated.
+///
+/// Called by `fork` for every page two spaces map: the frame now has two names and
+/// neither may free it (`specs/cow.md` C1, C5).
+pub fn retain(phys: u64) {
+    let index = checked_index(phys);
+    // SAFETY: `index` is in range by `checked_index`.
+    unsafe {
+        let refs = refs_ptr().add(index);
+        if *refs == 0 {
+            crate::panic::panic_now("retaining a frame that is not allocated");
+        }
+        if *refs == u8::MAX {
+            crate::panic::panic_now("more references to a frame than the count can hold");
+        }
+        *refs += 1;
+    }
+}
+
+/// Drops one reference to a frame, freeing it when it was the last.
+///
+/// Returns `true` when the frame went back to the allocator, which is the only
+/// fact a caller can act on and the one the self test counts.
+pub fn release(phys: u64) -> bool {
+    let index = checked_index(phys);
+    // SAFETY: `index` is in range by `checked_index`.
+    unsafe {
+        let refs = refs_ptr().add(index);
+        match *refs {
+            0 => crate::panic::panic_now("releasing a frame that is not allocated"),
+            // The last owner goes through `free`, which is where the bit is
+            // cleared and the double-free check lives. Decrementing to zero here
+            // would make `free` see a frame nobody owns.
+            1 => {}
+            _ => {
+                *refs -= 1;
+                return false;
+            }
+        }
+    }
+    free(phys);
+    true
+}
+
+/// How many owners the frame at `phys` has. Zero means it is not allocated.
+pub fn refs(phys: u64) -> u8 {
+    refs_at(phys)
 }
 
 /// Returns a frame to the allocator. Freeing a frame twice is a bug the kernel
@@ -203,10 +310,15 @@ pub fn free(phys: u64) {
     if is_free(index) {
         crate::panic::panic_now("double free of a physical frame");
     }
+    // SAFETY: `index` is in range, checked above.
+    if unsafe { *refs_ptr().add(index) } != 1 {
+        crate::panic::panic_now("freeing a frame another space still maps");
+    }
     // SAFETY: single-threaded bring-up.
     unsafe {
         let bitmap = bitmap();
         *bitmap.add(index / 64) &= !(1u64 << (index % 64));
+        *refs_ptr().add(index) = 0;
         FREE_PAGES += 1;
         // Restart the search from the word that now has a free bit.
         if index / 64 < ROVER {

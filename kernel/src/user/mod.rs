@@ -54,6 +54,16 @@ pub const THREADFAULT_IMAGE: &[u8] =
 /// run by the kernel's own test, not reached by name, the same as the shell and the
 /// pipe test.
 pub const THREAD_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/thread.elf"));
+/// The image that forks and finds out which pages two processes really share. Not
+/// in [`IMAGES`], for the same reason as the thread and pipe tests: the kernel's
+/// own test runs it.
+pub const COW_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cow.elf"));
+/// A program that reads a page inside a slot that no segment covers, and must die
+/// doing it. Also not in [`IMAGES`]: it is a fault, not something to run by name.
+pub const PAGEGAP_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pagegap.elf"));
+/// A program that reads an address outside every slot, and must die doing it.
+pub const PAGEOUTSIDE_IMAGE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/pageoutside.elf"));
 
 /// Most arguments or environment entries a program may pass to `proc_exec`, and
 /// the longest of each. Limits of the ABI, not of the kernel's buffer: the buffer

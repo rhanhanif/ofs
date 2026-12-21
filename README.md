@@ -323,6 +323,24 @@ the firmware loads itself. For a BIOS USB stick, write `build/bios/ofs-bios.img`
   entry outside the code window, a misaligned or out-of-window stack, an unreadable
   request — is refused before a slot is taken.
 
+- and memory is **handed out a page at a time, and shared until somebody writes**.
+  The window's three slots are page tables of 512 four-KiB pages now, and a
+  process's stack starts as a promise: nothing is mapped and nothing is allocated
+  until the first access, which faults, gets a frame, and resumes the instruction
+  that asked. The parent's 3 KiB program costs pages instead of six megabytes, and
+  `fork` stopped copying: the child is handed the parent's frames read-only and the
+  first write either side makes copies one page, in that process's space only. The
+  boot test is two processes disagreeing about one address: the child reads what the
+  parent wrote before the fork, its own write never reaches the parent, the parent's
+  write after it never reaches the child, and a stack page the parent filled before
+  the fork came back with the value in it. A page the kernel is handed by a syscall
+  is filled the same way — the test reads and writes a stack page no instruction had
+  ever touched, and a kernel that trusted the tables would have answered `-EFAULT`.
+  The other half is what a page-fault handler must *refuse*: a read past the last
+  segment and a read outside the window altogether each end the process at the
+  address it died on, and two programs exist to prove that the kernel invents a
+  page for neither.
+
 ![P1 boot slice console](docs/images/p1-console.png)
 
 If your OVMF images live elsewhere, point the test at them:
@@ -334,9 +352,10 @@ OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd make test
 
 ### Not there yet
 
-SMP, demand paging, priorities, and the UEFI secure-boot/Ed25519 path.
-Those are the next slices; threads are here, and they are the last slice that could
-be built while the scheduler still had one CPU to put them on. The shell runs its commands itself, and that is now the
+SMP, `mmap`, priorities, and the UEFI secure-boot/Ed25519 path.
+Those are the next slices; threads and demand paging are here, and SMP is the last
+thing the scheduler needs before it is a scheduler for a machine that has more than
+one CPU. The shell runs its commands itself, and that is now the
 end of the P1 acceptance line rather than a gap: there is no `PATH`, no running a
 program by name, no redirection and no pipeline, even though the kernel has a pipe
 that would carry one.

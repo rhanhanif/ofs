@@ -320,6 +320,12 @@ fn user_bytes(address: u64, length: u64) -> Result<&'static [u8], i64> {
     if end > user::LIMIT {
         return Err(EFAULT);
     }
+    // A promised page is not present yet, and the kernel is about to read it: the
+    // fill has to happen here, because a fault at CPL 0 is a panic and the program
+    // is entitled to the memory (`specs/cow.md` D2).
+    if !crate::sched::touch_user_range(address, end, false) {
+        return Err(EFAULT);
+    }
     if !crate::mem::paging::user_pages_present(address, end) {
         return Err(EFAULT);
     }
@@ -385,7 +391,13 @@ fn check_status_pointer(address: u64) -> Result<(), i64> {
     let Some(end) = address.checked_add(core::mem::size_of::<u32>() as u64) else {
         return Err(EFAULT);
     };
-    if end > user::LIMIT || !crate::mem::paging::user_pages_writable(address, end) {
+    // A shared page is read-only in this process's table, so the kernel has to
+    // make its own private copy before it can write the status into it
+    // (`specs/cow.md` C4). A promised page has to exist for the same reason.
+    if end > user::LIMIT || !crate::sched::touch_user_range(address, end, true) {
+        return Err(EFAULT);
+    }
+    if !crate::mem::paging::user_pages_writable(address, end) {
         return Err(EFAULT);
     }
     Ok(())
@@ -457,6 +469,12 @@ fn user_cstring(address: u64, out: &mut [u8]) -> Result<usize, i64> {
         }
         let page = crate::mem::paging::page_base(at);
         if page != validated {
+            // A promised page is filled here: the string may be sitting on a
+            // stack page the program has not written to yet, which is exactly
+            // where an argument string lives (`specs/cow.md` D2).
+            if !crate::sched::touch_user_range(page, page + 1, false) {
+                return Err(EFAULT);
+            }
             if !crate::mem::paging::user_pages_present(page, page + 1) {
                 return Err(EFAULT);
             }
@@ -651,6 +669,9 @@ fn user_bytes_mut(address: u64, length: u64) -> Result<&'static mut [u8], i64> {
         return Err(EFAULT);
     };
     if end > user::LIMIT {
+        return Err(EFAULT);
+    }
+    if !crate::sched::touch_user_range(address, end, true) {
         return Err(EFAULT);
     }
     if !crate::mem::paging::user_pages_writable(address, end) {

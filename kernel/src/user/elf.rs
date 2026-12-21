@@ -12,7 +12,7 @@
 //! loader that assumed there was would hand two processes the same memory.
 
 use crate::console;
-use crate::mem::address_space::AddressSpace;
+use crate::mem::address_space::{AddressSpace, WINDOW};
 use crate::mem::frame;
 use crate::mem::paging;
 use crate::user;
@@ -191,13 +191,14 @@ pub fn load(
         if vaddr < user::CODE_BASE || end > user::WINDOW_END {
             return Err(LoadError::SegmentOutsideWindow);
         }
-        // The whole segment must live in one page: splitting it would need finer
-        // page tables than the kernel has.
-        if paging::page_base(vaddr) != paging::page_base(end - 1) {
+        // The whole segment must live in one slot: a segment that straddled the
+        // code and data slots would be one image's bytes in two pages with different
+        // permissions (`specs/user-mode.md` U5).
+        if paging::slot_base(vaddr) != paging::slot_base(end - 1) {
             return Err(LoadError::SegmentOutsideWindow);
         }
-        // And that page must be one of the two the window defines.
-        let base = paging::page_base(vaddr);
+        // And that slot must be one of the two the window defines for images.
+        let base = paging::slot_base(vaddr);
         if base != user::CODE_BASE && base != user::DATA_BASE {
             return Err(LoadError::SegmentOutsideWindow);
         }
@@ -243,84 +244,99 @@ pub fn load(
     }
 
     // --- second pass: map and copy -----------------------------------------
-    let mut physical = [0u64; 2];
-    for (slot, (base, writable, executable)) in page_flags.iter().copied().enumerate() {
-        if base == 0 {
-            continue;
-        }
-        let Some(frame) = frame::alloc_huge() else {
-            // Nothing is freed here on purpose. Every frame allocated so far is
-            // already recorded in the address space, which frees the lot when the
-            // caller destroys it after this error. Freeing them twice, once here
-            // and once there, is a double free the allocator treats as a panic.
-            return Err(LoadError::OutOfMemory);
-        };
-        let virtual_address = paging::phys_to_virt(frame);
-
-        // SAFETY: the frame was just allocated and the direct map covers it, so
-        // writing its 2 MiB is writing memory nothing else owns.
-        //
-        // The fill is the *whole* page, and it is the only thing that happens
-        // here: a poisoned page is not quietly zeroed afterwards, because then the
-        // poison would prove nothing. Everything the image does not write is set
-        // to zero by the segment loop below, where `p_memsz - p_filesz` is named
-        // explicitly. If that loop forgot its tail, a poisoned page would leave
-        // 0xAA where the program's `.bss` should be, and the program says so.
-        unsafe {
-            let fill = if poison { 0xAA } else { 0 };
-            core::ptr::write_bytes(virtual_address as *mut u8, fill, frame::HUGE_PAGE_SIZE as usize);
-        }
-
-        space.map_window(slot, frame, writable, executable);
-        physical[slot] = frame;
-
-        console::print("[ofs-kernel] sched: pid ");
-        console::print_dec(pid);
-        console::print(": page ");
-        console::print_hex(base);
-        console::print(" -> ");
-        console::print_hex(frame);
-        console::print(" ");
-        console::print(if executable { "execute" } else { "write" });
-        console::println("");
-    }
-
+    //
+    // One 4 KiB frame per page the segment actually occupies. The pages past
+    // `memsz` are not mapped at all: a program that reads past the end of its
+    // `.bss` is reading memory it does not have, and a fault that says so is
+    // better than a page of zeroes that hides the bug (`specs/cow.md` §6).
     for index in 0..phnum {
         let header = phoff + index * phentsize;
         if u32_at(image, header + P_TYPE) != Some(PT_LOAD) {
             continue;
         }
+        let flags = u32_at(image, header + P_FLAGS).ok_or(LoadError::Truncated)?;
         let offset = u64_at(image, header + P_OFFSET).ok_or(LoadError::Truncated)? as usize;
         let vaddr = u64_at(image, header + P_VADDR).ok_or(LoadError::Truncated)?;
-        let filesz = u64_at(image, header + P_FILESZ).ok_or(LoadError::Truncated)? as usize;
-        let memsz = u64_at(image, header + P_MEMSZ).ok_or(LoadError::Truncated)? as usize;
+        let filesz = u64_at(image, header + P_FILESZ).ok_or(LoadError::Truncated)? as u64;
+        let memsz = u64_at(image, header + P_MEMSZ).ok_or(LoadError::Truncated)? as u64;
 
-        let base = paging::page_base(vaddr);
-        let slot = if base == user::CODE_BASE { 0 } else { 1 };
-        let destination =
-            paging::phys_to_virt(physical[slot]) + (vaddr - base);
+        if memsz == 0 {
+            continue;
+        }
+        let writable = flags & PF_W != 0;
+        let executable = flags & PF_X != 0;
+        let (slot, _) = AddressSpace::locate(vaddr).ok_or(LoadError::SegmentOutsideWindow)?;
 
-        // SAFETY: the destination is inside the frame mapped for this page, and
-        // the bounds were checked in the first pass.
-        unsafe {
-            if filesz != 0 {
-                core::ptr::copy_nonoverlapping(
-                    image.as_ptr().add(offset),
-                    destination as *mut u8,
-                    filesz,
-                );
+        let first = paging::page_base(vaddr);
+        let last = paging::page_base(vaddr + memsz - 1);
+        let mut page = first;
+        while page <= last {
+            let Some(frame) = frame::alloc_zeroed() else {
+                // Nothing is freed here on purpose. Every frame allocated so far is
+                // already mapped in the address space, which frees the lot when the
+                // caller destroys it after this error. Freeing them twice, once here
+                // and once there, is a double free the allocator treats as a panic.
+                return Err(LoadError::OutOfMemory);
+            };
+
+            // SAFETY: the frame was just allocated and the direct map covers it, so
+            // writing its 4 KiB is writing memory nothing else owns.
+            //
+            // The poison is the whole page, and it is the only thing that happens
+            // here: a poisoned page is not quietly zeroed afterwards, because then
+            // the poison would prove nothing. Everything the image does not write is
+            // set to zero by the `memsz - filesz` tail below, which is named
+            // explicitly. If that tail were forgotten, a poisoned page would leave
+            // 0xAA where the program's `.bss` should be, and the program says so.
+            let destination = paging::phys_to_virt(frame);
+            unsafe {
+                if poison {
+                    core::ptr::write_bytes(destination as *mut u8, 0xAA, paging::PAGE_SIZE as usize);
+                }
+
+                // The bytes of the file that land in this page, clipped at both ends.
+                let page_end = page + paging::PAGE_SIZE;
+                let copy_start = vaddr.max(page);
+                let copy_end = (vaddr + filesz).min(page_end);
+                if copy_end > copy_start {
+                    core::ptr::copy_nonoverlapping(
+                        image.as_ptr().add(offset + (copy_start - vaddr) as usize),
+                        (destination + (copy_start - page)) as *mut u8,
+                        (copy_end - copy_start) as usize,
+                    );
+                }
+
+                // U6: `p_memsz - p_filesz` bytes must be zero. This is the `.bss`,
+                // and it is the one part of the image that has no bytes in the file,
+                // so it is also the one part that is easy to forget.
+                let zero_start = (vaddr + filesz).max(page);
+                let zero_end = (vaddr + memsz).min(page_end);
+                if zero_end > zero_start {
+                    core::ptr::write_bytes(
+                        (destination + (zero_start - page)) as *mut u8,
+                        0,
+                        (zero_end - zero_start) as usize,
+                    );
+                }
             }
-            // U6: `p_memsz - p_filesz` bytes must be zero. This is the `.bss`, and
-            // it is the one part of the image that has no bytes in the file, so it
-            // is also the one part that is easy to forget.
-            let tail = memsz - filesz;
-            if tail != 0 {
-                core::ptr::write_bytes(
-                    (destination + filesz as u64) as *mut u8,
-                    0,
-                    tail,
-                );
+
+            let page_index = ((page - WINDOW[slot]) / paging::PAGE_SIZE) as usize;
+            if !space.map_page(slot, page_index, frame, writable, executable) {
+                frame::release(frame);
+                return Err(LoadError::OutOfMemory);
             }
+
+            console::print("[ofs-kernel] sched: pid ");
+            console::print_dec(pid);
+            console::print(": page ");
+            console::print_hex(page);
+            console::print(" -> ");
+            console::print_hex(frame);
+            console::print(" ");
+            console::print(if executable { "execute" } else { "write" });
+            console::println("");
+
+            page += paging::PAGE_SIZE;
         }
     }
 
