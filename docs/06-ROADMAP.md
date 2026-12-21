@@ -67,7 +67,8 @@ PS/2, serial and framebuffer console.
 | `tty_read`/`tty_write`: blocking input, waking a reader, ring-3 shell | done |
 | SMP: AP trampoline, per-CPU data, one kernel lock, the CPUs online | done |
 | Demand paging: 4 KiB window pages, promised stack, copy-on-write `fork` | done |
-| VMA tree, `mmap`/`munmap`, file-backed pages, swap | not started |
+| Regions (VMA) per process, anonymous `mmap`/`munmap`, lazy fill, table reclaim | done |
+| File-backed pages, swap | not started |
 | ELF64 loader, per-process user window, `iretq` into ring 3 | done |
 | `syscall`/`sysretq` path, `proc_exit`/`proc_getpid`/`log_write` | done |
 | Ring 3 fault termination without a kernel panic | done |
@@ -92,7 +93,7 @@ Each of those four is now a number rather than a claim (`specs/resilience.md` §
 
 | Clause | Evidence |
 |---|---|
-| the `fork`/`exec`/`wait`/`pipe` suite | 222 boot assertions on UEFI, 230 on BIOS, 441 from the hybrid ISO |
+| the `fork`/`exec`/`wait`/`pipe` suite | 242 boot assertions on UEFI, 250 on BIOS, 481 from the hybrid ISO |
 | the shell | `ls`, `cat`, `echo`, `ps`, `help`, `exit`, and a session that echoes and exits cleanly |
 | one hour without a crash | `168 726 iterations, no failure` in 3 600 s; `frames 126475 -> 126475`, `heap 4/2096016 -> 4/2096016`, `slots 0/0`, `zombies 0/0` |
 | boot under 2 seconds | 1 590 164–1 866 757 µs under KVM, host load printed with it; TCG reports and does not assert |

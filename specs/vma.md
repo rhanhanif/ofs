@@ -1,12 +1,12 @@
 # The User Address Space: Regions, `mmap` and `munmap`
 
-**Version:** 0.1 · **Status:** draft · **Applies to:** `ofs-kernel`
+**Version:** 0.2 · **Status:** normative for phase P1 · **Applies to:** `ofs-kernel`
 (`mem::address_space`, `sched`, `user::elf`, `syscall`), `ofs-libc`
 
-**Implementation state:** the container is in — regions, binary search, the region
-walk through `fork`, `exec` and exit (V1–V3, V8–V14). `mmap`, `munmap` and the test
-program behind V4–V7 are the next commit; until they land this document describes a
-contract the kernel does not yet expose.
+**Implementation state:** implemented. The container (V1–V3, V8–V14) landed in
+`fdadf40`; `mmap`, `munmap`, the syscalls `0x0010`/`0x0011` and the test program
+behind V4–V7 landed in the commit after it. Every requirement below has a marker
+in §5 and, where a boot test can reach it, a break in §6.
 
 ## 1. Scope
 
@@ -118,8 +118,13 @@ mmap(addr, len, prot, flags, fd, off) -> address, or -errno
 
 - `len` is rounded up to whole pages; a `len` of zero is `-EINVAL`.
 - `prot`: `PROT_READ` is implied by being mapped; `PROT_WRITE` and `PROT_EXEC` set
-  the region's bits. A region with neither is `PROT_NONE`, which is legal and
-  means "every access faults".
+  the region's bits. `PROT_NONE` — no bit at all — is **refused with `-EINVAL`**
+  rather than approximated. On x86_64 a present entry is always readable, so a
+  region every access must fault on cannot be built out of a permission bit: it
+  would have to be a region with no entry, which is a guard page, and a guard page
+  without `mprotect` to turn it back on is memory the process can never use
+  (§7). A `prot` with an unknown bit is `-EINVAL` for the same reason as an
+  unknown flag: a promise the kernel cannot keep.
 - `flags`: `MAP_ANONYMOUS` (required — a file-backed mapping is `-ENOSYS` until the
   slice that specifies it), and `MAP_FIXED` (see below).
 - `addr == 0`: the kernel chooses, at the lowest address below the previous
@@ -210,31 +215,65 @@ needs when the third mapping is anonymous.
 
 ## 5. Verification
 
-`user/vm.asm`, one program, one boot, and the kernel's own counters:
+`user/vm.asm` runs twice in one boot and prints one line per claim. The first run
+is not the measurement: it grows the kernel heap to hold the 131 072 `Page` values
+of a 512 MiB mapping, and the arena never shrinks (`heap.md`). The second run makes
+the same requests against an arena that already has the room, and only there does
+"the frames came back" mean the ranges gave theirs back.
 
 | Marker | What it proves |
 |---|---|
-| `vm: mmap returned a page-aligned address in the mmap area` | V4, §3.4 |
-| `vm: an untouched page costs no frame` | V5 (frame count before and after `mmap`, compared by the kernel) |
-| `vm: writing N pages allocated exactly N frames` | V5 |
-| `vm: a hole in the middle was really unmapped` | V6 (the read faults and the process is not killed — the range was checked by the fault handler) |
-| `vm: munmap returned every frame it took` | V6, V7 |
-| `vm: the child wrote its own copy` | V8, V10 (the parent reads its own value back) |
-| `vm: a fault outside every mapping killed the process` | V9 (a second process does it, and its exit status is the fault) |
-| `vm: the image still maps its own regions after the child ran` | V11, and that `fork`/`exec` did not disturb the image |
+| `vm: mmap returned a page-aligned address in the mmap area` | V4, §3.4: page-aligned, above the stack, below `0x40000000` |
+| `vm: the next mapping went below the first one` | §3.5: a kernel-chosen address is the highest gap, so successive placings descend |
+| `vm: MAP_FIXED mapped the address it was given` | V4 |
+| `vm: half a gigabyte of promise cost no frame` | V5 — see §7 for what this can and cannot prove |
+| `vm: a mapping that cannot be placed answered ENOMEM` | V4: a second 512 MiB mapping has no gap |
+| `vm: MAP_FIXED over a mapping was refused and the mapping survived` | V4: the refusal is `-ENOMEM` and the old page still reads its value |
+| `vm: every argument the kernel cannot honour was refused` | V4, §3.5: a hint without `MAP_FIXED` (`-EINVAL`), `len == 0` (`-EINVAL`), no `MAP_ANONYMOUS` (`-ENOSYS`), `PROT_NONE` (`-EINVAL`), an unknown flag bit (`-EINVAL`) |
+| `vm: two written pages kept what was written` | V5: the first touch installs a frame, and the value stays |
+| `vm: an untouched page read as zero` | V5: the fill is a zeroed frame, not whatever was in the frame before |
+| `vm: munmap split a mapping in the middle` | V6: both halves stay usable and the hole is a hole |
+| `vm: a read of the hole killed the child with a page fault` | V6, V9, with `sched: pid 32 faulted, vector 14` |
+| `vm: exec did not carry the old program's mapping over` | V11, with `sched: pid 33 faulted, vector 14`: `user/vmchild.asm` reads `0x30000000`, which the *parent* mapped |
+| `vm: the image still maps its own regions after the child ran` | V8, V10: two forks shared the parent's pages and its own three values survived |
+| `vm: munmap returned every frame it took` | V6, V7, and the seventh `munmap` of a range already gone is `-EINVAL` |
 
-The kernel side of each is a counter: frames in use, page tables in use, regions in
-the table of the process — printed before and after, and compared, exactly as the
-stress run does (`resilience.md` R12).
+The kernel asserts what the program cannot see, in a line per run:
+
+- `sched: vm run N: 4 mapping(s), 6 removed, 5 page(s) filled, 1 copied, 10
+  shared, frames F -> F, heap H -> H`. Four mappings (the refusals are not
+  mappings, which is what makes the number a check on them), six ranges removed,
+  five pages filled — the four the program touched and the one the kernel wrote
+  for `exec`'s argument block — one page copied (the `.bss` a `proc_wait` stores
+  the child's status into), ten shared by the two forks. The frame total is a
+  different constant on UEFI, BIOS and the ISO, so what is asserted is that each
+  run's own `F` and `H` are equal at both ends, and that the second run's are equal
+  to the first's.
+- `sched: pid N munmap 0x0000000010000000: 3 region(s), 5 page table(s)`: the last
+  `munmap` of each run leaves the three image regions and the five tables they
+  need. A `munmap` that cleared entries but kept the emptied tables prints `7`
+  (§6).
+- Each run ends with one process that exited `0` and two that the kernel killed at
+  vector 14; a run with any other shape panics.
 
 ## 6. Verification by breaking
 
-To be filled as the slice proceeds; each row is a break that was applied, built,
-booted and reverted, with what the run printed. The rows that a boot test cannot
-reach will say so, as `resilience.md` §5.1 does.
+Each row is a break that was applied, built, booted and reverted, with what the
+run printed. Every one kept the rest of the kernel intact, so a failing row is the
+broken requirement and not a kernel that could not boot.
 
 | Requirement | Break | Result |
 |---|---|---|
+| V5 | `map_anonymous` allocated a zeroed frame for every page instead of promising it | `vm: half a gigabyte of promise cost no frame` missing; `pid 31 exited with status 213` (`STATUS_BIG`) — the 512 MiB mapping answered `-ENOMEM`; 41 assertions failed. The eager kernel also needed a page table for the first mapping immediately: its table count read `6` where the lazy kernel prints `5`, from the first `mmap` on. |
+| V7 | `free_table_if_empty` returned without freeing | `munmap 0x0000000010000000: 3 region(s), 7 page table(s)` where 5 was asserted, in both runs. The frame count alone did **not** see it: the next run's `mmap` finds the emptied table present at the same address and reuses it, so nothing is allocated again. The table count is the witness; a single run's frame totals are not. |
+| V6 | `clear_page` cleared the entry and never released the frame | The **program passed every marker** — `munmap` returned 0 and the read-back was right, which is the honest limitation of a program's own view. The kernel's line read `frames 126475 -> 126471`, and both runs lost four frames, so the second-run comparison failed. |
+| V4 | A `MAP_FIXED` over an existing mapping unmapped it first, the way Linux does | `pid 31 exited with status 214` (`STATUS_ERRNO`): the clobbering mapping was accepted, so the `-ENOMEM` the program expected was a success. 39 assertions failed. |
+| V9 | `munmap` gave the frames back and cleared the entries, but left the region in the list and set its pages back to `Promise` | `pid 32 exited with status 221` (`STATUS_HOLE`): the child read the hole as zeroes and kept running instead of being killed. 33 assertions failed, including every marker after that point. First attempt with only the `Promise` state preserved was **invisible** (`242 ok`): the parent had already read that page at step 9, so it was `Private` at `munmap` time and the break did not apply. Recorded because a break that does nothing is a fact about the test, not about the kernel. |
+| V11 | `exec` copied the old space's regions into the new space before activating it | `pid 33 exited with status 225` (`STATUS_REACHED`): `vmchild` read the parent's magic at `0x30000000`. 32 assertions failed. |
+| V2 | Not reachable from a boot test. The binary search is asserted by reading it, not by a run: a linear scan would pass every functional marker and only cost time, and the boot has no measurement of fault latency. A cost assertion here would be a number this machine cannot defend — the same reason `resilience.md` §3.5 prints the boot budget in TCG and does not assert it. |
+| V3 | The writable half is broken and recorded in `cow.md` §5.1 (`C3`: the parent's entry left writable; `C4`: the fault resumed without a copy) and in `exec.md` §5.1. The NX half is **not** broken: no program in this tree fetches an instruction from a page that is not code, so a break that made every region executable would print the same log — the bit would be correct by construction and unasserted by any run. `vm.asm` experiences the bits (it writes and reads) but does not assert the entry flags. |
+| V1, V13 | Not broken: the invariant panics are the last line of defence, and to reach them a region has to be inserted outside the covered gigabyte or overlapping another, which every other break above would have to be laid on top of. `add_region` panicking on both is the code; a boot test that cannot create the situation cannot assert the panic. |
+| V14 | Not a runtime property a boot can see. `regions()` is a `Vec` sized by what the process maps; the per-process fixed `[[Page; 512]; 3]` the slice deleted was 14 KiB per process. Asserting "it is proportional" needs a per-process heap measurement that does not exist yet. |
 
 ## 7. Deliberate limitations
 
@@ -247,6 +286,16 @@ reach will say so, as `resilience.md` §5.1 does.
 - No `mprotect`, no `MAP_SHARED`, no `MAP_GROWSDOWN`. A region's permissions are
   fixed when it is created; the stack's growth is the promised region, not a
   dynamic VMA.
+- `PROT_NONE` is refused (`-EINVAL`) instead of half-implemented. A present x86_64
+  entry is readable, so "no access" is a region with no entry — a guard page —
+  and without `mprotect` a guard page can never be opened again. Refusing is
+  honest; approximating with "readable but not writable" is not.
+- V5's evidence is a number on this machine, not a structure. `vm.asm` asks for
+  512 MiB with 128 MiB of RAM, so an eager `mmap` cannot succeed; on a machine
+  with more than 512 MiB free, the eager kernel would also succeed and the marker
+  would pass while the laziness was gone. The structure (a `Vec<Page>` of
+  `Promise`) is what §3.5 specifies and what the code reads; the number is what
+  this boot can show.
 - `munmap` never merges two adjacent regions back into one, so a program that maps
   and unmaps the same range repeatedly grows the list by at most one region per
   call. The list is bounded by the address space, not by the calls; a test that

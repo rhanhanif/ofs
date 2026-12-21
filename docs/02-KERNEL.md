@@ -1072,6 +1072,73 @@ could ever increment, and a reader count that was a literal `2` printed by the
 kernel. `specs/resilience.md` §5.1 records both, and the count that replaced the
 second one is measured.
 
+#### 2.2.11 The memory a program asks for
+
+[`specs/vma.md`](../specs/vma.md) is the contract. Until this slice a process's
+low half was three windows the loader had chosen — `0x400000` code, `0x600000`
+data, `0x800000` stack — and nothing could change them. `malloc` that grew,
+`mmap` of a file, a mapping given back, a debugger listing what a process has: all
+of it needed the list to be the process's, not the kernel's.
+
+**The container came first, as its own commit.** A region is a base, a length, a
+permission pair and one `Page` per page; the space holds an ordered,
+non-overlapping `Vec` of them, and the fault path is a binary search instead of a
+three-way slot choice. Permissions live on the region and are copied into each
+entry when one is installed, so a region cannot disagree with itself. That commit
+touched nothing functional and kept every marker green — which is what made the
+second commit a small diff in a moved-into place.
+
+**The allocator has no memory.** `mmap` walks the regions from the top of the
+covered gigabyte and steps below every region in its way; each step strictly
+lowers the top, so it terminates, and the highest gap is found without a free
+list. The first version kept a `mmap_top` field, which was a second copy of the
+answer: after a `munmap` in the middle of a mapping the field still pointed at the
+old end, and the next `mmap` would have been placed into the hole it remembered
+wrongly. Deleting the field deleted the class of bug.
+
+**`munmap` gives frames back, and that is not free.** Removing a range clears its
+entries and releases its frames; a range in the middle splits a region in two; and
+a page table whose 512 entries are all zero is freed with its directory entry
+cleared, so an `mmap`/`munmap` pair leaves the frame count where it started. The
+table count is printed after every call, because it is the only witness to the
+last part: a run that leaks two tables does not leak frames on the *next* run,
+which finds them present at the same address and reuses them (§6 of the spec
+records that break).
+
+**What the program cannot see is asserted by the kernel, and what neither can see
+is made bigger than the machine.** `user/vm.asm` maps, writes, reads back, splits
+a mapping, kills two children — one that reads the hole, one that `exec`s a
+program which never had the mapping — and gives everything back. The kernel
+asserts the counts (four mappings, six removals, five fills, one copy, ten shared
+pages) and the frames. Laziness is the hard one: a lazy `mmap` and an eager one
+look identical from inside until the eager one runs out of memory, so the program
+asks for **half a gigabyte on a machine with 128 MiB**. An `mmap` that allocated
+its pages up front cannot answer that call, and the run says so — with the honest
+limitation in the spec that on a machine with more than 512 MiB free the same
+number would prove less, because the structure is the claim and the number is only
+this boot's evidence.
+
+**Two runs, because the heap never shrinks.** The first run of the program is a
+warm-up: a 512 MiB mapping costs 131 072 `Page` values, 128 KiB of heap, and the
+arena does not give it back. Comparing frames before and after *one* run would
+then be a measurement of the allocator's first growth. The second run makes the
+same requests against an arena that already has room, and only there does
+"the frames came back" mean the ranges gave theirs back. Both runs' totals must
+also agree with each other, which is the check that catches a leak of a constant
+size the first run could hide.
+
+**The breaks paid for themselves, and one of them taught a lesson about tests.**
+Six requirements were broken, booted and reverted: eager fill (the 512 MiB mapping
+answered `-ENOMEM`, exit 213), no empty-table free (seven tables instead of five),
+no frame release (the program passed every marker — only the kernel's frame count
+saw it), a clobbering `MAP_FIXED` (exit 214), a `munmap` that left the region
+promised (the hole child exited 221 instead of faulting), and an `exec` that
+copied the old space over (the `vmchild` read the parent's magic, exit 225). A
+seventh attempt changed nothing at all: preserving only `Promise` pages across
+`munmap` was invisible because the parent had already read the page and it was
+`Private` by then. That is recorded in the spec, because a break that does nothing
+is a fact about the test.
+
 ### 2.3 Scheduler
 
 What ships in P1 is above: round-robin over one shared table, every CPU pulling
