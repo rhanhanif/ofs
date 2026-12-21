@@ -25,6 +25,13 @@ use crate::cpu::irq;
 pub const TICK_HZ: u64 = 100;
 /// Duration of one tick, in microseconds.
 pub const TICK_MICROS: u64 = 1_000_000 / TICK_HZ;
+/// Duration of one tick, in milliseconds. The divisor `sleep_millis` needs, and
+/// the one it did not have: it divided milliseconds by `TICK_MICROS`, so a hundred
+/// milliseconds became `(100 + 9999) / 10000` -- one tick. Every millisecond sleep
+/// in the kernel was ten times shorter than it said, and nothing noticed until the
+/// idle test's `elapsed` count was read against the number in its own comment
+/// (`specs/tickless.md` T15).
+pub const TICK_MILLIS: u64 = TICK_MICROS / 1_000;
 
 /// TSC cycles in 10 ms, or 0 before the PIT window has measured them.
 static TSC_PER_10MS: AtomicU64 = AtomicU64::new(0);
@@ -184,7 +191,16 @@ pub fn uptime_millis() -> u64 {
 /// rather than a boot that never finishes.
 pub fn wait_until(target: u64) {
     let mut spins = 0u64;
-    while ticks() < target {
+    loop {
+        let now = ticks();
+        if now >= target {
+            return;
+        }
+        // The timer is one-shot: a wait programs it for the instant it is waiting
+        // for, and re-programs it after every interrupt that woke the halt early
+        // (`specs/tickless.md` T14). A periodic tick would have made this a wait
+        // for the next multiple of 10 ms, up to 10 ms late.
+        crate::cpu::apic::arm_ticks(target - now);
         // SAFETY: halting with interrupts enabled returns on the next interrupt;
         // the kernel is single-threaded at this point, so there is nothing else
         // to run.
@@ -205,7 +221,7 @@ pub fn sleep_ticks(ticks_to_wait: u64) {
 
 /// Sleeps for `millis` milliseconds, rounded up to whole ticks.
 pub fn sleep_millis(millis: u64) {
-    let ticks_to_wait = (millis + TICK_MICROS - 1) / TICK_MICROS;
+    let ticks_to_wait = (millis + TICK_MILLIS - 1) / TICK_MILLIS;
     sleep_ticks(ticks_to_wait);
 }
 
@@ -257,13 +273,55 @@ pub fn self_test() {
         crate::panic::panic_now("the tick counter is stuck at zero");
     }
 
-    // A second, longer observation: five ticks proving the periodic timer keeps
-    // firing rather than delivering once.
+    // A second, longer observation: five ticks proving the deadline re-arms rather
+    // than delivering once. A one-shot timer that is armed once and never again
+    // passes the first check above and hangs or overshoots here.
     let before = ticks();
     sleep_ticks(5);
     let after = ticks();
     if after < before + 5 {
-        crate::panic::panic_now("the timer is not periodic");
+        crate::panic::panic_now("the one-shot timer was not re-armed for the next deadline");
+    }
+
+    // The period, measured rather than assumed. With the timer periodic this was
+    // invisible: a hundred interrupts a second either way said nothing about how
+    // long a second was, because the clock was the interrupt count. Now the timer
+    // is armed for exactly one quantum, the clock times it, and the two must agree
+    // (`specs/tickless.md` T2, T10, T11). A calibration off by a factor of two --
+    // the PIT window measured against the wrong divisor, say -- is caught here and
+    // nowhere else.
+    let cpu_before = crate::cpu::percpu::timer_ticks_of(crate::cpu::percpu::this() as usize);
+    let started = monotonic_micros();
+    crate::cpu::apic::arm_quantum();
+    while crate::cpu::percpu::timer_ticks_of(crate::cpu::percpu::this() as usize) == cpu_before {
+        // SAFETY: halting with interrupts enabled returns on the next interrupt.
+        unsafe {
+            asm!("hlt", options(nomem, nostack));
+        }
+    }
+    let quantum_micros = monotonic_micros() - started;
+    crate::console::print("[ofs-kernel] timer: one quantum ");
+    crate::console::print_dec(quantum_micros);
+    crate::console::print(" us against ");
+    crate::console::print_dec(TICK_MICROS);
+    crate::console::println(" us asked for");
+    // A tenth of the period either way. The APIC count is an integer and the PIT
+    // window is what it is, so the period is not exactly 10 ms; a tenth is loose
+    // enough for that and tight enough to catch a factor.
+    if quantum_micros < TICK_MICROS - TICK_MICROS / 10
+        || quantum_micros > TICK_MICROS + TICK_MICROS / 10
+    {
+        crate::panic::panic_now("the timer's period is not the hundredth of a second it claims");
+    }
+
+    // And the local APIC is in one-shot mode, not periodic
+    // (`specs/tickless.md` T10). The period above would look identical either way:
+    // a periodic timer armed for one quantum fires at the same instant. What
+    // differs is what happens after, and a CPU that parks with a periodic LVT
+    // keeps taking interrupts it has no deadline for -- which is the bug the idle
+    // test measures a hundred milliseconds later. Saying it here names the cause.
+    if crate::cpu::apic::timer_is_periodic() {
+        crate::panic::panic_now("the local APIC timer is in periodic mode");
     }
 
     // The calibrated rate and 100 Hz must agree: a timer calibrated wrong would
@@ -271,7 +329,7 @@ pub fn self_test() {
     // the same factor.
     crate::console::print("[ofs-kernel] timer: rate ");
     crate::console::print_dec(crate::cpu::apic::ticks_per_10ms() as u64);
-    crate::console::print(" cycles/tick at ");
+    crate::console::print(" cycles per 10 ms, one deadline at a time at ");
     crate::console::print_dec(TICK_HZ);
     crate::console::println(" Hz");
 

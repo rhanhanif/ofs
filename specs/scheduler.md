@@ -102,7 +102,10 @@ handler is called, and large enough for the handler's own frames.
 S9. The scheduler MUST take the CPU away from a running process at the timer tick,
 without the process's cooperation. A process that loops forever MUST NOT prevent
 another from running. The self test MUST prove this with a process that does
-nothing but spin.
+nothing but spin. The tick is not a heartbeat: the timer is one-shot and armed to
+the quantum when a context is entered, and a CPU that is not running a context
+arms nothing (`specs/tickless.md` T10, T11). Preemption survives that change
+because the arm happens on the way into the context, not on a period.
 
 S10. The policy MUST be round-robin over ready processes in pid order: every ready
 process MUST run within one turn of the others, and no process MAY be skipped

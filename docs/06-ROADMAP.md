@@ -84,7 +84,8 @@ PS/2, serial and framebuffer console.
 | Resilience: hour-long stress run (`make stress`), frame/heap/slot/zombie counters compared | done |
 | Native syscall table beyond the calls above | not started |
 | TSC timebase: the clock is the TSC, per CPU, and no interrupt advances it | done |
-| One-shot deadline-driven timer, silent idle (needs a wake IPI), HPET | not started |
+| One-shot deadline-driven timer, silent idle, wake IPI | done |
+| HPET as a second timebase (invariance detection, fallback when the TSC drifts) | not started |
 
 **Acceptance:** `fork`/`exec`/`wait`/`pipe` suite passes; shell provides `ls`,
 `cat`, `echo`, `ps`; one hour of stress without a crash; boot under 2 seconds.
@@ -94,10 +95,10 @@ Each of those four is now a number rather than a claim (`specs/resilience.md` §
 
 | Clause | Evidence |
 |---|---|
-| the `fork`/`exec`/`wait`/`pipe` suite | 245 boot assertions on UEFI, 253 on BIOS, 487 from the hybrid ISO |
+| the `fork`/`exec`/`wait`/`pipe` suite | 251 boot assertions on UEFI, 259 on BIOS, 498 from the hybrid ISO |
 | the shell | `ls`, `cat`, `echo`, `ps`, `help`, `exit`, and a session that echoes and exits cleanly |
-| one hour without a crash | `168 726 iterations, no failure` in 3 600 s; `frames 126475 -> 126475`, `heap 4/2096016 -> 4/2096016`, `slots 0/0`, `zombies 0/0` |
-| boot under 2 seconds | 1 590 164–1 866 757 µs under KVM, host load printed with it; TCG reports and does not assert |
+| one hour without a crash | `168 726 iterations, no failure` in 3 600 s, plus `69 754` in 1500 s and `70 680` on the committed pre-tickless tree; `frames 126475 -> 126475`, `heap 4/2096016 -> 4/2096016`, `slots 0/0`, `zombies 0/0` |
+| boot under 2 seconds | 1 590 164–1 955 589 µs under KVM, host load printed with it; TCG reports and does not assert. The upper end includes the idle test's deliberate sleep — 140 ms of a machine with nothing to run, which is the measurement the tickless slice makes — so the headroom is now 2.3 % rather than 6 %; if it ever fails, the idle window is what to shorten and `specs/tickless.md` §5 says which assertions depend on its length |
 
 The one owed check from P0 is still owed here: the boot has been proven on QEMU on
 both firmwares and from both media paths, not yet on the physical laptop.

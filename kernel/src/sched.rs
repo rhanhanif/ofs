@@ -652,6 +652,7 @@ fn create_locked(image: &[u8], poison: bool) -> Option<u64> {
     unsafe {
         let process = &mut *process(index);
         process.state = State::Ready;
+        broadcast_wake();
         process.cpu = NONE_CPU;
         process.pid = pid;
         // The leader's tid is its pid, and its group is itself: an identifier is
@@ -908,15 +909,24 @@ fn defer_release(index: usize) {
 /// own stack, so every context that was standing on one of these slots has
 /// already left it.
 fn release_pending() {
+    let count;
     // SAFETY: the lock is held, and this CPU is the only writer of its own row.
     unsafe {
         let cpu = crate::cpu::percpu::this() as usize;
-        let count = PENDING_COUNT[cpu] as usize;
-        for slot in 0..count {
+        count = PENDING_COUNT[cpu];
+        for slot in 0..count as usize {
             let index = PENDING_RELEASE[cpu][slot] as usize;
             (*process(index)).release();
         }
         PENDING_COUNT[cpu] = 0;
+    }
+    // A slot that has just become `Free` is exactly what a CPU parked on "has
+    // everything ended" is waiting for, and the release happens on the CPU that
+    // ended the context, not the one that asked. Broadcasting here is what closes
+    // that: `finish` runs while the slot is still `Dead`, so a wake sent from there
+    // reaches a CPU that looks, sees the slot still in use, and parks again.
+    if count > 0 {
+        broadcast_wake();
     }
 }
 
@@ -961,6 +971,17 @@ impl Process {
 /// (S19 holds at the moment it ends) and only its pid and status remain, which is
 /// exactly what the parent is waiting for (`specs/process-lifecycle.md` L11).
 fn finish(dying: usize, retire: Retire) {
+    finish_locked(dying, retire);
+    // The table has changed, and every parked CPU asked about it before it halted.
+    // Said after the change and not before: a broadcast sent while the slot was
+    // still `Dead` would wake a CPU that looks, still finds work in the table, and
+    // goes back to sleep -- which is exactly how the boot CPU hung the first time
+    // (`specs/tickless.md` T13).
+    broadcast_wake();
+}
+
+/// [`finish`], with the announcement left to the caller.
+fn finish_locked(dying: usize, retire: Retire) {
     // SAFETY: called with the kernel lock held, so no other CPU is in the table.
     unsafe {
         FINISHED += 1;
@@ -1093,6 +1114,25 @@ fn record(pid: u64, value: u64, faulted: bool) {
     }
 }
 
+/// Tells every parked CPU that the table changed.
+///
+/// Called under the kernel lock, from every place that makes a context runnable.
+/// A parked CPU has its timer masked, so without this message it would sleep until
+/// something else happened to interrupt it -- nothing would, and the work would sit
+/// in the table (`specs/tickless.md` T13). Only parked CPUs are told: a running one
+/// finds the work on its own, and a CPU in its loop does not need an interrupt to
+/// look again.
+fn broadcast_wake() {
+    let online = crate::cpu::percpu::online() as usize;
+    let me = crate::cpu::percpu::this() as usize;
+    for index in 0..online {
+        if index == me || !crate::cpu::percpu::is_parked(index) {
+            continue;
+        }
+        crate::cpu::apic::send_wake(crate::cpu::percpu::apic_id(index));
+    }
+}
+
 /// Wakes a parent blocked in `proc_wait`, if that is who this process was.
 fn wake_parent(parent: u64, child_pid: u64) {
     if parent == 0 {
@@ -1111,6 +1151,7 @@ fn wake_parent(parent: u64, child_pid: u64) {
                 _ => continue,
             }
             process.state = State::Ready;
+            broadcast_wake();
             return;
         }
     }
@@ -1130,6 +1171,7 @@ fn wake_input_waiters() {
             if process.state == State::Waiting && process.wait == WaitFor::Input {
                 process.state = State::Ready;
                 WAKES += 1;
+                broadcast_wake();
             }
         }
     }
@@ -1148,6 +1190,7 @@ pub fn wake_pipe_waiters() {
             if process.state == State::Waiting && process.wait == WaitFor::Pipe {
                 process.state = State::Ready;
                 WAKES += 1;
+                broadcast_wake();
             }
         }
     }
@@ -1173,6 +1216,21 @@ unsafe fn resume_saved(index: usize) -> ! {
 /// has no frame to hand back, so it is entered here instead and this never
 /// returns.
 pub fn on_tick(frame: u64) -> Option<u64> {
+    let next = tick_switch(frame);
+    // The timer is one-shot, so the expiry that just ran left it disarmed. Every
+    // path out of here that keeps a context on this CPU arms the next one -- the
+    // quantum -- because a ring-3 context that is running and has no deadline is a
+    // context nothing can preempt (`specs/tickless.md` T10, T11). A CPU that is not
+    // running anything is in the loop, which decides for itself: arm for an input
+    // waiter, or mask.
+    if crate::cpu::percpu::running() {
+        crate::cpu::apic::arm_quantum();
+    }
+    next
+}
+
+/// The switch decision, with the frame the timer interrupted.
+fn tick_switch(frame: u64) -> Option<u64> {
     // SAFETY: called from the timer handler, single CPU, interrupts off.
     unsafe {
         // The keyboard handler's job is to take the byte, so the wake is here: a
@@ -1227,7 +1285,10 @@ pub fn on_tick(frame: u64) -> Option<u64> {
             // (`specs/smp.md` M8). The old direct jump left the depth at one and
             // the next syscall's leave could never reach zero.
             Resume::Kernel => {
-                KERNEL_LOCK.release_all();
+                // This path never returns to `on_tick`, so the deadline the wrapper
+                // would have armed is armed here instead.
+                crate::cpu::apic::arm_quantum();
+                        KERNEL_LOCK.release_all();
                 resume_saved(next)
             }
         }
@@ -1997,6 +2058,7 @@ pub fn fork_current(args: &syscall::SyscallArgs) -> u64 {
 
         let child = &mut *process(index);
         child.state = State::Ready;
+        broadcast_wake();
         child.cpu = NONE_CPU;
         child.pid = pid;
         // A forked child is a process, not a thread of its parent: its own tid (the
@@ -2379,6 +2441,7 @@ pub fn thread_create(entry: u64, stack: u64, argument: u64, flags: u64) -> u64 {
 
         let process = &mut *process(index);
         process.state = State::Ready;
+        broadcast_wake();
         process.cpu = NONE_CPU;
         // No pid: a thread is not a process, and this is the one field the rest of
         // the kernel reads to tell the two apart.
@@ -2520,6 +2583,98 @@ pub fn reset_thread_stats() {
     }
 }
 
+/// Measures what an idle CPU costs, and that it can still be woken.
+///
+/// `specs/tickless.md` T10, T11, T13, T20. Every AP is parked in its scheduler loop
+/// with nothing to run, which is the state the whole slice is about: before it, each
+/// of them took a hundred timer interrupts a second describing the passage of a time
+/// nobody was waiting for. The assertion is a number -- the APs' timer counts before
+/// and after a hundred milliseconds in which the boot CPU's clock runs -- and then a
+/// second number, the wake IPIs they answered afterwards, because a CPU that sleeps
+/// through everything is a CPU this machine no longer has.
+fn idle_silence_test(online: u32) {
+    let aps = online as usize - 1;
+
+    // Let the APs reach their loops.
+    crate::time::enable_interrupts();
+    crate::time::sleep_millis(30);
+
+    let mut timers_before = [0u64; crate::cpu::percpu::MAX_CPUS];
+    let mut wakes_before = [0u64; crate::cpu::percpu::MAX_CPUS];
+    let mut parked = 0usize;
+    let mut masked = 0usize;
+    for index in 1..online as usize {
+        timers_before[index] = crate::cpu::percpu::timer_ticks_of(index);
+        wakes_before[index] = crate::cpu::percpu::wakes_of(index);
+        if crate::cpu::percpu::is_parked(index) {
+            parked += 1;
+            if crate::cpu::percpu::parked_masked(index) {
+                masked += 1;
+            }
+        }
+    }
+    if parked != aps || masked != aps {
+        crate::panic::panic_now("an application processor is idle with its timer armed");
+    }
+
+    // A hundred milliseconds of a machine with nothing to do.
+    let start = crate::time::ticks();
+    crate::time::sleep_millis(100);
+    let elapsed = crate::time::ticks().saturating_sub(start);
+    let mut noisy = 0usize;
+    for index in 1..online as usize {
+        if crate::cpu::percpu::timer_ticks_of(index) > timers_before[index] {
+            noisy += 1;
+        }
+    }
+    console::print("[ofs-kernel] timer: ");
+    console::print_dec(elapsed);
+    console::print(" tick(s) idle, ");
+    console::print_dec(noisy as u64);
+    console::print(" of ");
+    console::print_dec(aps as u64);
+    console::print(" parked cpu(s) took a timer interrupt, ");
+    console::print_dec(masked as u64);
+    console::println(" parked with the timer masked");
+    if noisy != 0 {
+        crate::panic::panic_now("an idle cpu took a timer interrupt it had no deadline for");
+    }
+    // And the sleep was the hundred milliseconds it asked for. Ten ticks at 100 Hz.
+    // This is the assertion that catches a `sleep_millis` whose conversion is off by
+    // the tick length: the silence above would still look perfect, because the wait
+    // would still have been a wait (`specs/tickless.md` T15).
+    if elapsed < 10 {
+        crate::panic::panic_now("a sleep of a hundred milliseconds returned before ten ticks");
+    }
+
+    // And they are still CPUs: one IPI each, answered.
+    for index in 1..online as usize {
+        crate::cpu::apic::send_wake(crate::cpu::percpu::apic_id(index));
+    }
+    let deadline = crate::time::ticks() + 50;
+    let mut answered = 0usize;
+    while crate::time::ticks() < deadline {
+        answered = 0;
+        for index in 1..online as usize {
+            if crate::cpu::percpu::wakes_of(index) > wakes_before[index] {
+                answered += 1;
+            }
+        }
+        if answered == aps {
+            break;
+        }
+        crate::time::sleep_millis(1);
+    }
+    console::print("[ofs-kernel] timer: ");
+    console::print_dec(answered as u64);
+    console::print(" of ");
+    console::print_dec(aps as u64);
+    console::println(" parked cpu(s) answered a wake ipi");
+    if answered != aps {
+        crate::panic::panic_now("a parked cpu did not answer its wake ipi");
+    }
+}
+
 /// Brings up the other CPUs and reports what happened.
 ///
 /// This is the last process test on purpose: everything before it runs on one
@@ -2557,6 +2712,9 @@ pub fn smp_self_test(bi: &crate::bootinfo::BootInfo) {
         crate::panic::panic_now("the boot CPU's %gs base is not its own block");
     }
 
+    // --- idle is silent, and still reachable ---------------------------------
+    idle_silence_test(online);
+
     // --- the lock, under load -------------------------------------------------
     //
     // `user/smp.asm` is four contexts of one process writing sixteen-byte blocks
@@ -2580,15 +2738,22 @@ pub fn smp_self_test(bi: &crate::bootinfo::BootInfo) {
     // M14: the boot CPU halts through the same idle stack path as an AP once, so
     // every CPU has executed it before the counters are read. The APs reach it
     // from their scheduler loops; the tick window below gives all of them time to.
+    //
+    // The timer is armed for it, because it is one-shot now and this halt is not
+    // inside the scheduler loop: a bare `hlt` with no deadline and no sleeper is a
+    // halt nothing would ever end (`specs/tickless.md` T11, T13).
+    crate::cpu::apic::arm_quantum();
     idle_wait();
 
-    // M17, in the form the TSC clock leaves it. Wall time used to *be* CPU 0's
+    // M17, in the form a one-shot timer leaves it. Wall time used to *be* CPU 0's
     // timer count, so the old assertion ("the wall delta equals CPU 0's delta")
-    // was a comparison of a number with itself. The clock is the TSC now, and the
-    // timer is a scheduling source that ought to run at 100 Hz; the assertion that
-    // means something is that the two agree -- twenty ticks of wall time and the
-    // timer interrupts CPU 0 took while they passed -- and that every CPU's timer
-    // fired in the window (`specs/tickless.md` T2, T10, T17).
+    // was a comparison of a number with itself; and while the timer was periodic
+    // the two agreed because both counted the same interrupts. Neither is true now:
+    // the clock is the TSC, and a one-shot timer armed for a 200 ms deadline fires
+    // once, at the deadline. What the window still shows is that the deadline was
+    // met and that every CPU's timer fired while its contexts were preempted
+    // (`specs/tickless.md` T2, T11, T17). The rate itself is measured in the timer
+    // self test, where one quantum is timed against the clock.
     let ticks_before = crate::time::ticks();
     let mut timers_before = [0u64; crate::cpu::percpu::MAX_CPUS];
     for index in 0..online as usize {
@@ -2599,28 +2764,48 @@ pub fn smp_self_test(bi: &crate::bootinfo::BootInfo) {
     crate::time::disable_interrupts();
     let wall_delta = crate::time::ticks() - ticks_before;
     let cpu0_delta = crate::cpu::percpu::timer_ticks_of(0) - timers_before[0];
-    let mut active_timers = 0u32;
-    for index in 0..online as usize {
+    let mut idle_timers = 0u32;
+    for index in 1..online as usize {
         if crate::cpu::percpu::timer_ticks_of(index) > timers_before[index] {
-            active_timers += 1;
+            idle_timers += 1;
         }
     }
     console::print("[ofs-kernel] timer: ");
     console::print_dec(wall_delta);
     console::print(" tick(s) of wall time, ");
     console::print_dec(cpu0_delta);
-    console::println(" timer interrupt(s) on cpu 0");
-    // Two ticks of slack: `wait_until` stops at the first instruction after the
-    // deadline, so it can overshoot by a tick, and the APIC timer's calibrated
-    // period is an integer count that is not exactly 10 ms.
-    let slack = 2;
-    if wall_delta < 20 || cpu0_delta + slack < wall_delta || cpu0_delta > wall_delta + slack {
-        crate::panic::panic_now(
-            "the APIC timer and the TSC clock disagree: the timer is not running at 100 Hz",
-        );
+    console::print(" timer interrupt(s) on cpu 0, ");
+    console::print_dec(idle_timers as u64);
+    console::print(" on ");
+    console::print_dec(online as u64 - 1);
+    console::println(" idle cpu(s)");
+    // The deadline the wait armed must have been met, this CPU must have taken the
+    // interrupt that ended it, and a CPU with no deadline must have taken none.
+    //
+    // That last one is what a one-shot timer buys and the reason this assertion
+    // had to be rewritten: with a periodic tick every CPU took twenty interrupts
+    // for twenty ticks of wall time whether it had anything to do or not, and the
+    // old form of this check asserted exactly that. The APs have been idle since
+    // the test program ended, so the only correct count for them is zero -- and a
+    // periodic timer restored anywhere would fail here as well as in the idle test
+    // (`specs/tickless.md` T11, T13, T17).
+    if wall_delta < 20 {
+        crate::panic::panic_now("the wait for twenty ticks returned early");
     }
-    if active_timers != online {
-        crate::panic::panic_now("a CPU's timer did not fire during the tick window");
+    if cpu0_delta == 0 {
+        crate::panic::panic_now("the timer armed for this wait never fired");
+    }
+    // One deadline, one interrupt. A one-shot timer programmed for the instant the
+    // wait is waiting for fires there; the same timer programmed for a quantum
+    // fires every 10 ms, which is what twenty ticks of wall time would show as
+    // twenty interrupts on this CPU (`specs/tickless.md` T14). Two is the tolerance
+    // for a quantum left armed by the halt just above, whose deadline had not yet
+    // passed when the window opened.
+    if cpu0_delta > 2 {
+        crate::panic::panic_now("the timer fired once per tick instead of once for the deadline");
+    }
+    if idle_timers != 0 {
+        crate::panic::panic_now("an idle cpu took a timer interrupt during the tick window");
     }
 
     // --- read and report one snapshot under the lock -------------------------
@@ -2797,14 +2982,46 @@ pub fn smp_self_test(bi: &crate::bootinfo::BootInfo) {
     if crate::cpu::percpu::lock_depth() != 1 {
         crate::panic::panic_now("releasing the inner lock takes left the outer one unlocked");
     }
+    // The window seen from the other side: one CPU had a deadline and one CPU
+    // fired. Under a periodic tick this said four, because the timer was an
+    // interrupt every CPU took whether it had work or not (`specs/tickless.md`
+    // T11, T13).
+    let mut fired = 0u32;
+    for index in 0..online as usize {
+        if crate::cpu::percpu::timer_ticks_of(index) > timers_before[index] {
+            fired += 1;
+        }
+    }
     console::print("[ofs-kernel] smp: timer(s) fired on ");
-    console::print_dec(active_timers as u64);
-    console::println(" cpu(s) during the tick window");
+    console::print_dec(fired as u64);
+    console::print(" of ");
+    console::print_dec(online as u64);
+    console::print(" cpu(s) during the tick window, ");
+    console::print_dec(online as u64 - fired as u64);
+    console::println(" with no deadline");
     KERNEL_LOCK.leave();
     if crate::cpu::percpu::lock_depth() != 0 {
         crate::panic::panic_now("the last kernel lock release left the lock held");
     }
     console::println("[ofs-kernel] smp: nested lock depth 3 -> 2 -> 1 -> 0, last release unlocked");
+
+    // The other half of the same property, counted from the other side: every
+    // interrupt this machine took from ring 3 found the lock free. The guard in the
+    // dispatcher panics on the first one that does not, so a number here is the
+    // evidence that the guard was reached at all -- an invariant nothing can violate
+    // and nothing exercises is not a test (`specs/smp.md` M5).
+    let mut ring3 = 0u64;
+    for index in 0..online as usize {
+        ring3 += crate::cpu::percpu::ring3_entries(index);
+    }
+    console::print("[ofs-kernel] smp: ");
+    console::print_dec(ring3);
+    console::print(" interrupt(s) from ring 3 found the kernel lock free on ");
+    console::print_dec(online as u64);
+    console::println(" cpu(s)");
+    if ring3 == 0 {
+        crate::panic::panic_now("no interrupt was ever taken from ring 3: the guard proved nothing");
+    }
     console::println("[ofs-kernel] smp self test passed");
 }
 
@@ -2960,6 +3177,11 @@ pub fn scheduler_loop(is_ap: bool) {
                 prepare(index);
                 let process = &*process(index);
                 let (rsp, resume) = (process.rsp, process.resume);
+                // A context is about to run on this CPU, so this CPU has a
+                // deadline: the quantum it loses the CPU after. The timer is
+                // one-shot and a previous decision may have masked it, so it is
+                // armed here rather than assumed (`specs/tickless.md` T10, T11).
+                crate::cpu::apic::arm_quantum();
                 KERNEL_LOCK.leave();
                 // Interrupts stay off across the entry: the fabricated ring-3
                 // frame carries `RFLAGS.IF`, so they come back at the `iretq`.
@@ -2973,11 +3195,29 @@ pub fn scheduler_loop(is_ap: bool) {
             continue;
         }
 
-        // Nothing ready on this CPU. What the rest of the machine is doing decides
-        // whether that is the end, a wait, or a bug.
+        // Nothing ready on this CPU, so the lock goes back: what follows is the
+        // pump, which writes to the console, and then a fresh decision.
+        KERNEL_LOCK.leave();
+
+        // A scripted keystroke is offered before the decision to sleep: this is
+        // the moment the machine has nothing to run, which is exactly when a test
+        // waiting for input should be answered (`specs/resilience.md` R8).
+        crate::tty::pump();
+
+        // What the rest of the machine is doing decides whether this is the end, a
+        // wait, or a bug -- and it is decided under the lock, together with the
+        // decision to park. That is the whole correctness of a tickless idle: a CPU
+        // that read the table, released the lock, and only then halted could miss
+        // the last context ending on another CPU, because that CPU would have found
+        // it not yet parked and sent it nothing. One critical section, no gap.
+        KERNEL_LOCK.enter();
+        if pick_ready().is_some() {
+            // Work appeared while the pump ran. Look again rather than park.
+            KERNEL_LOCK.leave();
+            continue;
+        }
         // SAFETY: the lock is held, so the scan is one instant.
         let machine = machine_scan();
-        KERNEL_LOCK.leave();
 
         // Every context has ended. On the boot CPU that is the end of the run its
         // caller asked for. An application processor stays in the loop instead:
@@ -2987,6 +3227,7 @@ pub fn scheduler_loop(is_ap: bool) {
         // later test and prove nothing about four CPUs pulling work
         // (`specs/smp.md` M16).
         if !is_ap && machine.finished() {
+            KERNEL_LOCK.leave();
             return;
         }
 
@@ -2995,21 +3236,38 @@ pub fn scheduler_loop(is_ap: bool) {
         // context exists, and no tick will make one (`specs/smp.md` M16). An input
         // waiter is not this case: the keyboard can wake it on its own.
         if machine.running == 0 && machine.waiting > 0 && machine.waiting_input == 0 {
+            KERNEL_LOCK.leave();
             panic::panic_now("deadlock: every remaining context is blocked");
         }
 
-        // Wait for something to change. The next tick is at most 10 ms away and
-        // wakes input waiters; a context that ends or blocks on another CPU changes
-        // the table under the lock. Either way this loop is the clock
-        // (`specs/tty.md` T4).
-        //
-        // A scripted keystroke is offered here as well as from the timer: this is
-        // the moment the machine has nothing to run, which is exactly when a test
-        // waiting for input should be answered (`specs/resilience.md` R8).
-        crate::tty::pump();
+        // Park: arm the timer if anything a tick could serve is still waiting, or
+        // mask it and rely on the wake IPI (`specs/tickless.md` T11, T13, T20).
+        let masked = park_timer(&machine);
+        crate::cpu::percpu::set_parked(masked);
+        KERNEL_LOCK.leave();
         idle_wait();
+        crate::cpu::percpu::clear_parked();
     }
 }
+
+/// Decides this CPU's next deadline before it halts, and says whether it parked
+/// with the timer masked.
+///
+/// A tick has two reasons to exist on an idle CPU: it wakes input waiters and it
+/// runs the tty pump. With no input waiter there is no reason, and the timer is
+/// masked -- the CPU halts until an IPI, the keyboard, or an arm from another CPU
+/// (`specs/tickless.md` T13). This is the whole of "tickless": a machine waiting
+/// for a keystroke takes no timer interrupt at all.
+fn park_timer(machine: &Machine) -> bool {
+    if machine.waiting_input > 0 {
+        crate::cpu::apic::arm_quantum();
+        false
+    } else {
+        crate::cpu::apic::mask_timer();
+        true
+    }
+}
+
 
 /// Process slots in use, and how many of those are zombies.
 ///

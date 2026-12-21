@@ -123,6 +123,61 @@ pub fn tsc_offset() -> u64 {
     TSC_OFFSETS[index].load(Ordering::Acquire)
 }
 
+/// Counts one wake IPI on this CPU.
+pub fn count_wake() {
+    let index = this() as usize;
+    if index < MAX_CPUS {
+        WAKE_COUNTS[index].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Wake IPIs CPU `index` has answered.
+pub fn wakes_of(index: usize) -> u64 {
+    WAKE_COUNTS[index].load(Ordering::Relaxed)
+}
+
+/// Counts an interrupt this CPU took from ring 3 with the lock free.
+pub fn count_ring3_entry() {
+    let index = this() as usize;
+    if index < MAX_CPUS {
+        RING3_COUNTS[index].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Interrupts `index` took from ring 3 with the lock free.
+pub fn ring3_entries(index: usize) -> u64 {
+    RING3_COUNTS[index].load(Ordering::Relaxed)
+}
+
+/// Records that this CPU is about to halt, and whether its timer is masked.
+pub fn set_parked(masked: bool) {
+    let index = this() as usize;
+    let bit = 1 << index;
+    if masked {
+        PARKED_MASKED.fetch_or(bit, Ordering::Release);
+    } else {
+        PARKED_MASKED.fetch_and(!bit, Ordering::Release);
+    }
+    PARKED.fetch_or(bit, Ordering::Release);
+}
+
+/// Records that this CPU is no longer halted.
+pub fn clear_parked() {
+    let bit = 1 << (this() as usize);
+    PARKED.fetch_and(!bit, Ordering::Release);
+    PARKED_MASKED.fetch_and(!bit, Ordering::Release);
+}
+
+/// True if CPU `index` is halted with nothing to run.
+pub fn is_parked(index: usize) -> bool {
+    PARKED.load(Ordering::Acquire) & (1 << index) != 0
+}
+
+/// True if CPU `index` parked with its timer masked.
+pub fn parked_masked(index: usize) -> bool {
+    PARKED_MASKED.load(Ordering::Acquire) & (1 << index) != 0
+}
+
 /// Bit `n` is set once CPU `n` is online. One atomic word, so the boot CPU's
 /// bounded wait and the AP's own announcement agree on one fact instead of two
 /// writers touching a plain byte (`specs/smp.md` M13).
@@ -141,6 +196,32 @@ static TSC_MARKERS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CP
 /// Bit `n`: CPU `n` has measured its offset. A CPU whose bit is clear must not be
 /// asked for the time — its raw TSC is a number in the set of wrong answers.
 static TSC_MEASURED: AtomicU64 = AtomicU64::new(0);
+
+/// Wake IPIs this CPU has answered. A parked CPU that says it took none was not
+/// asleep, and one that took none while another CPU sent it one is a CPU that
+/// missed the message (`specs/tickless.md` T13).
+static WAKE_COUNTS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Interrupts this CPU took from ring 3 with the kernel lock free.
+///
+/// Counted so the guard beside it is a number and not a hope: a `leave` that never
+/// ran makes a CPU believe it owns the lock, and every later take on it nests
+/// instead of blocking, so the boot goes on and the damage shows up much later as a
+/// release at zero (`specs/smp.md` M5). The guard panics on the first one, which
+/// means the count only accumulates on a machine where nothing leaked -- and a zero
+/// is then the statement that this CPU never took a single interrupt from user mode,
+/// which is a mistake in the test rather than in the lock.
+static RING3_COUNTS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Bit `n`: CPU `n` is halted with nothing to run. Written under the kernel lock
+/// by its own CPU before it halts, so a CPU that finds the bit set may send it an
+/// IPI without the message being lost: the interrupt is latched and delivered at
+/// the `sti; hlt` that follows (`specs/tickless.md` T13).
+static PARKED: AtomicU64 = AtomicU64::new(0);
+
+/// Bit `n`: CPU `n` parked with its timer masked, which is the property the idle
+/// claim rests on (`specs/tickless.md` T10, T11).
+static PARKED_MASKED: AtomicU64 = AtomicU64::new(0);
 
 /// Per-CPU event counters read by the boot CPU after the run. Atomics because
 /// another CPU writes them while the boot CPU reads: an aligned plain read is

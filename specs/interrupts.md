@@ -129,20 +129,29 @@ and MUST NOT be left generating interrupts.
 R15. The tick rate MUST be 100 Hz (10 ms), sufficient for scheduling and
 encoding the tick count in human-scale units without a division on every read.
 
-R16. The timer MUST run in periodic mode after calibration, so that the kernel
-does not have to reprogram it every tick.
+R16. The timer MUST be one-shot: armed to a deadline by the decision that needs
+it, and masked by a CPU that has none. Periodic mode MAY be used inside the
+calibration window and nowhere else, because a periodic timer is an interrupt
+every CPU takes whether it has anything to do or not
+(`specs/tickless.md` T10, T11).
 
-R17. The tick counter MUST be monotonic and MUST NOT go backwards, and it MUST
-be readable without disabling interrupts.
+R17. Time MUST be readable without disabling interrupts, MUST be monotonic on
+each CPU, and MUST NOT be derived from an interrupt count — the clock is the TSC
+plus a per-CPU offset (`specs/tickless.md` T1, T2). This replaces the earlier
+"tick counter" formulation, which described the clock this system had before
+`specs/tickless.md`.
 
 R18. The measured calibration MUST be checked against a plausible lower bound
 before it is used. A measurement of a few counts means the PIT expired before the
 timer started, and a timer built from that number would still tick — at a rate
 wrong by orders of magnitude, with every later timeout wrong with it.
 
-R19. A mask that stops interrupts MUST actually stop them. The self test checks
-that the tick counter does not move while interrupts are disabled, because an
-interrupt path that ignores `RFLAGS.IF` would otherwise be invisible.
+R19. A mask that stops interrupts MUST actually stop them, and the clock MUST
+NOT depend on them. The self test asserts both halves: the clock advances while
+interrupts are disabled — asserting the opposite would assert the bug the tickless
+slice removed — and no context is preempted (`specs/tickless.md` T16). An
+interrupt path that ignores `RFLAGS.IF` is still visible, as a preemption count
+that moved when it should not have.
 
 ## 4. Design
 
@@ -153,8 +162,15 @@ vector layout (IDT, 256 entries)
 0x20..0x2F   reserved for the 8259s    (never used, PICs are masked)
 0x40..0x4F   hardware IRQs from the APIC (16 slots, two used: the timer and
              the keyboard)
+0x50         the wake IPI (fixed delivery, local APIC only; no IO APIC line
+             computes this vector)
 0xFF         catch-all for everything else
 ```
+
+`0x50` is deliberately outside the sixteen slots. An IO APIC redirection entry
+names `IRQ_BASE + n`, so slot 1 is the keyboard's `0x41`; a wake IPI placed on a
+slot replaces whatever line owns that vector. The first version of the IPI did
+exactly that and the keyboard went silent (`specs/tickless.md` §3.8).
 
 The 8259s are remapped to `0x20..0x2F` first, in the canonical ICW1–ICW4
 sequence, and masked immediately afterwards. That keeps a spurious IRQ off the
@@ -168,7 +184,9 @@ The APIC timer vector is `0x40`. The calibration:
 3. poll the PIT channel 2 output bit until it goes high;
 4. read the APIC timer's current count: `elapsed = start - current` is the
    number of APIC cycles in 10 ms;
-5. program the APIC timer as periodic with `count = elapsed`, i.e. 10 ms.
+5. program the APIC timer as periodic with `count = elapsed`, i.e. 10 ms, for as
+   long as it takes to record the rate; the timer is masked immediately afterwards
+   and armed one-shot from then on (`specs/tickless.md` T10).
 
 The APIC timer divide configuration is set to 16 before calibrating and is not
 changed afterwards, so the calibrated count stays valid.

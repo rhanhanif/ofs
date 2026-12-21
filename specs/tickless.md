@@ -1,14 +1,21 @@
 # A Clock That Does Not Need an Interrupt
 
-**Version:** 0.1 · **Status:** draft · **Applies to:** `ofs-kernel` (`time`,
-`cpu::apic`, `cpu::percpu`, `sched`, `kbd`), `ofs-libc`
+**Version:** 0.2 · **Status:** normative for P1 · **Applies to:** `ofs-kernel`
+(`time`, `cpu::apic`, `cpu::percpu`, `cpu::irq`, `cpu::idt`, `sched`, `kbd`),
+`ofs-libc`
 
-**Implementation state:** stage A landed — the clock is the TSC, per CPU, and no
-interrupt advances it; `TICKS` and the "only CPU 0 advances the clock" rule are
-gone. Stage B — the one-shot, deadline-driven timer and a silent idle — is not
-started: the APIC timer is still periodic, so a CPU that has nothing to run still
-takes 100 interrupts a second. §5 and §6 carry stage A's markers and breaks;
-stage B's rows are marked as its own.
+**Implementation state:** stages A and B landed. The clock is the TSC, per CPU,
+and no interrupt advances it; `TICKS` and the "only CPU 0 advances the clock" rule
+are gone. The APIC timer is one-shot: it is armed to a deadline by the decision
+that needs it and masked when a CPU has nothing to run, so an idle CPU takes no
+timer interrupt at all and is reached by a wake IPI instead. §5 lists the markers
+both stages produce and §6 the breaks each assertion was verified with — including
+two that changed nothing, recorded as such.
+
+The slice also found and fixed a bug outside its own subject: `sleep_millis`
+divided milliseconds by the tick length in *microseconds*, so a hundred
+milliseconds was one tick and every millisecond sleep in the kernel was ten times
+shorter than it said (§6, T15).
 
 ## 1. Scope
 
@@ -145,6 +152,19 @@ masks it. That is what makes idle silent — a halted CPU with no deadline and n
 sleepers has `LVT` masked, so nothing fires until an IPI, the keyboard, or another
 CPU arms its timer for it.
 
+Three calls do the arming, and nothing else writes `LVT` after calibration:
+
+| Call | Deadline | Who |
+|---|---|---|
+| `arm_ticks(n)` | `n` ticks from now | `wait_until`, every round, for the remainder of the wait |
+| `arm_quantum()` | one quantum (10 ms) | the scheduler loop entering a context, and the idle path when an input waiter exists |
+| `mask_timer()` | none | the idle path when nothing a tick could serve is left |
+
+`timer_is_periodic()` reads the mode bit back, and the timer self test asserts it
+is clear (`T10`). That assertion is the only thing that can see the mode: parking
+masks the LVT, so a periodic timer that is masked is silent, and the idle test
+below passes with one. §6's second row is the measurement of exactly that.
+
 A deadline that arrives while its CPU is inside the kernel (interrupts disabled)
 is not lost: the timer's one-shot expiry is latched by the APIC, so it is delivered
 as soon as `sti` runs. `arm` is never called with a deadline in the past — that
@@ -155,36 +175,68 @@ is clamped to "now", which delivers on the next instruction boundary.
 
 The scheduler loop's idle path becomes:
 
-1. take the lock, look at the table; if there is work, run it;
-2. otherwise compute the next deadline from the run queue and the sleepers;
-3. arm this CPU's timer to it, or mask if there is none and no other CPU can
-   need this one (a parked CPU can always be woken by an IPI, which needs no
-   timer);
-4. halt on the idle stack with interrupts enabled — the same `idle_wait` as today;
-5. on return, take the lock again.
+1. the lock goes back, and a scripted keystroke is offered (`tty::pump`, which
+   prints and so cannot run under the lock);
+2. take the lock again, and in **one** critical section: look for work, scan the
+   table, decide whether the machine has finished or deadlocked, decide the
+   deadline, arm or mask the timer, and mark this CPU parked;
+3. halt on the idle stack with interrupts enabled — the same `idle_wait` as
+   today;
+4. on return, clear the parked mark and take the lock again.
 
-The counters that make this checkable already exist per CPU: `HALT_COUNTS` counts
-halts, `TIMER_COUNTS` counts timer interrupts, `PREEMPTION_COUNTS` counts
-preemptions. The new assertion is `TIMER_COUNTS` does not move across a measured
-idle interval that nothing armed, which is a number the kernel can print and a
-break can falsify.
+Steps 2 and 3 being one section is the correctness of the whole thing: a CPU that
+read the table, released the lock, and only then halted could miss the last
+context ending on another CPU, because that CPU would have found it not yet parked
+and sent it nothing. §6 records what that cost when it was written the other way
+(a boot that hung with every slot free).
+
+The deadline itself is still only "is anything waiting for a tick":
+
+```
+park(cpu) = waiting_input > 0 ? arm_quantum() : mask_timer()
+```
+
+An input waiter is the only idle state a tick can end; everything else that could
+make work ready runs on the CPU that made it ready and says so with an IPI. The
+counters that make this checkable are per CPU: `TIMER_COUNTS`, `HALT_COUNTS`,
+`WAKE_COUNTS`, and the two bits `PARKED`/`PARKED_MASKED`. The assertions are
+numbers: all other CPUs parked and masked, `TIMER_COUNTS` unchanged across a
+measured idle interval, the interval as long as the sleep asked for, and every
+parked CPU answering an IPI.
 
 ### 3.7 What waits change
 
-`wait_until(target_ticks)` keeps its signature and changes its body: it arms the
-local CPU's timer for the target when the deadline is nearer than whatever is
-already armed, then halts or spins according to interrupts. A wait no longer
-depends on a periodic tick that happens to arrive: it reprograms the timer to the
-instant it is waiting for.
+`wait_until(target_ticks)` keeps its signature and changes its body: each round it
+arms the local CPU's timer for the remainder of the wait and halts. A wait no
+longer depends on a periodic tick that happens to arrive: it programs the timer to
+the instant it is waiting for, so a wait of twenty ticks costs one interrupt and
+not twenty (§6, T14).
 
 `sleep_millis` keeps rounding up to a tick, because 100 Hz is the resolution every
-caller already assumes; it returns early only if the clock says the deadline has
-passed.
+caller already assumes. The rounding was wrong: it divided milliseconds by
+`TICK_MICROS`, so `(100 + 9999) / 10000` was one tick. It now divides by
+`TICK_MILLIS = TICK_MICROS / 1000`, and the idle test asserts that a hundred
+milliseconds of idle is ten ticks of silence (`T15`) — which is what noticed.
 
 The timer self test's assertion "the tick advanced while interrupts were disabled"
 is **replaced**, not deleted: with the clock on the TSC that assertion now says the
 opposite of the truth. What must not advance while interrupts are disabled is the
 *preemption* count; the clock must advance, and the test asserts both.
+
+### 3.8 The wake IPI is not an interrupt slot
+
+`IRQ_BASE..IRQ_BASE+16` are the sixteen IO APIC slots, and the IO APIC computes a
+line's vector as `IRQ_BASE + irq` — so ISA line 1, the keyboard, owns `0x41`. The
+first version of the wake IPI took slot 1 and registered its handler there: the
+keyboard's handler was replaced with a function that counted a wake, and the
+keyboard self test injected nine bytes and saw none. The IPI therefore gets
+`WAKE_VECTOR = 0x50`, past the slots, with its own one-line stub, and the
+dispatcher counts it and writes `EOI`. Nothing routes to `0x50`; the only sender
+is `send_wake`, which is a fixed-delivery message from one CPU to another.
+
+It carries no information. The interrupted CPU is halted, and the interrupt frame
+is what `hlt` resumes after — that is the entire effect, and it is why a parked
+CPU needs no timer to be reachable.
 
 ## 4. Requirements
 
@@ -213,8 +265,9 @@ opposite of the truth. What must not advance while interrupts are disabled is th
 
 ## 5. Verification
 
-Planned, in the order the stages land. Each marker belongs to the stage that can
-produce it; a marker the boot cannot reach yet is listed with that stage.
+In the order the stages landed. Each marker belongs to the stage that produced it;
+where stage B rewrote a line stage A introduced, the row says so and the rewritten
+form is in stage B's table.
 
 **Stage A — the clock leaves the interrupt.** Landed. The markers below are in
 `scripts/lib/boot-markers.sh` and each one is checked, not just printed.
@@ -223,8 +276,8 @@ produce it; a marker the boot cannot reach yet is listed with that stage.
 |---|---|
 | `timer: clock N tick(s) with interrupts off, M preemption(s)` | T1, T16: a 30 ms `hlt`-free busy wait with `cli` advances the clock and preempts nothing. `N > 0` and `M == 0` are both asserted |
 | `timer: cpu N offset D us behind, clock C us at bring-up` | T5, T6, T7, T19: each AP measured its own offset against the boot CPU's marker, reads the clock, and is behind by 1 µs..200 ms. All three readings are the same clock to within a second |
-| `timer: 20 tick(s) of wall time, 20 timer interrupt(s) on cpu 0` | T2, T10, T17: two independent clocks — the TSC and the 100 Hz APIC timer — agree to within two ticks over twenty. Before this slice this compared a number with itself |
-| `smp: timer(s) fired on 4 cpu(s) during the tick window` | T17's other half: every CPU's timer ran, so the agreement above is not one CPU's |
+| `timer: 20 tick(s) of wall time, 20 timer interrupt(s) on cpu 0` | T2, T10, T17: two independent clocks — the TSC and the 100 Hz APIC timer — agree to within two ticks over twenty. Before this slice this compared a number with itself. **Rewritten in stage B**: with a one-shot timer the same twenty ticks cost one interrupt, and the count that must be zero is the idle CPUs' |
+| `smp: timer(s) fired on 4 cpu(s) during the tick window` | T17's other half: every CPU's timer ran, so the agreement above is not one CPU's. **Rewritten in stage B** for the same reason: four firing meant four CPUs taking a tick they did not need |
 | `timer self test passed` | T16, behind the replaced assertion |
 | `boot: N us to P1 slice complete` | T8: unchanged in meaning, still under 2 s under KVM |
 
@@ -232,15 +285,19 @@ The old `timer: clock N us` and `one clock on N cpu(s)` markers were dropped
 while writing the stage: both described numbers nothing compared. The offset line
 carries the clock reading instead, and the wall-time line carries the comparison.
 
-**Stage B — the timer follows the deadline.**
+**Stage B — the timer follows the deadline.** Landed. Every line below is checked
+by `scripts/lib/boot-markers.sh`, with the numbers it demands.
 
 | Marker | What it proves |
 |---|---|
-| `timer: idle N ms, 0 timer interrupt(s) on cpu K` | T11, T13, T20 |
-| `timer: the deadline woke cpu K after N ms, M tick(s) late` | T14 |
-| `timer: one-shot, count N for the next deadline` | T10, T11 |
-| `timer: an IPI woke idle cpu K` | T13's other half |
-| `sched: N tick(s), preempted P on C cpu(s)` | T17, unchanged |
+| `timer: one-shot, calibrated count N` | T10, T11: the calibration period is over and the timer is one shot at a time. `N > 0` |
+| `timer: one quantum N us against 10000 us asked for` | T2, T10: one quantum, armed and timed against the TSC clock, is a hundredth of a second to within a tenth. The measurement, not the calibration constant |
+| `timer: rate N cycles per 10 ms, one deadline at a time at 100 Hz` | T2, T11: the calibrated rate and the tick unit agree, and the sentence says what the timer is now for |
+| `timer: N tick(s) idle, M of 3 parked cpu(s) took a timer interrupt, B parked with the timer masked` | T11, T13, T15, T20: a hundred milliseconds of a machine with nothing to run. `N >= 10` (the sleep lasted what it asked for), `M == 0` (silence), `B == 3` (every parked CPU had the timer masked) |
+| `timer: 3 of 3 parked cpu(s) answered a wake ipi` | T13's other half: silence is not death; each parked CPU is reached and answers |
+| `timer: 20 tick(s) of wall time, 1 timer interrupt(s) on cpu 0, 0 on 3 idle cpu(s)` | T2, T14, T17: a twenty-tick wait costs **one** deadline (`1..2`, never twenty), and the three idle CPUs take none. Before this slice this line asserted that all four fired |
+| `smp: timer(s) fired on 1 of 4 cpu(s) during the tick window, 3 with no deadline` | T17's other half, reversed by the slice: exactly one CPU had a deadline and exactly one fired |
+| `timer self test passed`, `sched: 52 switches, 48 of them on the timer` | T16, T17 unchanged: preemption still happens, and still happens on a timer |
 
 ## 6. Verification by breaking
 
@@ -260,6 +317,23 @@ reverted.
 | T4 | not reachable from a boot test | The requirement is that cycles-to-microseconds is exact for any interval a test measures. Every interval the boot measures is compared against *another* clock (the PIT's 10 ms window at calibration, the APIC timer at 100 Hz, the boot budget against the wall) and none of them is exact enough to see a rounding error in the conversion. A break that truncates the `u128` square would be invisible here and visible only at uptime measured in days |
 | T7 | not reachable on this machine | Two CPUs' clocks agreeing over an uptime is a hardware property. QEMU's vCPUs share a synchronised TSC, so an offset that drifted would not drift here; the row above records the same blindness from the other side |
 | T8 | `boot_micros` rewritten to use the per-CPU offset | invisible: the boot budget is measured on CPU 0, whose offset is zero, so the two arithmetic paths are the same expression. The boot-CPU-only rule is a panic on the wrong CPU, which nothing in the boot reaches |
+
+Stage B is complete. Each row is a break that was applied, built, booted and
+reverted; the two rows that say "no difference" are measurements of a guard being
+the only witness, not of a guard being unnecessary.
+
+| Requirement | Break | Result |
+|---|---|---|
+| T10 | `arm_one_shot` writes `LVT` with the periodic bit | `PANIC: the local APIC timer is in periodic mode`, 37 `ok` / 207 failed. The mode assertion fires before anything else can |
+| T10 | the same periodic bit, **with the mode assertion disabled** | **No difference**: 250 `ok`, 0 failed, boot completed. Parking makes the LVT masked, so a periodic timer with nothing to run is silent — the idle test passes with a periodic timer. Recorded because it is the reason the mode assertion exists: nothing else can see the mode bit |
+| T11, T13 | `park_timer` always arms a quantum and reports "not masked" | `PANIC: an application processor is idle with its timer armed`, 225 / 19. The first of the two idle assertions, so the one that names the cause |
+| T11, T20 | `park_timer` arms one cycle and reports "masked" | the same panic, 225 / 19 — and that is the finding: a parked CPU with a deadline keeps getting interrupted, so it leaves and re-enters the parked state, and the parked flag is what flaps first. The noise count cannot be reached without disabling the check in front of it |
+| T11, T20 | the same, with the parked/masked check disabled | `PANIC: an idle cpu took a timer interrupt it had no deadline for`, with `timer: 1 tick(s) idle, 3 of 3 parked cpu(s) took a timer interrupt, 1 parked with the timer masked`. 225 / 19. The number in the log is the assertion |
+| T13 | `broadcast_wake` sends nothing | `PANIC: a CPU counted no timer interrupt of its own`, 230 / 14. **Not a hang**, which was the expected result: the boot CPU runs the whole test itself, so the SMP program still completes, and what the break destroys is the APs ever receiving any work. The per-CPU summary catches it as three CPUs with zero timer interrupts. A hang would have been the other possible outcome (`run_since` never returning) and did not happen because nothing waits for an AP |
+| T14 | `arm_ticks` ignores its argument and arms one quantum | `timer: 20 tick(s) of wall time, 20 timer interrupt(s) on cpu 0` and `PANIC: the timer fired once per tick instead of once for the deadline`, 228 / 16. The deadline waited for is met and the wait still works — only the count says the timer was programmed for a tick instead of for the instant asked for |
+| T13 | `send_wake` writes no `ICR` | `timer: 0 of 3 parked cpu(s) answered a wake ipi` and `PANIC: a parked cpu did not answer its wake ipi`, 225 / 19. Silence without death is not enough: the message has to arrive |
+| T15 | `sleep_millis` divides milliseconds by `TICK_MICROS`, the tick in microseconds — the bug this slice found in the tree | `timer: 1 tick(s) idle` and `PANIC: a sleep of a hundred milliseconds returned before ten ticks`, 225 / 21. With the periodic tick this was invisible: the idle interval was still silent, still had zero interrupts, and only its *length* was wrong by a factor of ten |
+| T2 | `arm_quantum` arms half the calibrated count | `timer: one quantum 5312 us against 10000 us asked for` and `PANIC: the timer's period is not the hundredth of a second it claims`, 37 / 212. Both the kernel's bound and the marker's bound fail, which is the point of measuring the period instead of trusting the calibration constant |
 
 ## 7. Deliberate limitations
 
@@ -289,3 +363,21 @@ reverted.
 - **The boot CPU is the reference.** An AP's clock is behind by its own bring-up,
   and nothing corrects for it afterwards. The error is bounded by the trampoline
   and does not grow, so it is a constant offset between CPUs, not a drifting one.
+- **A parked CPU is only as reachable as its IPI.** Masking the timer is what makes
+  idle silent, and the only thing left that can wake a parked CPU is an interrupt
+  from outside: an IPI, the keyboard, or a device line. There is no watchdog and no
+  timeout — a lost IPI is a CPU that never runs again, and the boot would hang
+  rather than report. §6's `broadcast_wake` row is the empirical side of this: the
+  break did not hang there, because that test never waits for an AP, but a test
+  that did would have.
+- **A machine waiting for a keystroke still ticks.** The idle decision is "does
+  anything here need a tick?", and an input waiter does: the tty pump and the
+  input timeout are driven by ticks. So the tickless claim is about a machine with
+  nothing to run *and nothing waiting for input*, which is what the idle test
+  measures. Driving the keyboard entirely by interrupts is a tty slice, not this
+  one.
+- **The wake IPI does not hand work over.** A CPU that makes a context ready sends
+  an IPI and may run that context itself; there is no affinity and no balancing.
+  That is deliberate — the lock is the only shared state, and a context that runs
+  on the CPU that woke it is the cheapest correct answer for the four CPUs P1
+  knows about.

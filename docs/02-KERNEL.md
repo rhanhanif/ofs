@@ -960,6 +960,18 @@ already holds it increments the depth, and only the last leave unlocks. That is
 what makes "take at entry, release at exit" safe to write as a plain pair of
 calls, including the paths that never return.
 
+**The dispatcher now says when that pair is broken.** A ring-3 interrupt that
+arrives with a depth is the first symptom of a release that never ran: the owning
+CPU then believes it holds a lock no other CPU can take, every later take on it
+nests instead of blocking, and the damage appears thousands of dispatches later as
+a release at zero, in a frame that names nothing. The check costs one comparison
+and one counter, it prints the vector and the depth before it panics, and the
+summary quotes how many interrupts passed it — 482 on UEFI, 479 on BIOS — so "the
+guard was reached" is a number rather than a branch nothing exercises. Breaking
+the syscall path's release produced `vector 64 from ring 3 at kernel lock depth 6`
+and the panic; removing the counter produced `no interrupt was ever taken from
+ring 3: the guard proved nothing` (`specs/smp.md` §5.1).
+
 **The test found the bug the rule existed for.** The scheduler loop now refuses to
 run a context that reached it holding the lock, and that invariant caught `exec`
 returning to ring 3 without releasing: one CPU would have carried the kernel lock
@@ -1139,7 +1151,7 @@ seventh attempt changed nothing at all: preserving only `Promise` pages across
 `Private` by then. That is recorded in the spec, because a break that does nothing
 is a fact about the test.
 
-#### 2.2.12 A clock an interrupt cannot stop
+#### 2.2.12 A clock an interrupt cannot stop, a timer that stops when idle
 
 Until this slice the kernel had one clock, and it was an interrupt count. `TICKS`
 was incremented by the boot CPU's timer handler a hundred times a second, every
@@ -1173,10 +1185,13 @@ anything: `on_tick` counts this CPU's interrupts for the SMP test and returns.
 `TICKS` is gone, and with it `specs/smp.md` M17's rule that only CPU 0 may advance
 the clock — a rule that existed to stop four timers making a second last a quarter
 of one. One TSC and one rate make that structural. The old assertion, "the wall
-delta equals CPU 0's timer delta", compared a number with itself; the new one
-compares two independent clocks, the TSC and the 100 Hz APIC timer, over twenty
-ticks and allows two ticks of slack for the deadline's overshoot and the
-calibrated period's rounding.
+delta equals CPU 0's timer delta", compared a number with itself, and the
+intermediate one — two independent clocks, the TSC and a 100 Hz APIC timer,
+allowed two ticks of slack — asserted agreement between a clock and a periodic
+ticker. Stage B deleted the ticker, so the assertion is now about the property
+the one-shot timer exists for: one deadline, one interrupt. A twenty-tick wait
+must show at least twenty ticks of wall time, at least one interrupt on the CPU
+that armed it, and at most two — and the CPUs with no deadline must show none.
 
 **Five breaks, and what each bought.** Counting interrupts again (the code the
 slice deleted) turned the masked-wait assertion into `clock 0 tick(s)` and a panic,
@@ -1193,12 +1208,41 @@ and that is recorded as a break that does nothing rather than dropped. Finally,
 measuring no offset at all made the AP's first clock reading panic with its own
 name, 23 assertions in.
 
-**What is left.** The timer is still periodic: a CPU with nothing to run takes a
-hundred interrupts a second anyway, which is the "tickless" half this stage did
-not reach. Masking it needs a wake IPI, because a halted CPU with a masked timer
-and no other CPU sending it one is a CPU that never wakes — and the kernel has no
-reschedule IPI yet. That is `specs/tickless.md` stage B, and the spec says so
-where the roadmap used to say "not started".
+**The timer follows the deadline.** The periodic mode is gone. `LVT` is written
+one-shot by three calls and nothing else: `arm_ticks(n)` for the remainder of a
+wait, `arm_quantum()` for a preemption, and `mask_timer()` when a CPU has nothing
+to run. A wait therefore costs one deadline instead of one interrupt per tick — a
+twenty-tick wait takes one interrupt, and the log says so — and a CPU that parks
+takes none at all.
+
+**A parked CPU needs a way back.** Masking the timer is only safe if something else
+can wake the CPU, so the slice added a wake IPI. Its vector is `0x50`, **not** an
+interrupt slot, and that is a bug found by the boot: slots are `0x40..0x4F` and the
+IO APIC computes a line's vector as `IRQ_BASE + irq`, so ISA line 1 — the keyboard —
+owns `0x41`. The first version of the IPI took slot 1 and replaced the keyboard's
+handler; the keyboard self test then injected nine bytes and saw none. The IPI now
+has its own stub, its own vector and one job: interrupt a `hlt`. Every site that
+makes a context `Ready` broadcasts it to the CPUs that are parked, and the idle
+path makes the whole decision — work, machine state, deadline, parked mark — inside
+one critical section, because a CPU that looked at the table, released the lock and
+only then halted could miss the last context ending elsewhere. It did: the first
+version hung the boot with every slot free and the boot CPU parked.
+
+**What idle looks like in the log.** `timer: 10 tick(s) idle, 0 of 3 parked cpu(s)
+took a timer interrupt, 3 parked with the timer masked` is the claim as a
+measurement: a hundred milliseconds with nothing to run, and no CPU took a tick it
+had no deadline for. The wake line follows it — every parked CPU answering an IPI —
+because silence is not death. Both are asserted, and the local APIC's mode bit is
+asserted too, since parking masks the LVT and a periodic timer is otherwise
+invisible: a break that restored the periodic bit and disabled that one assertion
+passed the whole boot.
+
+**A bug this slice found.** `sleep_millis` divided milliseconds by `TICK_MICROS`,
+the length of a tick in *microseconds*, so `(100 + 9999) / 10000` was one tick:
+every millisecond sleep in the kernel was ten times shorter than it said. Nothing
+noticed while the clock was an interrupt count, because the idle interval was still
+silent and still had zero interrupts — only its length was wrong. The idle test
+prints the length, and asserts it, and the conversion is now `TICK_MILLIS`.
 
 ### 2.3 Scheduler
 

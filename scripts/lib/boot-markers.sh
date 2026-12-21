@@ -117,7 +117,46 @@ check_kernel() {
     check_marker "$log" "[ofs-kernel] acpi: madt lapic" || fail=1
     check_marker "$log" "[ofs-kernel] apic: enabled at" || fail=1
     check_marker "$log" "[ofs-kernel] timer: calibrated" || fail=1
-    check_marker "$log" "[ofs-kernel] timer: 100 Hz periodic" || fail=1
+    # T11: the timer is one-shot, so the line that used to say "100 Hz periodic"
+    # now says how many cycles of calibration became its first deadline.
+    one_shot=$(grep -oE 'timer: one-shot, calibrated count [0-9]+' "$log" | head -1)
+    if [[ "$one_shot" =~ timer:\ one-shot,\ calibrated\ count\ ([0-9]+) ]]; then
+        if [[ "${BASH_REMATCH[1]}" -gt 0 ]]; then
+            echo "  ok   one-shot timer calibrated to ${BASH_REMATCH[1]} cycles per deadline"
+        else
+            echo "  FAIL one-shot timer calibrated to zero cycles"
+            fail=1
+        fi
+    else
+        echo "  FAIL no one-shot timer marker"
+        fail=1
+    fi
+    # T2/T10/T11: the period, measured instead of claimed. One quantum armed, timed
+    # against the TSC clock, must land within a tenth of the tenth of a second it
+    # was asked for -- and the line that follows says the timer is one deadline at a
+    # time, which is the answer to what used to be a periodic tick.
+    quantum=$(grep -oE 'timer: one quantum [0-9]+ us against [0-9]+ us asked for' "$log" | head -1)
+    if [[ "$quantum" =~ timer:\ one\ quantum\ ([0-9]+)\ us\ against\ ([0-9]+)\ us\ asked\ for ]]; then
+        measured=${BASH_REMATCH[1]}
+        asked=${BASH_REMATCH[2]}
+        if [[ "$asked" -eq 10000 && "$measured" -ge 9000 && "$measured" -le 11000 ]]; then
+            echo "  ok   one quantum measured $measured us against $asked us asked for"
+        else
+            echo "  FAIL one quantum measured $measured us against $asked us asked for"
+            fail=1
+        fi
+    else
+        echo "  FAIL no valid one-quantum line"
+        fail=1
+    fi
+    check_marker "$log" "[ofs-kernel] timer: rate" || fail=1
+    deadline=$(grep -oE 'one deadline at a time at [0-9]+ Hz' "$log" | head -1)
+    if [[ "$deadline" == "one deadline at a time at 100 Hz" ]]; then
+        echo "  ok   one deadline at a time at 100 Hz"
+    else
+        echo "  FAIL the timer does not say it is one deadline at a time at 100 Hz"
+        fail=1
+    fi
     check_marker "$log" "[ofs-kernel] interrupts: enabling" || fail=1
     check_marker "$log" "[ofs-kernel] timer self test: " || fail=1
     # T1/T16: the clock is the TSC, so a CPU that masked interrupts still spends
@@ -770,18 +809,58 @@ check_kernel() {
     # as a wrong count here rather than as a hang.
     # The pid follows the vm test's six: the smp program is created after it, so a
     # test that adds processes moves this number and nothing else.
-    # T2/T10/T17: twenty ticks of wall time are twenty of CPU 0's timer interrupts,
-    # give or take the deadline's overshoot and the calibrated period's rounding.
-    # Before this slice this compared a number with itself; now it compares two
-    # independent clocks.
-    wall=$(grep -oE 'timer: [0-9]+ tick\(s\) of wall time, [0-9]+ timer interrupt\(s\) on cpu 0' "$log" | head -1)
-    if [[ "$wall" =~ timer:\ ([0-9]+)\ tick\(s\)\ of\ wall\ time,\ ([0-9]+)\ timer\ interrupt\(s\)\ on\ cpu\ 0 ]]; then
+    # T11/T15/T20: a hundred milliseconds with nothing to run is ten ticks of
+    # silence -- the sleep lasted the ten ticks it asked for, none of the three
+    # parked CPUs took a timer interrupt, and all three had the timer masked. The
+    # count of interrupts is the number this slice exists to make zero.
+    idle=$(grep -oE 'timer: [0-9]+ tick\(s\) idle, [0-9]+ of [0-9]+ parked cpu\(s\) took a timer interrupt, [0-9]+ parked with the timer masked' "$log" | head -1)
+    if [[ "$idle" =~ timer:\ ([0-9]+)\ tick\(s\)\ idle,\ ([0-9]+)\ of\ ([0-9]+)\ parked\ cpu\(s\)\ took\ a\ timer\ interrupt,\ ([0-9]+)\ parked\ with\ the\ timer\ masked ]]; then
+        idle_ticks=${BASH_REMATCH[1]}
+        noisy=${BASH_REMATCH[2]}
+        parked=${BASH_REMATCH[3]}
+        masked=${BASH_REMATCH[4]}
+        if [[ "$idle_ticks" -ge 10 && "$noisy" -eq 0 && "$parked" -eq 3 && "$masked" -eq 3 ]]; then
+            echo "  ok   $idle_ticks tick(s) idle, $noisy of $parked parked cpu(s) took a timer interrupt, $masked masked"
+        else
+            echo "  FAIL $idle_ticks tick(s) idle, $noisy of $parked parked cpu(s) took a timer interrupt, $masked masked"
+            fail=1
+        fi
+    else
+        echo "  FAIL no valid idle-silence line"
+        fail=1
+    fi
+    # T13's other half: silence is not death. Each parked CPU is reached by an IPI
+    # and answers it -- the wake path a masked timer depends on.
+    woke=$(grep -oE 'timer: [0-9]+ of [0-9]+ parked cpu\(s\) answered a wake ipi' "$log" | head -1)
+    if [[ "$woke" =~ timer:\ ([0-9]+)\ of\ ([0-9]+)\ parked\ cpu\(s\)\ answered\ a\ wake\ ipi ]]; then
+        answered=${BASH_REMATCH[1]}
+        asked=${BASH_REMATCH[2]}
+        if [[ "$answered" -eq 3 && "$asked" -eq 3 ]]; then
+            echo "  ok   $answered of $asked parked cpu(s) answered a wake ipi"
+        else
+            echo "  FAIL $answered of $asked parked cpu(s) answered a wake ipi"
+            fail=1
+        fi
+    else
+        echo "  FAIL no valid wake-ipi line"
+        fail=1
+    fi
+    # T2/T11/T13/T17: the wait armed one deadline and one interrupt ended it, while
+    # the three CPUs that had nothing to run took none. The number that would be
+    # twenty under a periodic tick is zero for them, which is the whole claim of
+    # this slice and the reason the old "wall delta equals timer delta" check is
+    # gone: it compared a number with itself, then compared two clocks that both
+    # counted the same interrupts.
+    wall=$(grep -oE 'timer: [0-9]+ tick\(s\) of wall time, [0-9]+ timer interrupt\(s\) on cpu 0, [0-9]+ on [0-9]+ idle cpu\(s\)' "$log" | head -1)
+    if [[ "$wall" =~ timer:\ ([0-9]+)\ tick\(s\)\ of\ wall\ time,\ ([0-9]+)\ timer\ interrupt\(s\)\ on\ cpu\ 0,\ ([0-9]+)\ on\ ([0-9]+)\ idle\ cpu\(s\) ]]; then
         wall_ticks=${BASH_REMATCH[1]}
         wall_timer=${BASH_REMATCH[2]}
-        if [[ "$wall_ticks" -ge 20 && $(( wall_timer - wall_ticks )) -le 2 && $(( wall_ticks - wall_timer )) -le 2 ]]; then
-            echo "  ok   $wall_ticks tick(s) of wall time against $wall_timer timer interrupt(s)"
+        idle_timer=${BASH_REMATCH[3]}
+        idle_cpus=${BASH_REMATCH[4]}
+        if [[ "$wall_ticks" -ge 20 && "$wall_timer" -ge 1 && "$wall_timer" -le 2 && "$idle_timer" -eq 0 && "$idle_cpus" -eq 3 ]]; then
+            echo "  ok   $wall_ticks tick(s) of wall time, $wall_timer timer interrupt(s) on cpu 0, $idle_timer on $idle_cpus idle cpu(s)"
         else
-            echo "  FAIL $wall_ticks tick(s) of wall time but $wall_timer timer interrupt(s)"
+            echo "  FAIL $wall_ticks tick(s) of wall time, $wall_timer timer interrupt(s) on cpu 0, $idle_timer on $idle_cpus idle cpu(s)"
             fail=1
         fi
     else
@@ -891,17 +970,35 @@ check_kernel() {
     fi
     # M7: nested takes counted depth 3 -> 2 -> 1 -> 0 and the last release freed it.
     check_marker "$log" "[ofs-kernel] smp: nested lock depth 3 -> 2 -> 1 -> 0, last release unlocked" || fail=1
-    # M17: every CPU's timer fired during the window. Wall time no longer comes
-    # from a timer at all -- the TSC clock and the APIC period are compared by the
-    # `timer: N tick(s) of wall time` line below, which replaced the old "the wall
-    # delta equals CPU 0's delta" assertion, a comparison of a number with itself.
-    tickline=$(grep -oE 'smp: timer\(s\) fired on [0-9]+ cpu\(s\) during the tick window' "$log" | head -1)
-    if [[ "$tickline" =~ smp:\ timer\(s\)\ fired\ on\ ([0-9]+)\ cpu\(s\)\ during\ the\ tick\ window ]]; then
-        timers=${BASH_REMATCH[1]}
-        if [[ "$timers" -eq 4 ]]; then
-            echo "  ok   all $timers timers fired during the tick window"
+    # M5 (the leaked-release side): every interrupt taken from ring 3 found the lock
+    # free, and the count is what says the guard was reached. A kernel that leaked a
+    # release would have panicked here with the vector and the depth instead of
+    # thousands of dispatches later.
+    ring3line=$(grep -oE 'smp: [0-9]+ interrupt\(s\) from ring 3 found the kernel lock free on [0-9]+ cpu\(s\)' "$log" | head -1)
+    if [[ "$ring3line" =~ smp:\ ([0-9]+)\ interrupt\(s\)\ from\ ring\ 3\ found\ the\ kernel\ lock\ free\ on\ ([0-9]+)\ cpu\(s\) ]]; then
+        if [[ "${BASH_REMATCH[1]}" -gt 0 ]]; then
+            echo "  ok   ${BASH_REMATCH[1]} interrupt(s) from ring 3 found the kernel lock free on ${BASH_REMATCH[2]} cpu(s)"
         else
-            echo "  FAIL only $timers timer(s) fired during the tick window"
+            echo "  FAIL no interrupt was ever taken from ring 3: the lock guard proved nothing"
+            fail=1
+        fi
+    else
+        echo "  FAIL no valid ring-3 lock-free marker"
+        fail=1
+    fi
+    # M17/T13: one CPU had a deadline in the window and exactly one fired; the
+    # other three had nothing to run and, with a one-shot timer and a masked LVT,
+    # took no interrupt at all. This said "four of four" while the timer was
+    # periodic, and asserting it again would mean asserting that tickless failed.
+    tickline=$(grep -oE 'smp: timer\(s\) fired on [0-9]+ of [0-9]+ cpu\(s\) during the tick window, [0-9]+ with no deadline' "$log" | head -1)
+    if [[ "$tickline" =~ smp:\ timer\(s\)\ fired\ on\ ([0-9]+)\ of\ ([0-9]+)\ cpu\(s\)\ during\ the\ tick\ window,\ ([0-9]+)\ with\ no\ deadline ]]; then
+        timers=${BASH_REMATCH[1]}
+        cpus=${BASH_REMATCH[2]}
+        quiet=${BASH_REMATCH[3]}
+        if [[ "$timers" -eq 1 && "$cpus" -eq 4 && "$quiet" -eq 3 ]]; then
+            echo "  ok   $timers of $cpus timers fired during the tick window, $quiet cpu(s) with no deadline stayed silent"
+        else
+            echo "  FAIL $timers of $cpus timer(s) fired during the tick window, $quiet with no deadline"
             fail=1
         fi
     else

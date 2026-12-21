@@ -262,6 +262,15 @@ isr_irq\num:
     IRQ_STUB 14
     IRQ_STUB 15
 
+    /* The wake IPI. Not a slot: no line routes here, nothing but another CPU's
+       fixed-delivery message arrives, and all it does is interrupt a `hlt`
+       (`specs/tickless.md` T13). */
+    .global isr_wake
+isr_wake:
+    push 0
+    push 0x50
+    jmp isr_common
+
 isr_common:
     cli
     push rax
@@ -401,6 +410,7 @@ extern "C" {
     fn isr_irq13();
     fn isr_irq14();
     fn isr_irq15();
+    fn isr_wake();
 
     pub fn ofs_fault_probe() -> u64;
     fn ofs_fault_probe_fault();
@@ -490,6 +500,7 @@ pub fn init() {
     for (index, stub) in IRQ_STUBS.iter().enumerate() {
         set_gate(irq::IRQ_BASE as usize + index, *stub as u64, 0, 0);
     }
+    set_gate(irq::WAKE_VECTOR as usize, isr_wake as *const () as u64, 0, 0);
 
     // SAFETY: the address of a static; it is never moved.
     let base = (&raw const IDT) as *const _ as u64;
@@ -660,6 +671,28 @@ fn read_cr2() -> u64 {
 /// scheduling decision replaced the process.
 #[no_mangle]
 pub extern "C" fn ofs_exception_dispatch(frame: *mut InterruptFrame) -> u64 {
+    // An interrupt taken from ring 3 must find the lock free, and saying so is the
+    // only way a *leaked* release is ever seen for what it is. The dispatcher takes
+    // the lock at every entry and leaves it before the `iretq` that goes back to
+    // user mode, so a ring-3 frame that arrives with a depth is a `leave` that never
+    // ran: this CPU now believes it owns a lock it does not, every later take on it
+    // is a nested one that never blocks a second CPU out, and the symptom appears
+    // thousands of dispatches later as a release at depth zero, in a frame that says
+    // nothing about where the leak was (`specs/smp.md` M5). Asked before the entry,
+    // because the entry makes the depth one by construction.
+    // SAFETY: the stub built this frame on the current stack.
+    let from_user = unsafe { (*frame).cs } & 3 == 3;
+    if from_user {
+        percpu::count_ring3_entry();
+    }
+    if from_user && percpu::lock_depth() != 0 {
+        crate::console::print("[ofs-kernel] irq: vector ");
+        crate::console::print_dec(unsafe { (*frame).vector });
+        crate::console::print(" from ring 3 at kernel lock depth ");
+        crate::console::print_dec(percpu::lock_depth() as u64);
+        crate::console::println("");
+        crate::panic::panic_now("an interrupt from ring 3 found the kernel lock held");
+    }
     // Every kernel entry takes the one lock and every exit releases it
     // (`specs/smp.md` M5). Interrupt gates and `syscall`'s `FMASK` have already
     // cleared IF, so the lock never has to disable interrupts itself.
@@ -680,6 +713,15 @@ fn dispatch_locked(frame: *mut InterruptFrame) -> u64 {
     // Hardware interrupts share the frame layout and the return path with the
     // exceptions, but not the handling: they are expected, frequent, and must not
     // print anything.
+    // The wake IPI: a parked CPU is interrupted out of `hlt`, which is all it is
+    // for. Counting it makes "the message arrived" a number, and the EOI is what
+    // lets the next one in (`specs/tickless.md` T13).
+    if f.vector == irq::WAKE_VECTOR as u64 {
+        crate::cpu::percpu::count_wake();
+        crate::cpu::apic::end_of_interrupt();
+        return here;
+    }
+
     if f.vector >= irq::IRQ_BASE as u64
         && f.vector < (irq::IRQ_BASE as usize + irq::IRQ_SLOTS) as u64
     {

@@ -35,7 +35,7 @@ document changes first.
 | [`cow.md`](cow.md) | Four-KiB pages, demand fill, pages shared until one side writes | draft |
 | [`smp.md`](smp.md) | Four CPUs, per-CPU state, one kernel lock, AP bring-up | draft |
 | [`vma.md`](vma.md) | A process's user memory as regions; `mmap`/`munmap`; faults over regions | draft |
-| [`tickless.md`](tickless.md) | A TSC-backed clock and a one-shot, deadline-driven timer; idle without a tick | draft |
+| [`tickless.md`](tickless.md) | A TSC-backed clock and a one-shot, deadline-driven timer; idle without a tick | normative for P1 |
 | [`higher-half.md`](higher-half.md) | Kernel at `0xFFFF_FFFF_8000_0000`, no identity map | draft |
 | [`syscall-ofs.md`](syscall-ofs.md) | Native syscall numbering and conventions | draft |
 | [`linux-abi.md`](linux-abi.md) | Linux syscall coverage, personality rules, vDSO | draft |

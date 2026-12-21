@@ -288,9 +288,78 @@ pub fn start_timer(vector: u8) {
         TICKS_PER_10MS = elapsed;
     }
 
-    console::print("[ofs-kernel] timer: 100 Hz periodic, count ");
+    // Calibration needs a running timer; the clock does not. From here the timer
+    // is armed one expiry at a time by whichever decision needs it, and a CPU with
+    // nothing to do masks it (`specs/tickless.md` T10, T11).
+    mask_timer();
+    console::print("[ofs-kernel] timer: one-shot, calibrated count ");
     console::print_dec(elapsed as u64);
     console::println("");
+}
+
+/// The timer count for one 10 ms quantum, as the boot CPU measured it.
+fn quantum_count() -> u32 {
+    let count = ticks_per_10ms();
+    if count == 0 {
+        crate::panic::panic_now("the APIC timer rate was never calibrated");
+    }
+    count
+}
+
+/// Arms this CPU's timer for one expiry, `count` bus cycles from now.
+///
+/// One-shot, not periodic: the periodic bit is what makes an idle CPU take an
+/// interrupt it has no use for, and after this slice the timer is a deadline and
+/// not a clock (`specs/tickless.md` T10).
+pub fn arm_one_shot(count: u32) {
+    // A count of zero asks the APIC for an interrupt it cannot deliver; the
+    // nearest it can do is one cycle (`specs/tickless.md` T12).
+    let count = if count == 0 { 1 } else { count };
+    write(REG_TIMER_DIVIDE, TIMER_DIVIDE_16);
+    write(REG_TIMER_LVT, crate::cpu::irq::TIMER_VECTOR as u32);
+    write(REG_TIMER_INITIAL, count);
+}
+
+/// Arms this CPU's timer for the next scheduling quantum.
+pub fn arm_quantum() {
+    arm_one_shot(quantum_count());
+}
+
+/// Arms this CPU's timer for `ticks` of 10 ms, for a kernel wait with a deadline.
+pub fn arm_ticks(ticks: u64) {
+    let count = quantum_count() as u64;
+    let scaled = ticks.saturating_mul(count);
+    arm_one_shot(if scaled > u32::MAX as u64 {
+        u32::MAX
+    } else {
+        scaled as u32
+    });
+}
+
+/// Stops this CPU's timer. An expiry already latched is still delivered, so this
+/// is "no *new* deadline", not "no interrupt at all".
+pub fn mask_timer() {
+    write(REG_TIMER_LVT, LVT_MASKED | crate::cpu::irq::TIMER_VECTOR as u32);
+}
+
+/// True if this CPU's timer is in periodic mode -- which after this slice it must
+/// never be outside the calibration window (`specs/tickless.md` T10).
+pub fn timer_is_periodic() -> bool {
+    read(REG_TIMER_LVT) & LVT_PERIODIC != 0
+}
+
+/// Sends this CPU's wake IPI to another CPU, which is how a parked CPU with a
+/// masked timer learns that there is work (`specs/tickless.md` T13).
+pub fn send_wake(apic_id: u32) {
+    // Fixed delivery, physical destination, edge triggered: one CPU, one vector,
+    // no line state to keep. Level-triggered is for INIT and for the IO APIC's
+    // lines; a fixed-delivery IPI that asserted a level would be asking the
+    // destination's APIC to hold something nobody will ever de-assert.
+    write(REG_ICR_HIGH, apic_id << 24);
+    write(
+        REG_ICR_LOW,
+        ICR_FIXED | crate::cpu::irq::WAKE_VECTOR as u32,
+    );
 }
 
 /// The boot processor's local APIC id, as the APIC reports it.
@@ -315,6 +384,8 @@ const ICR_DELIVERY_PENDING: u32 = 1 << 12;
 const ICR_INIT: u32 = (5 << 8) | (1 << 14);
 /// STARTUP, delivered to the physical APIC `vector` names a page.
 const ICR_STARTUP: u32 = 6 << 8;
+/// FIXED delivery: interrupt `vector` on the destination's local APIC.
+const ICR_FIXED: u32 = 0b000 << 8;
 
 /// Enables the local APIC on another CPU without re-measuring its timer.
 ///
@@ -339,15 +410,15 @@ pub fn init_ap() {
 
 /// Starts this CPU's timer at the rate the boot CPU measured.
 pub fn start_timer_ap(vector: u8) {
-    let count = ticks_per_10ms();
-    if count == 0 {
-        crate::panic::panic_now("the APIC timer rate was never calibrated");
-    }
     // Only this CPU's LVT and timer registers are written: no shared static is
     // touched before the kernel lock (`specs/smp.md` M13).
+    //
+    // It starts masked. A CPU that has been online for a few microseconds has
+    // nothing to preempt, and the loop's first decision is the one that decides
+    // whether it needs a deadline at all (`specs/tickless.md` T11).
     write(REG_TIMER_DIVIDE, TIMER_DIVIDE_16);
-    write(REG_TIMER_LVT, LVT_PERIODIC | vector as u32);
-    write(REG_TIMER_INITIAL, count);
+    write(REG_TIMER_LVT, LVT_MASKED | vector as u32);
+    write(REG_TIMER_INITIAL, 0);
 }
 
 fn wait_for_delivery() {

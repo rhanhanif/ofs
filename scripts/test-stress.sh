@@ -58,6 +58,13 @@ cp "$ROOT/boot/uefi/target/x86_64-unknown-uefi/release/bootx64.efi" "$ESP/EFI/BO
 cp "$KERNEL" "$ESP/EFI/OFS/KERNEL.ELF"
 cp "$OVMF_VARS" "$OUT/OVMF_VARS.fd"
 
+# QEMU serves this directory to the guest itself, so its reads are the host's reads:
+# a cold read of the kernel inside the firmware's timeout has produced a boot with no
+# kernel output at all, and a stress run that boots nothing wastes twenty minutes
+# before it says so. Reading the files once here keeps that out of the run
+# (`specs/resilience.md` §5.4).
+cat "$ESP/EFI/BOOT/BOOTX64.EFI" "$ESP/EFI/OFS/KERNEL.ELF" >/dev/null
+
 # KVM when this user may use it, because an hour of emulated boot is an hour of the
 # same loop either way and the assertion is about the counters, not the clock.
 ACCEL_ARGS=()

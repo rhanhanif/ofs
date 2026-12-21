@@ -178,7 +178,15 @@ M4. The scheduler MUST record, per context, which CPU (if any) is running it, an
 ### 4.2 The kernel lock
 
 M5. `syscall`, interrupts and exceptions MUST take one lock on entry and release
-    it on exit; user mode MUST be able to run on all CPUs at once.
+    it on exit; user mode MUST be able to run on all CPUs at once. An interrupt
+    taken from ring 3 MUST therefore find the lock free, and MUST say so when it
+    does not: a release that never ran leaves the owning CPU believing it holds a
+    lock no other CPU can take, every later entry on that CPU is a nested take that
+    never blocks, and the damage surfaces thousands of dispatches later as a
+    release at depth zero -- in a frame that names nothing. The dispatcher checks
+    the depth before it takes the lock (after the take the answer is one by
+    construction) and counts every interrupt that passed the check, so "the guard
+    was reached" is a number in the summary rather than a branch nothing proves.
 
 M6. The lock MUST be fair: a CPU that has taken a ticket MUST get the lock before
     a CPU that takes a ticket later.
@@ -223,7 +231,11 @@ M16. A context that blocks MUST give its CPU to another context, and a context
      that becomes ready MUST be picked up by some CPU within one tick.
 
 M17. `time::ticks()` MUST be monotonic across CPUs and MUST NOT lose an increment
-     to a concurrent one.
+     to a concurrent one. The clock is the TSC plus a per-CPU offset, so the rule
+     this used to express ("only CPU 0 advances `TICKS`") is structural and has
+     been deleted (`specs/tickless.md` T9). What the SMP test asserts about time is
+     now the opposite of what it asserted while the timer was periodic: one twenty
+     tick window costs the running CPU one deadline, and the idle CPUs take none.
 
 ## 5. Verification
 
@@ -242,7 +254,9 @@ M17. `time::ticks()` MUST be monotonic across CPUs and MUST NOT lose an incremen
 | `[ofs-kernel] smp: P preemption(s) over C cpu(s)` | M15, M16 |
 | `[ofs-kernel] smp: T lock take(s), K contended` | M5, M6 |
 | `[ofs-kernel] smp: nested lock depth 3 -> 2 -> 1 -> 0, last release unlocked` | M7 |
-| `[ofs-kernel] smp: ticks 20 wall, 20 on cpu 0, timers on 4 cpu(s), no tick lost` | M17 |
+| `[ofs-kernel] smp: N interrupt(s) from ring 3 found the kernel lock free on C cpu(s)` | M5, the leaked-release side: `N > 0` is the evidence that a ring-3 interrupt reached the guard at all, and the guard's own panic is the other direction |
+| `[ofs-kernel] timer: 20 tick(s) of wall time, 1 timer interrupt(s) on cpu 0, 0 on 3 idle cpu(s)` | M17, as `specs/tickless.md` T14 leaves it |
+| `[ofs-kernel] smp: timer(s) fired on 1 of 4 cpu(s) during the tick window, 3 with no deadline` | M17, from the other side |
 | `[ofs-kernel] smp self test passed` | all of the above |
 
 The lock is proved by a test whose failure is a *number* and not a hang: one
@@ -312,6 +326,8 @@ got a chance to print.
 | M5/M6/M8 (bytes) | `pipe::write` updates the ring with the lock released | no difference: `ok [ofs-user pid 31] smp: counts 0x11 0x22 0x33 0x44 total 0x00c0 00c0 00c0 00c0 0300` and the whole test passes; see the notes |
 | M6 (fairness) | a test-and-set lock instead of a ticket queue | no difference: full pass; see the notes |
 | M7 | a nested take returns without incrementing the depth | `PANIC: releasing the kernel lock a CPU does not hold` |
+| M5 (ring-3 guard) | `ofs_syscall_dispatch` returns to ring 3 without its `leave` | `[ofs-kernel] irq: vector 64 from ring 3 at kernel lock depth 6` and `PANIC: an interrupt from ring 3 found the kernel lock held`; `FAIL QEMU exit status 63`, exit 1 |
+| M5 (ring-3 count) | the dispatcher counts no ring-3 entry | `PANIC: no interrupt was ever taken from ring 3: the guard proved nothing`; `FAIL no interrupt was ever taken from ring 3: the lock guard proved nothing`; `FAIL QEMU exit status 63`, exit 1 |
 | M8 | `ofs_park_release` keeps the lock | `PANIC: a context entered the scheduler holding the kernel lock` |
 | M9 | `start_aps` records APIC ID 0 for every AP | `PANIC: an application processor is not the APIC the MADT listed for it` |
 | M10 | start none of the enumerated APs | `PANIC: not every CPU the firmware described came online` |
@@ -328,8 +344,8 @@ got a chance to print.
 | M15 (deadline) | the leader does not count its own round in `writers_done`, so the wait asks for a count that only three threads can produce | with `stuck_check` in place: `smp: a writer's bytes did not all arrive`, `pid 31 exited with status 198`, `PANIC: the smp test reported a failed check`, boot test exit 1. The same break without the deadline is the hang recorded in §5.3 |
 | M15 (interrupts) | no CPU counts an interrupt | `PANIC: a CPU took no interrupt at all: its timer is not running` |
 | M16 | an application processor never takes a context | `FAIL only 1 of 4 CPUs ran a context`, `PANIC: only one CPU ran a context: the test proved nothing about smp` |
-| M17 (wall) | every CPU advances `TICKS` | `PANIC: the wall tick and CPU 0's timer disagree: a tick was lost or counted twice` |
-| M17 (timer) | an AP never starts its timer | `PANIC: a CPU's timer did not fire during the tick window` |
+| M17 (wall) | the wait arms a quantum per round instead of the deadline (`arm_ticks` ignores its argument) | `timer: 20 tick(s) of wall time, 20 timer interrupt(s) on cpu 0` and `PANIC: the timer fired once per tick instead of once for the deadline`. Before the tickless slice this break was the design, and the row asserted it |
+| M17 (timer) | a parked CPU is given a deadline it does not need | `PANIC: an idle cpu took a timer interrupt it had no deadline for`, with `3 of 3 parked cpu(s) took a timer interrupt` |
 
 Four breaks changed nothing, and each is recorded rather than turned into a pass:
 

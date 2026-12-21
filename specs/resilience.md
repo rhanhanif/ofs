@@ -367,6 +367,32 @@ iterations to have a process ending on one CPU at the same instant as a
 recorded because a boot test that silently boots nothing is worse than one that
 fails.
 
+### 5.5 The release at zero, once more
+
+The same message came back during the tickless slice, and it is recorded here
+without a cause because none was found.
+
+| Symptom | What the runs say | What was done |
+|---|---|---|
+| One long run of the tickless tree ended after about 40 000 iterations with the console interleaved between two CPUs and `PANIC: releasing the kernel lock a CPU does not hold`, from the exception dispatcher's own release, in a frame taken from ring 3 on a slot's kernel stack near its top | The run does not reproduce: 69 754 iterations in 1500 s on the tickless tree, 70 680 in 1200 s on the committed Stage A tree (`df60e82`) as a control, both clean. So the rate is below one in seventy thousand iterations on either tree, and the control shows a bug that the one-shot timer did not obviously introduce | The dispatcher now refuses to run with a leaked take instead of carrying it: an interrupt taken from ring 3 that finds the kernel lock held prints the vector and the depth and panics (`specs/smp.md` M5). It counts every interrupt that passed the check, so "the guard was reached" is a number in the summary — 482 on UEFI, 479 on BIOS — and the boot fails if the count is zero |
+
+Why a guard and not a fix: the message names a release, and a release at zero is
+the *end* of an imbalance whose take and whose missing release are both in the
+past. The class it belongs to is the one §5.4 fixed — a context resumed in a slot
+it no longer owns — and a second member of that class would have exactly this
+shape. The guard converts "somewhere, later, in a frame that names nothing" into
+"this CPU, this vector, this depth", and it fails a boot that would otherwise run
+on with a lock state that is already wrong. Finding the second member is open
+work; it needs an instrument that records the take and the release that should
+have cancelled it, which is a debugger, not a print.
+
+The harness's own flakiness from §5.4 came back once while this was written, in a
+stress run whose firmware reported `BdsDxe: failed to load ... Not Found` and then
+sat in its boot manager: `scripts/test-stress.sh` had never been given the warm
+read the other boot scripts got, so it now reads the bootloader and the kernel once
+before starting QEMU, and a run that boots nothing costs a second instead of
+twenty minutes.
+
 ## 6. Deliberate limitations
 
 - The boot clock is the TSC as this CPU counts it. On a machine whose TSC is not

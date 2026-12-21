@@ -34,6 +34,20 @@ pub fn register(index: usize, handler: Handler) {
 /// Vector the APIC timer raises, as configured by the caller.
 pub const TIMER_VECTOR: u8 = IRQ_BASE;
 
+/// Vector of the wake IPI: one CPU telling another that the table changed.
+///
+/// **Not** one of the slots above, and that is the whole reason it exists. The
+/// slots are for lines the IO APIC routes, and the IO APIC computes its vector as
+/// `IRQ_BASE + irq`: the keyboard on ISA line 1 therefore owns `0x41`, and the
+/// first version of this IPI took that vector and silently replaced the keyboard's
+/// handler -- the kbd self test then injected nine bytes and saw none. `0x50` is
+/// past the sixteen slots (`specs/interrupts.md` §4) and belongs to nothing else.
+///
+/// It carries no information: the interrupted CPU is halted, and the interrupt
+/// frame is what `hlt` resumes after, which is the whole effect
+/// (`specs/tickless.md` T13).
+pub const WAKE_VECTOR: u8 = 0x50;
+
 /// Called from the assembly stub for `vector`.
 #[no_mangle]
 pub extern "C" fn ofs_irq_dispatch(vector: u64) {
