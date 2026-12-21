@@ -55,3 +55,54 @@ jobs:
           name: serial-log-${{ matrix.firmware }}
           path: build/*/serial*.log
           if-no-files-found: ignore
+
+  resilience-test:
+    name: P1 resilience (${{ matrix.check }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [budget, stress]
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install QEMU, OVMF, NASM, binutils, xorriso and mtools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 ovmf nasm binutils xorriso mtools
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-uefi,x86_64-unknown-none
+
+      # The budget is asserted only when the runner has KVM. A hosted runner
+      # normally does not, so this job reports the number and says it did not
+      # assert it -- which is the point: TCG time is a statement about QEMU, not
+      # about the kernel (`specs/resilience.md` R7).
+      - name: Boot budget
+        if: matrix.check == 'budget'
+        env:
+          OVMF_CODE: /usr/share/OVMF/OVMF_CODE_4M.fd
+          OVMF_VARS: /usr/share/OVMF/OVMF_VARS_4M.fd
+        run: ./scripts/test-boot-budget.sh
+
+      # The hour run is the local one (`make stress`). CI runs the same loop with
+      # the same counters aimed at a minute, which is long enough to repeat the
+      # calls dozens of times and short enough to stay in the job.
+      - name: Stress run (60 s)
+        if: matrix.check == 'stress'
+        env:
+          OVMF_CODE: /usr/share/OVMF/OVMF_CODE_4M.fd
+          OVMF_VARS: /usr/share/OVMF/OVMF_VARS_4M.fd
+          OFS_STRESS_SECONDS: 60
+        run: ./scripts/test-stress.sh
+
+      - name: Upload serial log
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: serial-log-${{ matrix.check }}
+          path: build/*/serial*.log
+          if-no-files-found: ignore

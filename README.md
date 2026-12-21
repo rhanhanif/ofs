@@ -129,6 +129,9 @@ make test-bios   # legacy BIOS from a disk
 make test-iso    # one ISO, booted under both firmwares
 make bios        # build/bios/ofs-bios.img, write it to a USB stick with dd
 make iso         # build/ofs.iso, bootable under UEFI and on a legacy BIOS
+make budget      # boot under KVM and assert the 2 s boot budget
+make test-stress # the stress loop, for OFS_STRESS_SECONDS (60 s in CI)
+make stress      # the same loop for an hour
 make run         # UEFI path, keeping build/p0 (serial.log, ESP) for inspection
 ```
 

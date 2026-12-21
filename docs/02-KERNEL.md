@@ -974,6 +974,63 @@ honestly, together with the four other breaks that changed nothing; what the run
 does prove is the per-CPU counters, the contended take, the missing owner check
 and the empty CPU that must take work.
 
+#### 2.2.10 Boot budget and the stress run
+
+P1 ends with a number and a loop, not with an opinion.
+
+**The number.** `_start` reads the TSC as its first instruction, and the PIT's
+10 ms window — already there for the APIC calibration — measures its rate. The
+tick counter is the only clock the system had, so "how long did the boot take" was
+a question nothing could answer; the tick's 10 ms grain is also why the boot looked
+slower than it was. `boot: N us to P1 slice complete` is now measured from that
+first instruction to the last self-test marker, self tests included, because those
+are boot. Under KVM it reads about **1.5 s** against the 2 s the specification asks
+for, and `scripts/test-boot-budget.sh` refuses a run over the line. CI does not
+assert it: a TCG run of the same image takes ~19 s and says so, because the number
+is a claim about the kernel's work and not about the emulator's speed.
+
+**What still waits.** Nine fixed waits were on the old path; what is left is
+listed in `specs/resilience.md` §3.6 with the reason each one is there. The tty
+one is the interesting one: it was a 10 ms sleep per character, and it is now a
+gate on machine state (`Ready`, `AfterBlocks(n)`, `AfterDrained`), pumped by the
+scheduler loop, the timer, and the read path itself. Typing two characters went
+from 4.5 s to about 50 µs — the cost of the machine being ready, not of a delay
+somebody chose.
+
+**The loop.** `user/stress.asm` runs pipe, fork, write, read, exit, wait, thread,
+join, and every fourth iteration an `exec`, until the clock says the target has
+passed. It runs on every boot (the build default is one second) and prints how many
+times it managed it; the kernel, which is the only party that can see the
+allocators and the table, compares free frames, heap blocks and free bytes, slots
+and zombies before and after. Any difference is a panic that names the counter.
+The target is a build parameter (`OFS_STRESS_SECONDS`), so the image that runs is
+the image the log describes; `make stress` is the hour, `scripts/test-stress.sh` is
+the same loop with whatever target you ask for.
+
+**It paid for itself before it was finished.** Running the loop with four CPUs
+found two SMP bugs that four slices of tests had not: `thread_yield` released the
+kernel lock before it had stored its stack pointer, so another CPU could resume
+the continuation it parked with *last* time — two CPUs on one kernel stack, which
+under TCG panicked about half the time. And `create()` — the one table mutation
+that does not arrive from a syscall, because a self test calls it directly —
+took no lock at all, so an application processor could pick a slot up between the
+state and the stack pointer. Both are fixed and recorded in
+`specs/resilience.md` §5.2.
+
+**The hour found a third, and it is the one that justifies the hour.** The first
+full run ended after fifty minutes with the guest trying to execute address zero
+in ring 0. A context ends on its own kernel stack; `leave` marked it dead and
+called `finish`, which returned its slot to the pool — and then the CPU had still
+to step off that stack through `ofs_sched_leave`. Another CPU was free to create a
+context in the slot in that window, write a new entry frame at the top of the same
+stack, and push its own frames down over the return address the dying context was
+about to pop. The function's comment already said it ran "after the CPU has left
+it"; the call site did not. Slots are now returned by the scheduler loop, which
+runs on the loop's own stack, and `Process::release` panics if the slot still names
+a CPU (`specs/resilience.md` §5.3). No unit test this system can write produces a
+fifty-minute race, which is the whole argument for `make stress` being part of the
+acceptance line rather than a nice-to-have.
+
 ### 2.3 Scheduler
 
 What ships in P1 is above: round-robin over one shared table, every CPU pulling

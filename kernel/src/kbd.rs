@@ -207,6 +207,17 @@ pub fn dropped() -> u64 {
     DROPPED.load(Ordering::Relaxed)
 }
 
+/// Whether a scripted character can be injected right now.
+///
+/// Two conditions, both about the hardware rather than about time: the controller's
+/// output buffer must be empty, because it holds one byte and refuses the next, and
+/// the ring must have room, because a full ring drops what arrives. The self test
+/// types as fast as this allows instead of one character per three ticks
+/// (`specs/resilience.md` R8).
+pub fn can_inject() -> bool {
+    inb(STATUS) & STATUS_OUT_FULL == 0 && pending() < CAPACITY
+}
+
 // --- Translation ------------------------------------------------------------
 
 /// Set 1: one byte per key, bit 7 marks a release.

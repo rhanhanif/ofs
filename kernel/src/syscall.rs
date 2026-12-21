@@ -48,6 +48,7 @@ const SYS_FILE_SEEK: u64 = 0x0104;
 const SYS_FILE_STAT: u64 = 0x0105;
 const SYS_FILE_READDIR: u64 = 0x0107;
 const SYS_PIPE: u64 = 0x0204;
+const SYS_CLOCK_GET: u64 = 0x0303;
 const SYS_TTY_READ: u64 = 0x0610;
 const SYS_TTY_WRITE: u64 = 0x0611;
 const SYS_LOG_WRITE: u64 = 0x0900;
@@ -667,6 +668,7 @@ fn dispatch_locked(args: *const SyscallArgs) -> u64 {
         SYS_FILE_STAT => file_stat(args.a1, args.a2),
         SYS_FILE_READDIR => file_readdir(args.a1, args.a2, args.a3),
         SYS_PIPE => pipe(args.a1),
+        SYS_CLOCK_GET => clock_get(args.a1 as u32, args.a2),
         SYS_TTY_READ => tty_read(args.a1, args.a2),
         SYS_TTY_WRITE => tty_write(args.a1, args.a2),
         SYS_LOG_WRITE => log_write(args.a1 as u32, args.a2, args.a3),
@@ -771,6 +773,31 @@ fn proc_list(buffer: u64, length: u64) -> u64 {
         return EFAULT as u64;
     };
     sched::list_processes(destination) as u64
+}
+
+/// `clock_get(clock_id, struct ofs_timespec *)`: time since boot.
+///
+/// Only `CLOCK_MONOTONIC` (0) is implemented, because the tick is the only clock the
+/// kernel has: a wall clock that reported the epoch until there is an RTC driver
+/// would be a more convincing lie than a refusal. The nanosecond field carries the
+/// tick's 10 ms grain rather than pretending to a finer one
+/// (`specs/syscall-ofs.md` §4, `specs/resilience.md` R11).
+///
+/// `struct ofs_timespec` is two signed 64-bit fields, seconds then nanoseconds.
+fn clock_get(clock: u32, out: u64) -> u64 {
+    const CLOCK_MONOTONIC: u32 = 0;
+    if clock != CLOCK_MONOTONIC {
+        return EINVAL as u64;
+    }
+    let Ok(destination) = user_bytes_mut(out, 16) else {
+        return EFAULT as u64;
+    };
+    let millis = crate::time::uptime_millis();
+    let seconds = (millis / 1000) as i64;
+    let nanos = ((millis % 1000) * 1_000_000) as i64;
+    destination[0..8].copy_from_slice(&seconds.to_le_bytes());
+    destination[8..16].copy_from_slice(&nanos.to_le_bytes());
+    0
 }
 
 /// `pipe(pair)`: makes a pipe, and writes its two handles into `pair`.

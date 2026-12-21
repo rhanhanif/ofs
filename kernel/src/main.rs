@@ -145,6 +145,17 @@ global_asm!(
     .global _start
     .globl _start
 _start:
+    /* --- the zero of the boot clock ----------------------------------- */
+    /* The first instruction records when the kernel started, because a boot
+       budget that begins after the boot stub, paging and the heap is not a boot
+       budget. `rdtsc` clobbers `%eax`/`%edx`, which nothing has used yet, and the
+       value is stored through `%rip` because no stack is trusted here
+       (`specs/resilience.md` R1). */
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    mov qword ptr [rip + BOOT_TSC], rax
+
     cli
     xor ebp, ebp
 
@@ -287,6 +298,15 @@ ofs_kernel_high:
 5:
     hlt
     jmp 5b
+
+    /* The TSC reading taken by the first instruction of `_start`. It lives in
+       `.bss` and is written before the page tables exist, so it must not be in a
+       section that expects an initialiser (`specs/resilience.md` R1). */
+    .section .bss
+    .balign 8
+    .global BOOT_TSC
+BOOT_TSC:
+    .skip 8
 "#,
     lma = const KERNEL_LMA,
     offset = const KERNEL_OFFSET,
@@ -586,7 +606,21 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     console::print_hex(stack_pointer);
     console::println("");
 
+    // Everything a product boot pays for is now behind us: the descriptor tables,
+    // the page tables, the console, the heap, the frame allocator and this CPU's
+    // block. The number the acceptance line is about includes the self tests below
+    // as well, so both are printed (`specs/resilience.md` R5).
     frame::init(bi);
+
+    // The boot clock is measured before the first number is printed, which is one
+    // PIT expiry earlier than the APIC timer's own calibration
+    // (`specs/resilience.md` R2).
+    time::calibrate_tsc();
+
+    console::print("[ofs-kernel] boot: kernel up in ");
+    console::print_dec(time::boot_micros());
+    console::println(" us");
+
     frame::self_test();
 
     // --- 5. exception self test ------------------------------------------
@@ -672,7 +706,18 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     console::println(" frames in use");
 
     console::println("");
+    console::print("[ofs-kernel] boot: ");
+    console::print_dec(time::boot_micros());
+    console::println(" us to P1 slice complete");
     console::println("[ofs-kernel] P1 slice complete");
+
+    // --- 12. the stress run ------------------------------------------------
+    // After the budget line on purpose: the budget is what booting costs, and this
+    // is a loop that may be asked to run for an hour. It still runs on every boot,
+    // with the second `build.rs` defaults to, so the code path is never untested
+    // (`specs/resilience.md` §3.4, R12, R13).
+    sched::stress_self_test();
+
     console::println("[ofs-kernel] powering off");
     halt(0x10)
 }

@@ -200,7 +200,7 @@ fn inb(port: u16) -> u8 {
 /// The bound matters: if the PIT is absent or misprogrammed the output never
 /// changes, and this function returning "timeout" is far better than a hang that
 /// looks like a dead machine.
-fn wait_pit_output_high(max_polls: u32) -> bool {
+pub(crate) fn wait_pit_output_high(max_polls: u32) -> bool {
     for _ in 0..max_polls {
         // Port 0x61 bit 5 is the channel 2 output state.
         if inb(0x61) & 0x20 != 0 {
@@ -215,7 +215,10 @@ fn wait_pit_output_high(max_polls: u32) -> bool {
 /// R14: polling on channel 2 keeps the PIT out of the interrupt path entirely.
 /// Channel 2 is also the only one with its gate under software control, which is
 /// what lets this be a clean one-shot.
-fn start_pit_10ms() {
+///
+/// The boot clock uses the same window before the timer exists, which is why this
+/// is crate-visible rather than private (`specs/resilience.md` R2).
+pub(crate) fn start_pit_10ms() {
     // Gate on, speaker disconnected: bit 0 enables the channel 2 gate, bit 1
     // connects the output to the speaker and must stay clear.
     let control = inb(0x61);

@@ -79,6 +79,8 @@ PS/2, serial and framebuffer console.
 | `pipe`: 1024-byte ring, end counts, blocking read/write, end of file, `-EPIPE` | done |
 | shell commands `ls`, `cat`, `echo`, `ps`, `help`, `exit`; `proc_list` at `0x0007` | done |
 | Threads: `thread_create`/`_exit`/`_yield`/`_setaffinity`, one table, group-shared handles | done |
+| Resilience: boot clock (TSC), measured boot budget asserted under KVM, 1 s stress loop on every boot | done |
+| Resilience: hour-long stress run (`make stress`), frame/heap/slot/zombie counters compared | done |
 | Native syscall table beyond the calls above | not started |
 | TSC/HPET timebase, tickless idle | not started |
 

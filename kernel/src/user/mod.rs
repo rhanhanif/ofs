@@ -68,6 +68,25 @@ pub const PAGEOUTSIDE_IMAGE: &[u8] =
 /// [`IMAGES`]: the kernel's own test runs it, and its number is the lock's
 /// evidence (`specs/smp.md` §5).
 pub const SMP_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/smp.elf"));
+/// The image that runs the whole lifecycle in a loop, until its clock says the
+/// target has passed. Not in [`IMAGES`]: the kernel's own test runs it, and the only
+/// name it needs in the namespace is the one its children exec into
+/// (`specs/resilience.md` R11).
+pub const STRESS_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/stress.elf"));
+/// What a stress child becomes when it execs: silent, and immediate.
+pub const STRESSCHILD_IMAGE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/stresschild.elf"));
+
+/// How long the stress image was built to run, in seconds.
+///
+/// The same number the assembler was given: `build.rs` reads
+/// `OFS_STRESS_SECONDS` once and passes it both ways, so a log that says one second
+/// is a log about a one-second build (`specs/resilience.md` R13).
+pub fn stress_seconds() -> u64 {
+    env!("OFS_STRESS_SECONDS")
+        .parse::<u64>()
+        .expect("build.rs always emits a decimal number")
+}
 
 /// Most arguments or environment entries a program may pass to `proc_exec`, and
 /// the longest of each. Limits of the ABI, not of the kernel's buffer: the buffer
@@ -103,4 +122,8 @@ pub const IMAGES: &[Image] = &[
     Image { name: "exec", bytes: EXEC_IMAGE },
     Image { name: "exec-child", bytes: EXEC_CHILD_IMAGE },
     Image { name: "fs", bytes: FS_IMAGE },
+    // Only reachable as an `exec` target: the stress loop's children become this.
+    // Its name is in the namespace because `proc_exec` resolves through the
+    // namespace, not through this table (`specs/resilience.md` R11).
+    Image { name: "stresschild", bytes: STRESSCHILD_IMAGE },
 ];

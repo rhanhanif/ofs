@@ -23,6 +23,100 @@ pub const TICK_MICROS: u64 = 1_000_000 / TICK_HZ;
 
 static TICKS: AtomicU64 = AtomicU64::new(0);
 
+/// TSC cycles in 10 ms, or 0 before the PIT window has measured them.
+static TSC_PER_10MS: AtomicU64 = AtomicU64::new(0);
+
+/// The last boot time handed out, so a clock that goes backwards is a panic
+/// rather than a negative duration printed as a huge unsigned number.
+static LAST_BOOT_MICROS: AtomicU64 = AtomicU64::new(0);
+
+// The TSC reading the first instruction of `_start` stored (`kernel/src/main.rs`).
+extern "C" {
+    static BOOT_TSC: u64;
+}
+
+/// Reads the time-stamp counter.
+///
+/// Serialising is not needed for a measurement this coarse: the only two readings
+/// that must be ordered are the calibration window's, and 10 ms of PIT dwarfs any
+/// out-of-order effect on `rdtsc` (`specs/resilience.md` R2).
+pub fn rdtsc() -> u64 {
+    let (low, high): (u32, u32);
+    // SAFETY: `rdtsc` reads a counter and writes two registers.
+    unsafe {
+        asm!("rdtsc", out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags));
+    }
+    ((high as u64) << 32) | low as u64
+}
+
+/// The TSC value taken by the first instruction of `_start`.
+pub fn boot_tsc() -> u64 {
+    // SAFETY: written once by `_start` before any Rust code and never again.
+    unsafe { core::ptr::read_volatile(&raw const BOOT_TSC) }
+}
+
+/// Records how many TSC cycles the PIT's 10 ms window measured.
+///
+/// R3: a rate below 100 MHz is refused. A TSC that does not tick, or a window that
+/// closed before it opened, would otherwise produce a boot time of zero, which reads
+/// like a very fast boot.
+pub fn set_tsc_rate(cycles_per_10ms: u64) {
+    if cycles_per_10ms < 1_000_000 {
+        crate::panic::panic_now("the measured TSC rate is implausible");
+    }
+    TSC_PER_10MS.store(cycles_per_10ms, Ordering::Relaxed);
+}
+
+/// TSC cycles per 10 ms, or 0 before calibration.
+pub fn tsc_rate() -> u64 {
+    TSC_PER_10MS.load(Ordering::Relaxed)
+}
+
+/// Measures the TSC against the PIT's 10 ms window.
+///
+/// Called once, after the frame allocator and before the first self test, because
+/// the APIC timer's own window opens later than the first boot number is needed.
+/// The PIT is the only calibrated interval the boot has that early: its clock is
+/// documented at 1.193182 MHz and its channel 2 is the one the APIC calibration
+/// already uses (`specs/resilience.md` R2).
+pub fn calibrate_tsc() {
+    let before = rdtsc();
+    crate::cpu::apic::start_pit_10ms();
+    if !crate::cpu::apic::wait_pit_output_high(20_000_000) {
+        crate::panic::panic_now("the PIT never expired; cannot calibrate the boot clock");
+    }
+    let cycles = rdtsc().wrapping_sub(before);
+
+    crate::console::print("[ofs-kernel] timer: tsc ");
+    crate::console::print_dec(cycles);
+    crate::console::println(" cycles per 10 ms");
+    set_tsc_rate(cycles);
+}
+
+/// Microseconds since the first instruction of `_start`.
+///
+/// R4: read on the boot CPU only — the TSC is per CPU, so a number measured here and
+/// read elsewhere would be a different number with a different zero — and never
+/// smaller than the previous reading.
+pub fn boot_micros() -> u64 {
+    if crate::cpu::percpu::this() != 0 {
+        crate::panic::panic_now("the boot clock was read on a CPU that is not the boot CPU");
+    }
+    let rate = tsc_rate();
+    if rate == 0 {
+        crate::panic::panic_now("the TSC rate was never calibrated");
+    }
+    let elapsed = rdtsc().wrapping_sub(boot_tsc());
+    // u128 because an hour of 3 GHz cycles times 10^4 does not fit an hour's worth
+    // of anything else.
+    let micros = ((elapsed as u128) * 10_000 / rate as u128) as u64;
+    let previous = LAST_BOOT_MICROS.swap(micros, Ordering::Relaxed);
+    if micros < previous {
+        crate::panic::panic_now("the boot clock went backwards");
+    }
+    micros
+}
+
 /// The interrupt handler. Runs on every CPU's timer, 100 times a second on each.
 ///
 /// The per-CPU count says this CPU's timer fired. Only CPU 0 advances `TICKS`,

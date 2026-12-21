@@ -292,7 +292,10 @@ check_kernel() {
     # `exec` fills one. The child touches the same page before it execs and again
     # after, so the page must arrive twice: once because a fault asked for it and
     # once because the kernel wrote the new image's arguments into it.
-    arg_fills=$(grep -c "sched: cow: page 0x00000000009ff000 filled for pid 8" "$log")
+    # The pid is closed with its arrow, not left as a prefix: `pid 8` is a prefix of
+    # `pid 83`, and the stress run below reaches three-digit pids and would be
+    # counted here.
+    arg_fills=$(grep -cE "sched: cow: page 0x00000000009ff000 filled for pid 8 -> 0x[0-9a-f]+$" "$log")
     if [[ "$arg_fills" -eq 2 ]]; then
         echo "  ok   exec filled the argument block page and said so"
     else
@@ -316,7 +319,7 @@ check_kernel() {
     # --- ramfs: the namespace and the file calls ---------------------------
     # specs/ramfs.md §5 maps each marker to the requirement it proves.
     # F4: the boot seed set, in the order it was created.
-    check_marker "$log" "[ofs-kernel] fs: 8 entries, 6 of them images" || fail=1
+    check_marker "$log" "[ofs-kernel] fs: 9 entries, 7 of them images" || fail=1
     # F10/F16: a name selected a file, and what was read was what it holds.
     check_marker "$log" "[ofs-user pid 9] read the seeded file" || fail=1
     # F15: the offset moved with the seek, not with something else.
@@ -355,7 +358,11 @@ check_kernel() {
     # line of its own, not a substring of some longer line: a substring test would
     # pass even if the shell echoed each character on a line of its own, and a
     # kernel that echoed as well turns the line into `eecchhoo hhii`.
-    if ! grep -qxF -- "echo hi" "$log"; then
+    # The typed line is the prompt and the echo and nothing else. The test types
+    # ahead of the shell, so the line is deterministic; a kernel that echoed as
+    # well would print `ofs> eecchhoo hhii`, and a shell that echoed each character
+    # on a line of its own would print `ofs> e` first (`specs/resilience.md` R9).
+    if ! grep -qxE -- "ofs> echo hi" "$log"; then
         echo "  FAIL echo hi (the typed line is not on a line of its own)"
         fail=1
     else
@@ -423,10 +430,11 @@ check_kernel() {
     check_marker_count "$log" "tty: reader refused a bad buffer" 2 || fail=1
     # T15: an unreadable range printed nothing and was refused rather than read.
     check_marker_count "$log" "tty: reader refused a bad write" 2 || fail=1
-    # T4: every process that was handed a character printed exactly one block --
-    # the shell and both readers -- which is what "it stopped instead of spinning"
-    # looks like from outside.
-    check_marker_count "$log" " blocked on input" 3 || fail=1
+    # T4: both readers printed exactly one block -- which is what "it stopped
+    # instead of spinning" looks like from outside. The shell is not in this count:
+    # the test types its first character before the shell runs, so a shell that is
+    # fed ahead legitimately never waits (`specs/resilience.md` R9).
+    check_marker_count "$log" " blocked on input" 2 || fail=1
     # T5: at least one of them had to be made runnable again, because a parked
     # process runs only after a wake.
     check_marker "$log" " block(s), " || fail=1
@@ -555,9 +563,16 @@ check_kernel() {
     # test creates four threads of its own further down the same log (three
     # writers and the spinner), so the count is scoped to the two processes the
     # thread test runs.
-    check_marker_count "$log" "thread tid " 9 || fail=1
-    check_marker_count "$log" "of pid 19, entry" 4 || fail=1
-    check_marker_count "$log" "of pid 20, entry" 1 || fail=1
+    # The stress run at the end of the boot creates a thread per iteration, so these
+    # counts are taken over the log before it started. The number is still the nine
+    # the thread test and the SMP test create; what it must not become is a count
+    # that includes a loop's threads, which is why the cut is named.
+    pre_stress=$(mktemp)
+    sed -n '1,/\[ofs-kernel\] stress: target/p' "$log" > "$pre_stress"
+    check_marker_count "$pre_stress" "thread tid " 9 || fail=1
+    check_marker_count "$pre_stress" "of pid 19, entry" 4 || fail=1
+    check_marker_count "$pre_stress" "of pid 20, entry" 1 || fail=1
+    rm -f "$pre_stress"
     # T15: the mask is accepted for a thread of this process and refused for a
     # mask without CPU 0 and for a tid that is not a thread here.
     check_marker "$log" "thread: affinity was accepted, and a zero mask and a stranger's tid refused" || fail=1
@@ -742,6 +757,125 @@ check_kernel() {
         fail=1
     fi
     check_marker "$log" "[ofs-kernel] smp self test passed" || fail=1
+
+    # --- resilience: the boot clock, the tty's cost, and the budget --------
+    # specs/resilience.md §5 maps each marker to the requirement it proves.
+    # R2/R3: the TSC was measured against the PIT's 10 ms window. A rate below
+    # 100 MHz would have panicked in the kernel, so a well-formed line is the
+    # assertion that the measurement was plausible.
+    tsc=$(grep -oE '^\[ofs-kernel\] timer: tsc [0-9]+ cycles per 10 ms$' "$log" | head -1)
+    if [[ "$tsc" =~ timer:\ tsc\ ([0-9]+)\ cycles\ per\ 10\ ms ]]; then
+        tsc_cycles=${BASH_REMATCH[1]}
+        if [[ "$tsc_cycles" -ge 1000000 ]]; then
+            echo "  ok   tsc $tsc_cycles cycles per 10 ms ($((tsc_cycles / 10000)) MHz)"
+        else
+            echo "  FAIL tsc $tsc_cycles cycles per 10 ms is below 100 MHz"
+            fail=1
+        fi
+    else
+        echo "  FAIL no valid tsc marker"
+        fail=1
+    fi
+    # R5: both boot numbers exist, are decimal microseconds, and the second covers
+    # the first.
+    kernel_up=$(grep -oE '^\[ofs-kernel\] boot: kernel up in [0-9]+ us$' "$log" | head -1)
+    complete=$(grep -oE '^\[ofs-kernel\] boot: [0-9]+ us to P1 slice complete$' "$log" | head -1)
+    if [[ "$kernel_up" =~ boot:\ kernel\ up\ in\ ([0-9]+)\ us ]]; then
+        kernel_up_us=${BASH_REMATCH[1]}
+    else
+        kernel_up_us=""
+    fi
+    if [[ "$complete" =~ boot:\ ([0-9]+)\ us\ to\ P1 ]]; then
+        complete_us=${BASH_REMATCH[1]}
+    else
+        complete_us=""
+    fi
+    if [[ -n "$kernel_up_us" && -n "$complete_us" ]]; then
+        if [[ "$kernel_up_us" -gt 0 && "$kernel_up_us" -lt "$complete_us" ]]; then
+            echo "  ok   boot: ${kernel_up_us} us to kernel up, ${complete_us} us to the last marker"
+        else
+            echo "  FAIL boot numbers ${kernel_up_us} us and ${complete_us} us are not increasing"
+            fail=1
+        fi
+    else
+        echo "  FAIL no valid boot time markers"
+        fail=1
+    fi
+    # R6/R9: the shell test typed its whole script and cost under a second, which is
+    # the budget a return to tick pacing (four and a half seconds) cannot meet.
+    typed=$(grep -oE '^\[ofs-kernel\] tty: [0-9]+ characters typed in [0-9]+ us$' "$log" | head -1)
+    if [[ "$typed" =~ tty:\ ([0-9]+)\ characters\ typed\ in\ ([0-9]+)\ us ]]; then
+        typed_count=${BASH_REMATCH[1]}
+        typed_us=${BASH_REMATCH[2]}
+        if [[ "$typed_count" -eq 108 && "$typed_us" -lt 1000000 ]]; then
+            echo "  ok   tty: $typed_count characters typed in $typed_us us (under 1 s)"
+        else
+            echo "  FAIL tty typed $typed_count characters in $typed_us us (expected 108 in under 1000000)"
+            fail=1
+        fi
+    else
+        echo "  FAIL no valid tty cost marker"
+        fail=1
+    fi
+    # R9: the first reader character waited for both readers to block, and the
+    # second for the first to be taken.
+    check_marker "$log" "[ofs-kernel] tty: 2 reader(s) blocked before the first character" || fail=1
+    reader_typed=$(grep -oE '^\[ofs-kernel\] tty: [0-9]+ reader character\(s\) typed in [0-9]+ us$' "$log" | head -1)
+    if [[ "$reader_typed" =~ tty:\ ([0-9]+)\ reader\ character\(s\)\ typed ]]; then
+        if [[ "${BASH_REMATCH[1]}" -eq 2 ]]; then
+            echo "  ok   2 reader characters typed in script order"
+        else
+            echo "  FAIL ${BASH_REMATCH[1]} reader character(s) typed, expected 2"
+            fail=1
+        fi
+    else
+        echo "  FAIL no valid reader cost marker"
+        fail=1
+    fi
+
+    # --- resilience: the stress run, and what it left behind ---------------
+    # specs/resilience.md §3.4 and R11–R13. The loop runs on every boot with the
+    # target `build.rs` defaults to, and the four counters are the kernel's own
+    # account of the frames, heap, slots and zombies the loop did not take with it.
+    # The keystroke script is cleared before the loop instead of counted: nothing in
+    # it arms one, so a count of what is left could only read zero (§5.1).
+    stress_target=$(grep -oE '^\[ofs-kernel\] stress: target [0-9]+ s$' "$log" | head -1)
+    if [[ "$stress_target" =~ stress:\ target\ ([0-9]+)\ s ]]; then
+        echo "  ok   stress: target ${BASH_REMATCH[1]} s"
+    else
+        echo "  FAIL no valid stress target marker"
+        fail=1
+    fi
+    stress_line=$(grep -oE '^\[ofs-user pid [0-9]+\] stress: [0-9]+ iterations, no failure$' "$log" | head -1)
+    if [[ "$stress_line" =~ stress:\ ([0-9]+)\ iterations ]]; then
+        if [[ "${BASH_REMATCH[1]}" -ge 1 ]]; then
+            echo "  ok   stress: ${BASH_REMATCH[1]} iterations, no failure"
+        else
+            echo "  FAIL the stress loop ran zero iterations"
+            fail=1
+        fi
+    else
+        echo "  FAIL no clean stress iteration line"
+        fail=1
+    fi
+    stress_counters=$(grep -oE '^\[ofs-kernel\] stress: frames [0-9]+ -> [0-9]+, heap [0-9]+/[0-9]+ -> [0-9]+/[0-9]+, slots [0-9]+/[0-9]+, zombies [0-9]+/[0-9]+$' "$log" | head -1)
+    if [[ -n "$stress_counters" ]]; then
+        read -r frames_before frames_after heap_a heap_b heap_c heap_d slots_before slots_after \
+            zombies_before zombies_after \
+            <<< "$(echo "$stress_counters" | grep -oE '[0-9]+' | tr '\n' ' ')"
+        if [[ "$frames_before" -eq "$frames_after" && "$heap_a" -eq "$heap_c" &&
+              "$heap_b" -eq "$heap_d" && "$slots_after" -eq 0 &&
+              "$zombies_after" -eq 0 ]]; then
+            echo "  ok   stress: $frames_after frames free, heap $heap_c/$heap_d, $slots_after slots, $zombies_after zombies"
+        else
+            echo "  FAIL stress counters differ: $stress_counters"
+            fail=1
+        fi
+    else
+        echo "  FAIL no valid stress counter marker"
+        fail=1
+    fi
+    check_marker "$log" "[ofs-kernel] stress self test passed" || fail=1
 
     check_marker "$log" "[ofs-kernel] P1 slice complete" || fail=1
 

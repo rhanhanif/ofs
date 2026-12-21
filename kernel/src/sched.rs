@@ -181,6 +181,7 @@ impl Process {
 }
 
 /// One process's final state, kept after the slot is reused.
+#[derive(Clone, Copy)]
 pub struct Outcome {
     pub pid: u64,
     /// Exit status for a program that exited, or the faulting vector.
@@ -283,6 +284,19 @@ static mut OUTCOMES: [Outcome; MAX_PROCESSES] = [
 ];
 static mut OUTCOME_COUNT: usize = 0;
 
+/// The most recent process that ended, kept after the array is full.
+///
+/// The array holds one record per slot, because that is how many processes can be
+/// in the table together. A loop that ends a thousand of them fills it in the first
+/// moment and then stops recording, and the process it can no longer describe is
+/// every one after that -- including the last one, which is the only process the
+/// stress run has a question about (`specs/resilience.md` R12).
+static mut LAST_OUTCOME: Outcome = Outcome {
+    pid: 0,
+    value: 0,
+    faulted: false,
+};
+
 global_asm!(
     r#"
     .text
@@ -355,15 +369,28 @@ ofs_sched_leave:
     ret
 
     /*
-     * Saves the current kernel continuation into `*%rdi`, then enters another
-     * process. `%rsi` is the stack to enter and `%rdx` says how: zero means an
-     * interrupt frame, which is handed to `ofs_isr_return`, and anything else
-     * means a kernel continuation, which is popped here.
+     * Saves the current kernel continuation into `*%rdi`, releases the kernel
+     * lock, then enters another process. `%rsi` is the stack to enter and `%rdx`
+     * says how: zero means an interrupt frame, which is handed to
+     * `ofs_isr_return`, and anything else means a kernel continuation, which is
+     * popped here.
      *
      * The call returns only when this process is resumed: someone else's
      * `ofs_resume_kernel` pops this image and `ret`s to the instruction after
      * this call. On the first pass that instruction never runs, because control
      * has already left for the next process.
+     *
+     * The lock goes *after* the store and *before* the entry, which is the order
+     * `ofs_park` uses and for the same reason: the caller has already said this
+     * context is `Ready`, so another CPU may pick it up the moment the lock is
+     * free. Releasing before the store would let that CPU resume the stack
+     * pointer this context parked with *last* time -- a continuation that was
+     * already consumed -- while this CPU overwrites it, and two CPUs would then
+     * run the same kernel stack (`specs/smp.md` M4, M8).
+     *
+     * `%r12` and `%r13` are free once the image is written: the values this
+     * context needs back are in the image, and what is popped below is the next
+     * context's.
      *
      * The image below the return address is the six callee-saved registers,
      * pushed and popped in one order in this file and nowhere else.
@@ -377,8 +404,13 @@ ofs_switch:
     push r14
     push r15
     mov qword ptr [rdi], rsp
-    mov rsp, rsi
-    test rdx, rdx
+    mov r12, rsi
+    mov r13, rdx
+    sub rsp, 8
+    call ofs_park_release
+    add rsp, 8
+    mov rsp, r12
+    test r13, r13
     jz 2f
     pop r15
     pop r14
@@ -540,7 +572,22 @@ fn entry_frame(top: u64, entry: u64, stack: u64, argument: u64) -> u64 {
 }
 
 /// Creates a process from a static image and returns its pid.
+///
+/// The table is shared with the other CPUs, and this is the one entry point that
+/// does not arrive from a syscall: a self test calls it directly, with the
+/// application processors already online and looking for work. Without the lock an
+/// AP could find the slot between the state that makes it runnable and the stack
+/// pointer and address space that make it runnable *correctly*, and enter a context
+/// whose fields were still half written (`specs/smp.md` M4).
 pub fn create(image: &[u8], poison: bool) -> Option<u64> {
+    KERNEL_LOCK.enter();
+    let created = create_locked(image, poison);
+    KERNEL_LOCK.leave();
+    created
+}
+
+/// [`create`], with the kernel lock already held.
+fn create_locked(image: &[u8], poison: bool) -> Option<u64> {
     // Find a free slot. The scan is in table order, so slot reuse is predictable
     // and the self test can say which slot a pid landed in.
     let mut slot = None;
@@ -688,6 +735,29 @@ fn prepare(index: usize) {
         if let Some(space) = (*process(group)).space.as_ref() {
             space.activate();
         }
+
+        // The stack pointer about to be entered must lie in this slot's own kernel
+        // stack, because that is where every path that saves one saves it: the
+        // interrupt frame at the top (`entry_frame`), the continuation a blocking
+        // call parks (`ofs_park`), the continuation a yield switches away from
+        // (`ofs_switch`). A slot resumed on another slot's stack would run one
+        // context's continuation under another one's identity, which is the kind of
+        // mistake that shows up as a fault in an unrelated function.
+        let rsp = (*process(index)).rsp;
+        let top = kernel_top(index);
+        let base = top - KERNEL_STACK_SIZE;
+        if rsp < base || rsp >= top {
+            console::print("[ofs-kernel] sched: resume slot ");
+            console::print_dec(index as u64);
+            console::print(" at ");
+            console::print_hex(rsp);
+            console::print(", its stack is ");
+            console::print_hex(base);
+            console::print("..");
+            console::print_hex(top);
+            console::println("");
+            panic::panic_now("a context was resumed on a stack that is not its own");
+        }
     }
 }
 
@@ -780,6 +850,58 @@ enum Retire {
     Process { leader: usize },
 }
 
+/// Slots this CPU has ended but not yet returned to the pool.
+///
+/// A context ends on its own kernel stack: `leave` marks it dead and calls
+/// `finish`, and only then does the CPU step off that stack, through
+/// `ofs_sched_leave`. Returning the slot to the pool before that step would let
+/// another CPU create a context in it whose frames are pushed over the ones the
+/// dying context is still standing on -- its `ret` would read whatever the new
+/// context wrote there, and a zero written over the return address is a jump to
+/// address zero (`specs/resilience.md` §5.3).
+///
+/// So the release is deferred to the scheduler loop, which runs on this CPU's own
+/// stack: by the time it takes the lock, the dying stack is free to be reused.
+static mut PENDING_RELEASE: [[u8; MAX_PROCESSES]; crate::cpu::percpu::MAX_CPUS] =
+    [[0; MAX_PROCESSES]; crate::cpu::percpu::MAX_CPUS];
+static mut PENDING_COUNT: [u8; crate::cpu::percpu::MAX_CPUS] =
+    [0; crate::cpu::percpu::MAX_CPUS];
+
+/// Hands a slot back to the pool from the loop, never from the context standing
+/// on it.
+///
+/// Called with the kernel lock held, and only by the CPU that ended the context.
+fn defer_release(index: usize) {
+    // SAFETY: the lock is held, and this CPU is the only writer of its own row.
+    unsafe {
+        let cpu = crate::cpu::percpu::this() as usize;
+        let count = PENDING_COUNT[cpu] as usize;
+        if count >= MAX_PROCESSES {
+            crate::panic::panic_now("more contexts ended at once than the table holds");
+        }
+        PENDING_RELEASE[cpu][count] = index as u8;
+        PENDING_COUNT[cpu] = (count + 1) as u8;
+    }
+}
+
+/// Returns every slot this CPU ended to the pool.
+///
+/// Called from the scheduler loop with the kernel lock held. The loop runs on its
+/// own stack, so every context that was standing on one of these slots has
+/// already left it.
+fn release_pending() {
+    // SAFETY: the lock is held, and this CPU is the only writer of its own row.
+    unsafe {
+        let cpu = crate::cpu::percpu::this() as usize;
+        let count = PENDING_COUNT[cpu] as usize;
+        for slot in 0..count {
+            let index = PENDING_RELEASE[cpu][slot] as usize;
+            (*process(index)).release();
+        }
+        PENDING_COUNT[cpu] = 0;
+    }
+}
+
 impl Process {
     /// Returns the slot to the pool, holding nothing of the context that used it.
     ///
@@ -787,6 +909,12 @@ impl Process {
     /// the arena holds one for every slot for the whole run, and a slot that comes
     /// back is a stack the next `entry_frame` writes from the top again.
     fn release(&mut self) {
+        // A slot belongs to no CPU once the CPU has stepped off its stack. Anything
+        // else means the stack under a running context is about to be handed to
+        // another one (`specs/resilience.md` §5.3).
+        if self.cpu != NONE_CPU {
+            crate::panic::panic_now("a slot was returned while a CPU was still standing on it");
+        }
         self.state = State::Free;
         self.cpu = NONE_CPU;
         self.pid = 0;
@@ -821,9 +949,11 @@ fn finish(dying: usize, retire: Retire) {
         let leader = match retire {
             Retire::Thread => {
                 // A thread owns a stack and nothing else: no space to free, no
-                // parent to tell, no children to hand over. Its slot is free the
-                // moment the CPU has left it (`specs/threads.md` T8).
-                (*process(dying)).release();
+                // parent to tell, no children to hand over. Its slot goes back by
+                // way of the loop, because this CPU is still standing on that
+                // thread's stack (`specs/threads.md` T8, `specs/resilience.md`
+                // §5.3).
+                defer_release(dying);
                 THREADS_ENDED += 1;
                 return;
             }
@@ -832,8 +962,9 @@ fn finish(dying: usize, retire: Retire) {
 
         if dying != leader {
             // The context that faulted was a thread: the process it was part of is
-            // what ends, but this thread ended too (`specs/threads.md` T10).
-            (*process(dying)).release();
+            // what ends, but this thread ended too (`specs/threads.md` T10). Its
+            // slot waits for the loop for the same reason as above.
+            defer_release(dying);
             THREADS_ENDED += 1;
         }
 
@@ -856,16 +987,16 @@ fn finish(dying: usize, retire: Retire) {
                 continue;
             }
             if child.state == State::Zombie {
-                child.release();
+                defer_release(other);
             } else if child.state != State::Free {
                 child.parent = 0;
             }
         }
 
-        let process = &mut *process(leader);
         if parent == 0 {
-            process.release();
+            defer_release(leader);
         } else {
+            let process = &mut *process(leader);
             process.state = State::Zombie;
             console::print("[ofs-kernel] sched: pid ");
             console::print_dec(pid);
@@ -928,6 +1059,11 @@ fn leave(dying: usize, retire: Retire) -> ! {
 fn record(pid: u64, value: u64, faulted: bool) {
     // SAFETY: single-threaded; there can be at most MAX_PROCESSES outcomes.
     unsafe {
+        LAST_OUTCOME = Outcome {
+            pid,
+            value,
+            faulted,
+        };
         if OUTCOME_COUNT < MAX_PROCESSES {
             OUTCOMES[OUTCOME_COUNT] = Outcome {
                 pid,
@@ -1123,7 +1259,15 @@ pub fn exit_current(value: u64, faulted: bool) -> ! {
             if thread.state == State::Free || thread.group as usize != leader {
                 continue;
             }
-            thread.release();
+            // A thread that is running on another CPU is not this CPU's to free:
+            // its own stack is under it, and that CPU returns the slot when it next
+            // goes through the loop. This process's address space is destroyed
+            // below, so such a thread faults and ends on its own CPU
+            // (`specs/resilience.md` §6).
+            if thread.cpu != NONE_CPU {
+                continue;
+            }
+            defer_release(other);
             THREADS_ENDED += 1;
         }
     }
@@ -2212,8 +2356,10 @@ pub fn thread_yield() -> u64 {
         YIELD_SWITCHES += 1;
 
         // The call returns here when this context is resumed; `ofs_switch` writes
-        // this call's kernel stack pointer into `rsp` on the way out.
-        KERNEL_LOCK.leave();
+        // this call's kernel stack pointer into `rsp` and releases the lock on the
+        // way out. The release is inside the switch because this context is already
+        // `Ready`: another CPU may resume it the moment the lock is free, and it
+        // must find the stack pointer written first (`specs/smp.md` M4).
         ofs_switch(
             &mut (*process(current)).rsp,
             (*process(next)).rsp,
@@ -2687,6 +2833,10 @@ pub fn scheduler_loop(is_ap: bool) {
             panic::panic_now("a context entered the scheduler holding the kernel lock");
         }
         KERNEL_LOCK.enter();
+        // Anything this CPU ended since the last turn is returned to the pool now,
+        // on the loop's own stack rather than the stack the dying context was
+        // standing on (`specs/resilience.md` §5.3).
+        release_pending();
         if let Some(index) = pick_ready() {
             // SAFETY: `index` is in range, the lock is held, and this CPU is the
             // only one that will touch the context from here.
@@ -2737,8 +2887,37 @@ pub fn scheduler_loop(is_ap: bool) {
         // wakes input waiters; a context that ends or blocks on another CPU changes
         // the table under the lock. Either way this loop is the clock
         // (`specs/tty.md` T4).
+        //
+        // A scripted keystroke is offered here as well as from the timer: this is
+        // the moment the machine has nothing to run, which is exactly when a test
+        // waiting for input should be answered (`specs/resilience.md` R8).
+        crate::tty::pump();
         idle_wait();
     }
+}
+
+/// Process slots in use, and how many of those are zombies.
+///
+/// The stress test's account of what its loop left behind
+/// (`specs/resilience.md` R12): a slot in use is a context nobody ended, and a
+/// zombie is a child nobody waited for.
+pub fn table_stats() -> (u64, u64) {
+    let mut used = 0;
+    let mut zombies = 0;
+    for index in 0..MAX_PROCESSES {
+        // SAFETY: single-threaded; the caller is a self test running before the
+        // scheduler has any process of its own.
+        let process = unsafe { &*process(index) };
+        match process.state {
+            State::Free => {}
+            State::Zombie => {
+                used += 1;
+                zombies += 1;
+            }
+            _ => used += 1,
+        }
+    }
+    (used, zombies)
 }
 
 /// Context switches made, and how many of them came from the timer.
@@ -2774,6 +2953,12 @@ pub fn reset_outcomes() {
     unsafe {
         OUTCOME_COUNT = 0;
     }
+}
+
+/// The last process that ended, whether or not the array had room for it.
+pub fn last_outcome() -> Outcome {
+    // SAFETY: written under the same single-threaded rule as the array.
+    unsafe { LAST_OUTCOME }
 }
 
 /// The recorded outcomes, in the order the processes ended.
@@ -3098,6 +3283,126 @@ pub fn exec_self_test() {
 /// The program proves what two processes can see of each other. What it cannot see
 /// is asserted here: that the fork took no page frame, that the counters agree with
 /// what the program did, and that every page came back when the last space died.
+/// The stress run: the whole lifecycle in a loop, and an account of what it left.
+///
+/// `user/stress.asm` does the work and counts the iterations; this function takes
+/// the five baselines of `specs/resilience.md` §3.4 before the loop and compares
+/// them after it. That division is the point: a program cannot see the frame
+/// allocator, the heap, the process table or the keystroke script, and a loop with
+/// no observer can only report that it did not crash.
+///
+/// It runs last, after `P1 slice complete`, because the boot budget is a statement
+/// about booting and a run of an hour is not a boot.
+pub fn stress_self_test() {
+    // The target the image was built with. Printed here, by the kernel, because the
+    // program cannot say what it was assembled for in a way a reader could check
+    // (`specs/resilience.md` R13).
+    console::print("[ofs-kernel] stress: target ");
+    console::print_dec(crate::user::stress_seconds());
+    console::println(" s");
+
+    // SAFETY: single-threaded, and every earlier test has finished.
+    unsafe {
+        OUTCOME_COUNT = 0;
+        FORKS = 0;
+        EXECS = 0;
+        EXEC_ATTEMPTS = 0;
+        BLOCKS = 0;
+        WAKES = 0;
+    }
+    // The keystroke script is cleared rather than counted: nothing in the loop arms
+    // one, so a count of what is left could only ever read zero, and a counter that
+    // cannot move is not evidence (`specs/resilience.md` §5.1).
+    crate::tty::disarm();
+
+    let (_, free_before) = frame::stats();
+    let heap_before = crate::mem::heap::check();
+    let (slots_before, zombies_before) = table_stats();
+
+    let leader = match create(user::STRESS_IMAGE, false) {
+        Some(pid) => pid,
+        None => crate::panic::panic_now("cannot create the stress test process"),
+    };
+    run();
+
+    let (_, free_after) = frame::stats();
+    let heap_after = crate::mem::heap::check();
+    let (slots_after, zombies_after) = table_stats();
+
+    // The loop ends a process per iteration, and only the last few of those fit in
+    // the outcome array, so what is checked is the one process this test created:
+    // it exits 0 only if every iteration it ran was clean. A fault is a different
+    // matter and is checked wherever it appears, because a fault is never part of
+    // the loop.
+    let outcomes = outcomes();
+    let mut found = false;
+    for outcome in outcomes {
+        if outcome.faulted {
+            console::print("[ofs-kernel] sched: pid ");
+            console::print_dec(outcome.pid);
+            console::print(" faulted on vector ");
+            console::print_dec(outcome.value);
+            console::println("");
+            crate::panic::panic_now("a process in the stress run faulted");
+        }
+    }
+    // The array holds one record per slot, so a loop that ends hundreds of
+    // processes stops being described by it almost at once. The last process to
+    // end is the one this test created, and it is kept separately for exactly this
+    // question (`specs/resilience.md` R12).
+    let last = last_outcome();
+    console::print("[ofs-kernel] sched: pid ");
+    console::print_dec(last.pid);
+    console::print(" exited with status ");
+    console::print_dec(last.value);
+    console::println("");
+    if last.pid == leader && last.value == 0 && !last.faulted {
+        found = true;
+    }
+    if !found {
+        crate::panic::panic_now("the stress test's own process did not exit cleanly");
+    }
+
+    console::print("[ofs-kernel] stress: frames ");
+    console::print_dec(free_before);
+    console::print(" -> ");
+    console::print_dec(free_after);
+    console::print(", heap ");
+    console::print_dec(heap_before.0);
+    console::print("/");
+    console::print_dec(heap_before.1);
+    console::print(" -> ");
+    console::print_dec(heap_after.0);
+    console::print("/");
+    console::print_dec(heap_after.1);
+    console::print(", slots ");
+    console::print_dec(slots_before);
+    console::print("/");
+    console::print_dec(slots_after);
+    console::print(", zombies ");
+    console::print_dec(zombies_before);
+    console::print("/");
+    console::print_dec(zombies_after);
+    console::println("");
+
+    // R12: four counters, compared one at a time, so a difference names itself.
+    if free_after != free_before {
+        console::print("[ofs-kernel] stress: frames went from ");
+        console::print_dec(free_before);
+        console::print(" to ");
+        console::print_dec(free_after);
+        console::println(" free");
+        crate::panic::panic_now("the stress run leaked frames");
+    }
+    if heap_after != heap_before {
+        crate::panic::panic_now("the stress run changed the heap");
+    }
+    if slots_after != 0 || zombies_after != 0 {
+        crate::panic::panic_now("the stress run left a process slot or a zombie behind");
+    }
+    console::println("[ofs-kernel] stress self test passed");
+}
+
 pub fn cow_self_test() {
     console::println("[ofs-kernel] sched: cow self test");
 

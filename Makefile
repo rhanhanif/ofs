@@ -6,7 +6,7 @@
 CARGO ?= cargo
 NASM  ?= nasm
 
-.PHONY: all uefi bios kernel bios-image iso test test-uefi test-bios test-iso run clean help
+.PHONY: all uefi bios kernel bios-image iso test test-uefi test-bios test-iso test-stress stress budget run clean help
 
 all: test
 
@@ -19,6 +19,9 @@ help:
 	@echo "make test-iso    boot build/ofs.iso under both firmwares and check the logs"
 	@echo "make test-uefi   boot the UEFI path headless and check the serial log"
 	@echo "make test-bios   boot the BIOS disk image headless and check the serial log"
+	@echo "make test-stress boot the stress loop for OFS_STRESS_SECONDS and check the counters"
+	@echo "make stress      same, for an hour (OFS_STRESS_SECONDS=3600)"
+	@echo "make budget      boot under KVM and assert the 2 s budget"
 	@echo "make run         same as test-uefi, keeps artifacts in build/p0"
 	@echo "make clean       remove build output and cargo artifacts"
 
@@ -46,6 +49,15 @@ test-bios: kernel
 
 test-iso: uefi kernel
 	./scripts/test-iso.sh
+
+test-stress: uefi kernel
+	./scripts/test-stress.sh
+
+stress:
+	OFS_STRESS_SECONDS=3600 ./scripts/test-stress.sh
+
+budget: uefi kernel
+	./scripts/test-boot-budget.sh
 
 run: uefi kernel
 	./scripts/test-boot.sh --keep

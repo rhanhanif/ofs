@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-const PROGRAMS: [&str; 15] = [
+const PROGRAMS: [&str; 17] = [
     "init",
     "rogue",
     "fork",
@@ -28,6 +28,8 @@ const PROGRAMS: [&str; 15] = [
     "pagegap",
     "pageoutside",
     "smp",
+    "stress",
+    "stresschild",
 ];
 
 fn run(program: &str, args: &[&str]) {
@@ -68,7 +70,33 @@ fn build_trampoline(out: &std::path::Path) {
     );
 }
 
+/// The stress loop's target, in 100 Hz ticks, from `OFS_STRESS_SECONDS`.
+///
+/// A default build gets a second: every boot should walk the loop's paths, and
+/// the hour is something a run asks for (`specs/resilience.md` R13). The number is
+/// a build-time constant rather than a runtime one because it is assembled into the
+/// image, and the log prints the target the image was built with so "60 s" cannot
+/// be mistaken for an hour.
+fn stress_ticks() -> u32 {
+    let seconds = std::env::var("OFS_STRESS_SECONDS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(1);
+    if seconds == 0 || seconds > 24 * 3600 {
+        panic!("OFS_STRESS_SECONDS must be between 1 and 86400");
+    }
+    // The kernel prints the target the image was built with, so it has to know the
+    // same number the assembler was given (`specs/resilience.md` R13).
+    println!("cargo:rustc-env=OFS_STRESS_SECONDS={seconds}");
+    seconds * 100
+}
+
 fn main() {
+    // Reads OFS_STRESS_SECONDS once, so the assembler and the kernel are given the
+    // same target.
+    println!("cargo:rerun-if-env-changed=OFS_STRESS_SECONDS");
+    let _ = stress_ticks();
+
     // OUT_DIR is where the compiler expects generated inputs to live; the kernel
     // includes these by consecutive absolute path.
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR is always set by cargo"));
@@ -84,16 +112,20 @@ fn main() {
 
         println!("cargo:rerun-if-changed={source}");
 
-        run(
-            "nasm",
-            &[
-                "-f",
-                "elf64",
-                "-o",
-                object.to_str().expect("OUT_DIR is valid UTF-8"),
-                &source,
-            ],
-        );
+        // The stress program is the only one whose target is a build parameter.
+        // Everything else is assembled without a `-d`, which is what keeps the
+        // default and the hour run the same source.
+        let mut nasm = vec!["-f", "elf64"];
+        let ticks;
+        if name == "stress" {
+            ticks = format!("STRESS_TICKS={}", stress_ticks());
+            nasm.push("-d");
+            nasm.push(&ticks);
+        }
+        nasm.push("-o");
+        nasm.push(object.to_str().expect("OUT_DIR is valid UTF-8"));
+        nasm.push(&source);
+        run("nasm", &nasm);
 
         run(
             "ld",
