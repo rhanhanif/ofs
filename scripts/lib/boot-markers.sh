@@ -551,7 +551,13 @@ check_kernel() {
         echo "  ok   a fault in a thread ended its process with vector 6"
     fi
     # Five threads were created, and the kernel counted every one of them ending.
-    check_marker_count "$log" "[ofs-kernel] sched: thread tid " 5 || fail=1
+    # A thread-created line names the process the thread belongs to, and the SMP
+    # test creates four threads of its own further down the same log (three
+    # writers and the spinner), so the count is scoped to the two processes the
+    # thread test runs.
+    check_marker_count "$log" "thread tid " 9 || fail=1
+    check_marker_count "$log" "of pid 19, entry" 4 || fail=1
+    check_marker_count "$log" "of pid 20, entry" 1 || fail=1
     # T15: the mask is accepted for a thread of this process and refused for a
     # mask without CPU 0 and for a tid that is not a thread here.
     check_marker "$log" "thread: affinity was accepted, and a zero mask and a stranger's tid refused" || fail=1
@@ -560,6 +566,182 @@ check_kernel() {
     # it exited never runs again, so it never prints.
     check_absent "$log" "thread: the spinner survived the leader" || fail=1
     check_marker "$log" "[ofs-kernel] thread self test passed" || fail=1
+
+    # --- SMP: four CPUs, per-CPU state, and one kernel lock ----------------
+    # specs/smp.md §5 maps each marker to the requirement it proves.
+    check_marker "$log" "[ofs-kernel] smp self test" || fail=1
+    # M9/M10: four CPUs came from the MADT, the three APs started, and each
+    # announced itself online as a line of its own.
+    check_marker "$log" "[ofs-kernel] smp: 4 cpu(s) enumerated, starting 3" || fail=1
+    check_marker "$log" "[ofs-kernel] smp: 4 cpu(s) online" || fail=1
+    online_apics=("" "" "" "")
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^\[ofs-kernel\]\ smp:\ cpu\ ([1-3])\ online,\ apic\ id\ ([0-9]+)$ ]]; then
+            online_apics[${BASH_REMATCH[1]}]="${BASH_REMATCH[2]}"
+        fi
+    done < <(grep -E '^\[ofs-kernel\] smp: cpu [0-9]+ online, apic id [0-9]+$' "$log")
+    ap_online=$(grep -cE '^\[ofs-kernel\] smp: cpu [0-9]+ online, apic id [0-9]+$' "$log")
+    if [[ "$ap_online" -eq 3 && -n "${online_apics[1]}" && -n "${online_apics[2]}" && -n "${online_apics[3]}" ]]; then
+        echo "  ok   3 application processors announced themselves online"
+    else
+        echo "  FAIL $ap_online application processor online line(s), expected 3 for cpu 1..3"
+        fail=1
+    fi
+    # M11: the trampoline is one page or less below 1 MiB, and the temporary
+    # identity map was removed (the kernel's own probe after the unmap had to
+    # fault, so this marker is only printed once the page is gone again).
+    tramp=$(grep -oE '^\[ofs-kernel\] smp: trampoline [0-9]+ byte\(s\) at 0x[0-9a-f]+, low identity map removed$' "$log" | head -1)
+    if [[ "$tramp" =~ trampoline\ ([0-9]+)\ byte\(s\)\ at\ 0x([0-9a-f]+),\ low\ identity\ map\ removed ]]; then
+        tramp_bytes=${BASH_REMATCH[1]}
+        tramp_addr=$((16#${BASH_REMATCH[2]}))
+        if [[ "$tramp_bytes" -gt 0 && "$tramp_bytes" -le 4096 && "$tramp_addr" -lt $((0x100000)) && $((tramp_addr % 4096)) -eq 0 ]]; then
+            echo "  ok   trampoline $tramp_bytes bytes below 1 MiB, identity map removed"
+        else
+            echo "  FAIL trampoline $tramp_bytes bytes at $tramp_addr: not <= 4096 bytes below 1 MiB"
+            fail=1
+        fi
+    else
+        echo "  FAIL no valid trampoline marker line"
+        fail=1
+    fi
+    # M1/M2/M12: one block per CPU, %gs pointed at each, one bring-up stack per
+    # AP, and one TSS and three IST stacks per CPU.
+    per_cpu=$(grep -oE 'smp: per-cpu: [0-9]+ block\(s\), gs base ok, [0-9]+ ap stack\(s\), [0-9]+ tss, [0-9]+ ist set' "$log" | head -1)
+    if [[ "$per_cpu" =~ smp:\ per-cpu:\ ([0-9]+)\ block\(s\),\ gs\ base\ ok,\ ([0-9]+)\ ap\ stack\(s\),\ ([0-9]+)\ tss,\ ([0-9]+)\ ist\ set ]]; then
+        if [[ "${BASH_REMATCH[1]}" -eq 4 && "${BASH_REMATCH[2]}" -eq 3 && "${BASH_REMATCH[3]}" -eq 4 && "${BASH_REMATCH[4]}" -eq 4 ]]; then
+            echo "  ok   per-cpu: 4 blocks, gs base ok, 3 ap stacks, 4 tss, 4 ist"
+        else
+            echo "  FAIL per-cpu counts ${BASH_REMATCH[1]} blocks, ${BASH_REMATCH[2]} ap stacks, ${BASH_REMATCH[3]} tss, ${BASH_REMATCH[4]} ist"
+            fail=1
+        fi
+    else
+        echo "  FAIL no valid per-cpu marker line"
+        fail=1
+    fi
+    # M5/M6/M8: four writers' bytes each arrived exactly as often as sent, and
+    # the kernel says the pipe holds the expected total. A missing lock shows up
+    # as a wrong count here rather than as a hang.
+    check_marker "$log" "[ofs-user pid 31] smp: counts 0x11 0x22 0x33 0x44 total 0x00c0 00c0 00c0 00c0 0300" || fail=1
+    check_marker "$log" "[ofs-user pid 31] smp: every writer's byte arrived exactly as often as it was sent" || fail=1
+    check_marker "$log" "[ofs-kernel] sched: pid 31 exited with status 0" || fail=1
+    # Per CPU: contexts, interrupts, timer ticks, preemptions, halts and APIC ID.
+    # Every CPU has to show all of them, and each CPU's APIC ID must agree with
+    # the one announced at bring-up (M9, M15, M16, M17).
+    cpu_lines=()
+    while IFS= read -r line; do cpu_lines+=("$line"); done < <(grep -E '^\[ofs-kernel\] smp: cpu [0-9]+ ran [0-9]+ context\(s\), took [0-9]+ interrupt\(s\), timer [0-9]+ tick\(s\), preempted [0-9]+ context\(s\), halted [0-9]+ time\(s\), apic id [0-9]+$' "$log")
+    if [[ "${#cpu_lines[@]}" -ne 4 ]]; then
+        echo "  FAIL ${#cpu_lines[@]} well-formed per-CPU line(s), expected 4"
+        fail=1
+    else
+        seen_cpu=(0 0 0 0)
+        cpu_apic=("" "" "" "")
+        cpus_with_context=0
+        preempt_total=0
+        preempt_cpus=0
+        per_cpu_ok=1
+        for line in "${cpu_lines[@]}"; do
+            if [[ "$line" =~ ^\[ofs-kernel\]\ smp:\ cpu\ ([0-9]+)\ ran\ ([0-9]+)\ context\(s\),\ took\ ([0-9]+)\ interrupt\(s\),\ timer\ ([0-9]+)\ tick\(s\),\ preempted\ ([0-9]+)\ context\(s\),\ halted\ ([0-9]+)\ time\(s\),\ apic\ id\ ([0-9]+)$ ]]; then
+                cpu=${BASH_REMATCH[1]}
+                contexts=${BASH_REMATCH[2]}
+                interrupts=${BASH_REMATCH[3]}
+                timer=${BASH_REMATCH[4]}
+                preempted=${BASH_REMATCH[5]}
+                halted=${BASH_REMATCH[6]}
+                apic=${BASH_REMATCH[7]}
+                if [[ "$cpu" -ge 0 && "$cpu" -lt 4 ]]; then
+                    seen_cpu[$cpu]=$((seen_cpu[$cpu] + 1))
+                    cpu_apic[$cpu]="$apic"
+                    if [[ "$contexts" -gt 0 ]]; then cpus_with_context=$((cpus_with_context + 1)); fi
+                    if [[ "$interrupts" -eq 0 || "$timer" -eq 0 || "$halted" -eq 0 ]]; then per_cpu_ok=0; fi
+                    preempt_total=$((preempt_total + preempted))
+                    if [[ "$preempted" -gt 0 ]]; then preempt_cpus=$((preempt_cpus + 1)); fi
+                else
+                    per_cpu_ok=0
+                fi
+            else
+                per_cpu_ok=0
+            fi
+        done
+        if [[ "$per_cpu_ok" -eq 1 && "${seen_cpu[0]}" -eq 1 && "${seen_cpu[1]}" -eq 1 && "${seen_cpu[2]}" -eq 1 && "${seen_cpu[3]}" -eq 1 ]]; then
+            echo "  ok   4 well-formed per-CPU lines, each CPU once"
+        else
+            echo "  FAIL per-CPU lines missing, repeated, or with a zero counter"
+            fail=1
+        fi
+        if [[ "$cpus_with_context" -eq 4 ]]; then
+            echo "  ok   all 4 CPUs ran at least one context"
+        else
+            echo "  FAIL only $cpus_with_context of 4 CPUs ran a context"
+            fail=1
+        fi
+        apic_ok=1
+        for cpu in 0 1 2 3; do
+            for other in 0 1 2 3; do
+                if [[ "$cpu" -lt "$other" && "${cpu_apic[$cpu]}" == "${cpu_apic[$other]}" ]]; then apic_ok=0; fi
+            done
+        done
+        for cpu in 1 2 3; do
+            if [[ "${cpu_apic[$cpu]}" != "${online_apics[$cpu]}" ]]; then apic_ok=0; fi
+        done
+        if [[ "$apic_ok" -eq 1 ]]; then
+            echo "  ok   four distinct APIC IDs, APs agree with their online lines"
+        else
+            echo "  FAIL per-CPU APIC IDs are not distinct or disagree with the online lines"
+            fail=1
+        fi
+        # M15: preemption happened on more than one CPU, and the aggregate line
+        # agrees with the per-CPU counts.
+        agg=$(grep -oE 'smp: [0-9]+ preemption\(s\) over [0-9]+ cpu\(s\)' "$log" | head -1)
+        if [[ "$agg" =~ smp:\ ([0-9]+)\ preemption\(s\)\ over\ ([0-9]+)\ cpu\(s\) ]]; then
+            agg_total=${BASH_REMATCH[1]}
+            agg_cpus=${BASH_REMATCH[2]}
+            if [[ "$agg_total" -eq "$preempt_total" && "$agg_cpus" -eq "$preempt_cpus" && "$preempt_total" -gt 0 && "$preempt_cpus" -ge 2 ]]; then
+                echo "  ok   $preempt_total preemption(s) over $preempt_cpus CPU(s)"
+            else
+                echo "  FAIL preemption totals: aggregate $agg_total/$agg_cpus, per-CPU $preempt_total/$preempt_cpus"
+                fail=1
+            fi
+        else
+            echo "  FAIL no aggregate preemption marker"
+            fail=1
+        fi
+    fi
+    # M5/M6: the lock was taken and contended. A boot where no other CPU ever
+    # met this one proves nothing even if every other line is present.
+    locks=$(grep -oE 'smp: [0-9]+ lock take\(s\), [0-9]+ contended' "$log" | head -1)
+    if [[ "$locks" =~ smp:\ ([0-9]+)\ lock\ take\(s\),\ ([0-9]+)\ contended ]]; then
+        takes=${BASH_REMATCH[1]}
+        contended=${BASH_REMATCH[2]}
+        if [[ "$takes" -gt 0 && "$contended" -gt 0 ]]; then
+            echo "  ok   $takes lock take(s), $contended contended"
+        else
+            echo "  FAIL lock takes $takes, contended $contended"
+            fail=1
+        fi
+    else
+        echo "  FAIL no valid lock take/contended marker"
+        fail=1
+    fi
+    # M7: nested takes counted depth 3 -> 2 -> 1 -> 0 and the last release freed it.
+    check_marker "$log" "[ofs-kernel] smp: nested lock depth 3 -> 2 -> 1 -> 0, last release unlocked" || fail=1
+    # M17: wall time advanced by exactly CPU 0's timer delta while all four
+    # CPUs' timers were firing: neither multiplied by four nor lost.
+    tickline=$(grep -oE 'smp: ticks [0-9]+ wall, [0-9]+ on cpu 0, timers on [0-9]+ cpu\(s\), no tick lost' "$log" | head -1)
+    if [[ "$tickline" =~ smp:\ ticks\ ([0-9]+)\ wall,\ ([0-9]+)\ on\ cpu\ 0,\ timers\ on\ ([0-9]+)\ cpu\(s\),\ no\ tick\ lost ]]; then
+        wall=${BASH_REMATCH[1]}
+        on_cpu0=${BASH_REMATCH[2]}
+        timers=${BASH_REMATCH[3]}
+        if [[ "$wall" -eq "$on_cpu0" && "$wall" -ge 20 && "$timers" -eq 4 ]]; then
+            echo "  ok   ticks +$wall wall == +$on_cpu0 cpu0, $timers timers running"
+        else
+            echo "  FAIL ticks wall $wall, cpu0 $on_cpu0, timers $timers"
+            fail=1
+        fi
+    else
+        echo "  FAIL no valid ticks marker"
+        fail=1
+    fi
+    check_marker "$log" "[ofs-kernel] smp self test passed" || fail=1
 
     check_marker "$log" "[ofs-kernel] P1 slice complete" || fail=1
 

@@ -54,6 +54,7 @@ echo "[4/5] booting QEMU (UEFI, headless)"
 set +e
 timeout 60 qemu-system-x86_64 \
     -machine q35 \
+    -smp 4 \
     -m 512 \
     -cpu qemu64 \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \

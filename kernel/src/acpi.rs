@@ -40,6 +40,13 @@ pub struct ApicInfo {
     pub lapic_base: u64,
     /// Number of `processor local APIC` entries with the enabled bit set.
     pub cpu_count: u16,
+    /// APIC IDs of those entries, in the order the firmware listed them, so CPU
+    /// `n` is `apic_ids[n]`. A dense 0-based CPU number is what every other table
+    /// uses; the MADT's IDs are not dense and are not 0-based
+    /// (`specs/smp.md` M9).
+    pub apic_ids: [u8; 8],
+    /// How many entries of `apic_ids` are real.
+    pub apic_id_count: usize,
     /// Number of IO APIC entries.
     pub ioapic_count: u8,
     /// First IO APIC's MMIO base, or 0 when there is none.
@@ -226,6 +233,8 @@ pub fn apic_info(rsdp: u64) -> Result<ApicInfo, AcpiError> {
     let mut info = ApicInfo {
         lapic_base,
         cpu_count: 0,
+        apic_ids: [0; 8],
+        apic_id_count: 0,
         ioapic_count: 0,
         ioapic_base: 0,
         ioapic_gsi_base: 0,
@@ -249,6 +258,11 @@ pub fn apic_info(rsdp: u64) -> Result<ApicInfo, AcpiError> {
                 let entry_flags = read_u32(madt + offset as u64 + 4);
                 if entry_flags & 1 != 0 {
                     info.cpu_count = info.cpu_count.saturating_add(1);
+                    if info.apic_id_count < info.apic_ids.len() {
+                        info.apic_ids[info.apic_id_count] =
+                            read_u8(madt + offset as u64 + 3);
+                        info.apic_id_count += 1;
+                    }
                 }
             }
             // IO APIC: id, reserved, 32-bit MMIO address, global system interrupt base.

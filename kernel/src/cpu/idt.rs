@@ -17,6 +17,7 @@ use core::arch::{asm, global_asm};
 use crate::console;
 use crate::cpu::gdt;
 use crate::cpu::irq;
+use crate::cpu::percpu;
 
 /// Saved machine state, in the exact order the assembly stub pushes it.
 ///
@@ -331,6 +332,17 @@ ofs_low_probe_fault:
     mov rax, [rax]
     ret
 
+    /* Reads 0x0007_0000, where the SMP trampoline was copied. It must fault
+       again once `start_aps` removes the temporary identity map it installed
+       around the trampoline (`specs/smp.md` M11). */
+    .global ofs_trampoline_probe
+ofs_trampoline_probe:
+    mov rax, 0x0000000000070000
+    .global ofs_trampoline_probe_fault
+ofs_trampoline_probe_fault:
+    mov rax, [rax]
+    ret
+
     .global ofs_breakpoint_probe
 ofs_breakpoint_probe:
     int3
@@ -394,6 +406,8 @@ extern "C" {
     fn ofs_fault_probe_fault();
     fn ofs_low_probe() -> u64;
     fn ofs_low_probe_fault();
+    fn ofs_trampoline_probe() -> u64;
+    fn ofs_trampoline_probe_fault();
     fn ofs_breakpoint_probe();
 }
 
@@ -493,6 +507,23 @@ pub fn init() {
     console::println("");
 }
 
+/// Loads the shared IDT on another CPU.
+///
+/// The table is the same bytes on every CPU, so it is built once by the boot CPU
+/// and only `lidt` is repeated: an AP needs an IDTR of its own before it can take
+/// an interrupt (`specs/smp.md` M12).
+pub fn load() {
+    let base = (&raw const IDT) as *const _ as u64;
+    let pointer = IdtPointer {
+        limit: (core::mem::size_of::<IdtEntry>() * IDT_ENTRIES - 1) as u16,
+        base,
+    };
+    // SAFETY: `pointer` describes the static table the boot CPU built.
+    unsafe {
+        asm!("lidt [{}]", in(reg) &raw const pointer, options(nostack, preserves_flags));
+    }
+}
+
 fn vector_name(vector: u64) -> &'static str {
     match vector {
         0 => "divide error",
@@ -582,6 +613,17 @@ pub fn low_memory_probe() -> u64 {
     unsafe { ofs_low_probe() }
 }
 
+/// Reads `0x0007_0000`, the page the SMP trampoline was copied to, and is
+/// expected to fault once the temporary identity map is gone. Like
+/// [`low_memory_probe`], the caller compares [`recoveries`] before and after.
+pub fn trampoline_low_probe() -> u64 {
+    // `mov rax, [rax]` is three bytes.
+    arm_page_fault_recovery_at(ofs_trampoline_probe_fault as *const () as u64, 3);
+    // SAFETY: the trampoline page is below 1 MiB and unmapped after start_aps;
+    // recovery is armed for exactly the instruction that faults.
+    unsafe { ofs_trampoline_probe() }
+}
+
 /// Arms the recovery path for the page-fault self test and returns the address
 /// the probe faults at.
 pub fn arm_page_fault_recovery() -> u64 {
@@ -618,6 +660,18 @@ fn read_cr2() -> u64 {
 /// scheduling decision replaced the process.
 #[no_mangle]
 pub extern "C" fn ofs_exception_dispatch(frame: *mut InterruptFrame) -> u64 {
+    // Every kernel entry takes the one lock and every exit releases it
+    // (`specs/smp.md` M5). Interrupt gates and `syscall`'s `FMASK` have already
+    // cleared IF, so the lock never has to disable interrupts itself.
+    percpu::KERNEL_LOCK.enter();
+    percpu::count_interrupt();
+    let next = dispatch_locked(frame);
+    percpu::KERNEL_LOCK.leave();
+    next
+}
+
+/// The dispatcher proper, called with the kernel lock held.
+fn dispatch_locked(frame: *mut InterruptFrame) -> u64 {
     // SAFETY: the stub built this frame on the current stack and passed its
     // address directly.
     let f = unsafe { &mut *frame };

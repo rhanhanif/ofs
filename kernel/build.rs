@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-const PROGRAMS: [&str; 14] = [
+const PROGRAMS: [&str; 15] = [
     "init",
     "rogue",
     "fork",
@@ -27,6 +27,7 @@ const PROGRAMS: [&str; 14] = [
     "cow",
     "pagegap",
     "pageoutside",
+    "smp",
 ];
 
 fn run(program: &str, args: &[&str]) {
@@ -45,12 +46,36 @@ fn run(program: &str, args: &[&str]) {
     }
 }
 
+/// Assembles the application-processor trampoline to a flat binary.
+///
+/// It is real-mode code that is copied to a page and jumped into by a CPU the
+/// firmware has just started, so it cannot be an object file: it has to be a
+/// blob whose first byte is where the CPU lands. `nasm -f bin` produces exactly
+/// that, and the kernel includes it with `include_bytes!` (`specs/smp.md` M11).
+fn build_trampoline(out: &std::path::Path) {
+    let source = "src/cpu/trampoline.asm";
+    let binary = out.join("trampoline.bin");
+    println!("cargo:rerun-if-changed={source}");
+    run(
+        "nasm",
+        &[
+            "-f",
+            "bin",
+            "-o",
+            binary.to_str().expect("OUT_DIR is valid UTF-8"),
+            source,
+        ],
+    );
+}
+
 fn main() {
     // OUT_DIR is where the compiler expects generated inputs to live; the kernel
     // includes these by consecutive absolute path.
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR is always set by cargo"));
     let linker = "../user/linker.ld";
     println!("cargo:rerun-if-changed={linker}");
+
+    build_trampoline(&out);
 
     for name in PROGRAMS {
         let source = format!("../user/{name}.asm");

@@ -352,10 +352,12 @@ OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd make test
 
 ### Not there yet
 
-SMP, `mmap`, priorities, and the UEFI secure-boot/Ed25519 path.
-Those are the next slices; threads and demand paging are here, and SMP is the last
-thing the scheduler needs before it is a scheduler for a machine that has more than
-one CPU. The shell runs its commands itself, and that is now the
+`mmap`, priorities, and the UEFI secure-boot/Ed25519 path.
+Those are the next slices; threads, demand paging and SMP are here, and the
+scheduler now runs the machine's CPUs instead of one of them: application
+processors come up through a real-mode trampoline, every CPU has its own block,
+TSS, IST stacks and timer, and one ticket lock serialises the kernel while ring 3
+runs on all of them. The shell runs its commands itself, and that is now the
 end of the P1 acceptance line rather than a gap: there is no `PATH`, no running a
 program by name, no redirection and no pipeline, even though the kernel has a pipe
 that would carry one.

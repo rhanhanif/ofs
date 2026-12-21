@@ -402,6 +402,9 @@ fn interrupt_self_test(bi: &BootInfo) {
 
             // --- the local APIC -------------------------------------------
             cpu::apic::init(info.lapic_base);
+            // Now that the APIC is mapped, this CPU can name itself the way the
+            // MADT does (`specs/smp.md` M9).
+            cpu::percpu::set_apic_id(0, cpu::apic::local_id() as u32);
 
             // --- the IO APIC, and the keyboard on line 1 -----------------
             // Before the timer's handler and long before `sti`: a line is masked
@@ -481,6 +484,13 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     cpu::gdt::init();
     cpu::gdt::set_kernel_stack(stack_pointer);
     cpu::idt::init();
+
+    // --- 1b. this CPU's own block -----------------------------------------
+    // Everything that must be true of CPU 0 and nothing else lives here, and it
+    // is reached through `%gs` from the first kernel entry onwards: the lock
+    // counts a take per CPU, and the dispatcher reads the block. It comes before
+    // any exception can be taken (`specs/smp.md` M1, M2).
+    cpu::percpu::init_bsp();
 
     // --- 2. our own address space -----------------------------------------
     // The console needs the direct map, so it is set up afterwards.
@@ -633,6 +643,9 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     // test above names its processes by pid in the boot markers, and a test that
     // creates processes in the middle of the list renumbers them all.
     sched::cow_self_test();
+
+    // --- 8i. the other CPUs -------------------------------------------------
+    sched::smp_self_test(bi);
 
     // --- 9. the screen really has text on it ------------------------------
     let ink = console::self_test();

@@ -31,6 +31,8 @@ const REG_TIMER_LVT: u64 = 0x320;
 const REG_TIMER_INITIAL: u64 = 0x380;
 const REG_TIMER_CURRENT: u64 = 0x390;
 const REG_TIMER_DIVIDE: u64 = 0x3E0;
+const REG_ICR_LOW: u64 = 0x300;
+const REG_ICR_HIGH: u64 = 0x310;
 
 const SVR_ENABLE: u32 = 1 << 8;
 const SVR_SPURIOUS_VECTOR: u32 = 0xFF;
@@ -41,8 +43,6 @@ const TIMER_DIVIDE_16: u32 = 0b0011;
 
 /// Local APIC MMIO window, as an address the kernel can use.
 static mut LAPIC: u64 = 0;
-/// The vector the timer raises.
-static mut TIMER_VECTOR: u8 = 0;
 /// Local APIC timer cycles per 10 ms, measured against the PIT.
 static mut TICKS_PER_10MS: u32 = 0;
 
@@ -232,11 +232,6 @@ fn start_pit_10ms() {
 /// R13: the PIT frequency is documented and the APIC bus frequency is not, so the
 /// only reliable way to know the APIC timer's rate is to measure it.
 pub fn start_timer(vector: u8) {
-    // SAFETY: single-threaded bring-up.
-    unsafe {
-        TIMER_VECTOR = vector;
-    }
-
     // R16 needs a periodic timer; mask it while calibrating so a stray expiry
     // cannot arrive before the handler exists.
     write(REG_TIMER_LVT, LVT_MASKED | vector as u32);
@@ -308,6 +303,89 @@ pub fn local_id() -> u8 {
 /// interrupt, before returning, or the APIC will not deliver the next one.
 pub fn end_of_interrupt() {
     write(REG_EOI, 0);
+}
+
+// --- starting other CPUs ---------------------------------------------------
+
+const ICR_DELIVERY_PENDING: u32 = 1 << 12;
+/// INIT, level-triggered, asserted: the first message of an AP's wake-up.
+const ICR_INIT: u32 = (5 << 8) | (1 << 14);
+/// STARTUP, delivered to the physical APIC `vector` names a page.
+const ICR_STARTUP: u32 = 6 << 8;
+
+/// Enables the local APIC on another CPU without re-measuring its timer.
+///
+/// The window and the vector are the same on every CPU, and the tick count was
+/// measured once against the PIT by the boot CPU. An AP only has to turn its own
+/// APIC on and point it at the same vector (`specs/smp.md` M12).
+pub fn init_ap() {
+    if !cpu_has_apic() {
+        crate::panic::panic_now("cpuid says there is no local APIC on this CPU");
+    }
+    let mut msr = rdmsr(IA32_APIC_BASE);
+    if msr & APIC_BASE_ENABLE == 0 {
+        msr |= APIC_BASE_ENABLE;
+        wrmsr(IA32_APIC_BASE, msr);
+    }
+    write(REG_TPR, 0);
+    write(REG_SVR, SVR_ENABLE | SVR_SPURIOUS_VECTOR);
+    if read(REG_SVR) & SVR_ENABLE == 0 {
+        crate::panic::panic_now("an application processor did not accept its APIC enable bit");
+    }
+}
+
+/// Starts this CPU's timer at the rate the boot CPU measured.
+pub fn start_timer_ap(vector: u8) {
+    let count = ticks_per_10ms();
+    if count == 0 {
+        crate::panic::panic_now("the APIC timer rate was never calibrated");
+    }
+    // Only this CPU's LVT and timer registers are written: no shared static is
+    // touched before the kernel lock (`specs/smp.md` M13).
+    write(REG_TIMER_DIVIDE, TIMER_DIVIDE_16);
+    write(REG_TIMER_LVT, LVT_PERIODIC | vector as u32);
+    write(REG_TIMER_INITIAL, count);
+}
+
+fn wait_for_delivery() {
+    // A bounded poll: if the APIC never accepts the request, the boot reports a
+    // CPU that did not come up instead of hanging in an IPI send.
+    for _ in 0..1_000_000u32 {
+        if read(REG_ICR_LOW) & ICR_DELIVERY_PENDING == 0 {
+            return;
+        }
+    }
+    crate::panic::panic_now("the local APIC never delivered an IPI");
+}
+
+fn send_ipi(apic_id: u8, command: u32) {
+    // The destination goes in the high word, physical destination mode (the
+    // default), before the command in the low word starts the delivery.
+    write(REG_ICR_HIGH, (apic_id as u32) << 24);
+    write(REG_ICR_LOW, command);
+    wait_for_delivery();
+}
+
+/// Sends `INIT` to one CPU.
+pub fn send_init(apic_id: u8) {
+    send_ipi(apic_id, ICR_INIT);
+}
+
+/// Sends `SIPI` pointing at the page `vector` names.
+pub fn send_sipi(apic_id: u8, vector: u8) {
+    send_ipi(apic_id, ICR_STARTUP | vector as u32);
+}
+
+/// Busy-waits for at least `microseconds`, calibrated against the tick counter.
+pub fn wait_micros(microseconds: u64) {
+    // The PIT is not available to an AP and the TSC rate is not known, so time is
+    // measured against the tick counter the boot CPU already started. One tick is
+    // 10 ms, so this rounds up to a tick and waits for it to advance.
+    let ticks = microseconds.div_ceil(crate::time::TICK_MICROS).max(1);
+    let start = crate::time::ticks();
+    while crate::time::ticks() < start + ticks {
+        core::hint::spin_loop();
+    }
 }
 
 /// Measured APIC timer cycles per 10 ms, or 0 before calibration.

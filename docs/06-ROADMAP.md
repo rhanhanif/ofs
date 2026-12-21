@@ -65,7 +65,7 @@ PS/2, serial and framebuffer console.
 | IO APIC programming, MADT interrupt source overrides | done |
 | PS/2 keyboard: 8042, both scancode sets, 64-byte ring | done |
 | `tty_read`/`tty_write`: blocking input, waking a reader, ring-3 shell | done |
-| SMP: AP trampoline, per-CPU data | not started |
+| SMP: AP trampoline, per-CPU data, one kernel lock, the CPUs online | done |
 | Demand paging: 4 KiB window pages, promised stack, copy-on-write `fork` | done |
 | VMA tree, `mmap`/`munmap`, file-backed pages, swap | not started |
 | ELF64 loader, per-process user window, `iretq` into ring 3 | done |

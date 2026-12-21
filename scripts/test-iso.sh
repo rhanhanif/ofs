@@ -49,6 +49,7 @@ boot_bios() {
     set +e
     timeout 120 qemu-system-x86_64 \
         -machine q35 \
+        -smp 4 \
         -m 512 \
         -cpu qemu64 \
         -cdrom "$ISO" \
@@ -72,6 +73,7 @@ boot_uefi() {
     set +e
     timeout 120 qemu-system-x86_64 \
         -machine q35 \
+        -smp 4 \
         -m 512 \
         -cpu qemu64 \
         -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \

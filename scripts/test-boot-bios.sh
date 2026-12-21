@@ -44,6 +44,7 @@ rm -f "$LOG"
 set +e
 timeout 120 qemu-system-x86_64 \
     -machine q35 \
+    -smp 4 \
     -m 512 \
     -cpu qemu64 \
     -drive format=raw,file="$IMG",if=ide \

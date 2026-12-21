@@ -30,11 +30,11 @@
 //! Requirements: `specs/scheduler.md`, `specs/process-lifecycle.md`.
 
 use core::arch::global_asm;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::console;
 use crate::fs::{OpenFile, MAX_HANDLES};
 use crate::cpu::gdt;
+use crate::cpu::percpu::KERNEL_LOCK;
 use crate::cpu::idt::InterruptFrame;
 use crate::mem::address_space::{
     slot_name, AddressSpace, Page, SLOT_PAGES, TABLE_SLOTS, WINDOW_SLOTS,
@@ -59,6 +59,11 @@ const EINVAL: u64 = -11i64 as u64;
 /// `-ESRCH` (`specs/syscall-ofs.md` §6): a tid that is not a thread of the caller's
 /// process.
 const ESRCH: u64 = -20i64 as u64;
+
+/// `cpu` value for a context that is not running anywhere (`specs/smp.md` M4).
+/// One byte, because `MAX_CPUS` is eight and a context's owner has to fit beside
+/// its state in the table.
+const NONE_CPU: u8 = 0xFF;
 
 /// How a process is entered. A process that was preempted or has never run has an
 /// interrupt frame; a process that blocked inside a syscall has a kernel
@@ -109,6 +114,11 @@ enum State {
 
 struct Process {
     state: State,
+    /// The CPU running this context, or [`NONE_CPU`] when it is not running.
+    /// Written only under the kernel lock; two CPUs that both chose this slot
+    /// would see the first one's value and the second must refuse
+    /// (`specs/smp.md` M4).
+    cpu: u8,
     /// The process's pid, or 0 for a thread that is not the leader.
     pid: u64,
     /// This context's own identifier. Equal to `pid` for a process, and the tid a
@@ -134,6 +144,10 @@ struct Process {
     kernel_top: u64,
     /// Saved interrupt frame, or saved kernel continuation, while not running.
     rsp: u64,
+    /// Ring-3 stack pointer of the syscall this context is blocked in. It lives
+    /// here as well as in the per-CPU block because a context may be resumed on a
+    /// different CPU than the one it blocked on (`specs/smp.md` M3).
+    user_rsp: u64,
     /// This process's open files. The handle owns the offset, the entry owns the
     /// bytes, so `fork` copies the table and both processes keep reading where they
     /// were (`specs/ramfs.md` F7).
@@ -148,6 +162,7 @@ struct Process {
 impl Process {
     const EMPTY: Self = Self {
         state: State::Free,
+        cpu: NONE_CPU,
         pid: 0,
         tid: 0,
         group: 0,
@@ -159,6 +174,7 @@ impl Process {
         space: None,
         kernel_top: 0,
         rsp: 0,
+        user_rsp: 0,
         handles: [OpenFile::EMPTY; MAX_HANDLES],
         blocked_reported: false,
     };
@@ -184,14 +200,14 @@ static mut PROCESSES: [Process; MAX_PROCESSES] = [
     Process::EMPTY,
 ];
 
-static mut CURRENT: usize = 0;
+
 /// True between the first `run` and the last process ending. A tick that arrives
 /// while it is false is an ordinary tick during bring-up, not a missed switch.
 ///
 /// Atomic, not a plain flag: it is written immediately before a wait loop that
 /// halts, and a store the compiler is free to sink past that loop is a storm of
 /// switches taken out of a process that has already ended (`specs/tty.md` T4).
-static RUNNING: AtomicBool = AtomicBool::new(false);
+
 static mut NEXT_PID: u64 = 1;
 /// Physical frame holding every process's kernel stack, divided into slots.
 static mut ARENA: u64 = 0;
@@ -237,12 +253,23 @@ static mut COW_FILLED: u64 = 0;
 /// Frames the last fork took, which must all be page tables (`specs/cow.md` C2).
 static mut FORK_FRAMES: u64 = 0;
 
+/// Contexts retired since boot, whichever CPU retired them.
+///
+/// `run` reports the difference across its own call, so a caller that runs a batch
+/// of processes gets the count for that batch and not the boot's total. With more
+/// than one CPU the number has to be global: a context may end on an application
+/// processor, and the boot CPU's loop is what waits for the last one.
+static mut FINISHED: u64 = 0;
+
 /// The frame `exec` enters a new image through.
 ///
 /// Not on the process's own kernel stack, where every other entry frame lives: the
 /// caller *is* that process, and the top of its kernel stack is the frame the
-/// syscall that reached `exec` is still running on (`specs/exec.md` E10).
-static mut EXEC_FRAME: InterruptFrame = InterruptFrame::ZERO;
+/// syscall that reached `exec` is still running on (`specs/exec.md` E10). One per
+/// CPU because the lock is released before `iretq` and another CPU may enter
+/// `exec` while this one is still popping its frame (`specs/smp.md` M5).
+static mut EXEC_FRAMES: [InterruptFrame; crate::cpu::percpu::MAX_CPUS] =
+    [InterruptFrame::ZERO; crate::cpu::percpu::MAX_CPUS];
 
 static mut OUTCOMES: [Outcome; MAX_PROCESSES] = [
     Outcome { pid: 0, value: 0, faulted: false },
@@ -270,38 +297,61 @@ ofs_resume_frame:
     jmp ofs_isr_return
 
     /*
-     * Starts the scheduler.
+     * Enters a context on this CPU, and returns when that context ends.
      *
-     * %rdi is the first process's frame. Everything the caller is using and that
-     * survives a normal function call -- the stack pointer and the callee-saved
-     * registers -- is kept in statics, because the last process to end comes back
-     * here and the code that follows `ofs_sched_start` expects to find its own
-     * state. Saving `%rsp` alone is not enough: the compiler is free to keep a
-     * local in `%rbx` across the call, and the processes use that register for
-     * their own purposes.
+     * %rdi is the context's saved stack pointer and %rsi says how to read it:
+     * zero is an interrupt frame, which `ofs_isr_return` pops and `iretq`s, and
+     * anything else is a kernel continuation saved by `ofs_switch`, which is
+     * popped here.
+     *
+     * Everything the caller is using and that survives a normal function call --
+     * the stack pointer and the callee-saved registers -- is kept in this CPU's
+     * block, because `ofs_sched_leave` comes back here and the code that follows
+     * the call expects to find its own state. Saving `%rsp` alone is not enough:
+     * the compiler is free to keep a local in `%rbx` across the call, and the
+     * contexts use that register for their own purposes.
+     *
+     * One entry point and not two, because the return address `ofs_sched_leave`
+     * pops is this instruction's. A second call site whose callee never returned
+     * (`-> !`) would leave the compiler no code to come back to, and the restore
+     * would land in whatever the linker put next (`specs/smp.md` M15).
+     *
+     * The block is reached through `%gs`, not through a label: every CPU runs this
+     * same code, and a static would make the second CPU overwrite the first one's
+     * frame.
      */
-    .global ofs_sched_start
-ofs_sched_start:
-    mov qword ptr [rip + SCHED_KERNEL_RSP], rsp
-    mov qword ptr [rip + SCHED_KERNEL_RBX], rbx
-    mov qword ptr [rip + SCHED_KERNEL_RBP], rbp
-    mov qword ptr [rip + SCHED_KERNEL_R12], r12
-    mov qword ptr [rip + SCHED_KERNEL_R13], r13
-    mov qword ptr [rip + SCHED_KERNEL_R14], r14
-    mov qword ptr [rip + SCHED_KERNEL_R15], r15
+    .global ofs_sched_enter
+ofs_sched_enter:
+    mov qword ptr gs:[{K_RSP_OFFSET}], rsp
+    mov qword ptr gs:[{K_RBX_OFFSET}], rbx
+    mov qword ptr gs:[{K_RBP_OFFSET}], rbp
+    mov qword ptr gs:[{K_R12_OFFSET}], r12
+    mov qword ptr gs:[{K_R13_OFFSET}], r13
+    mov qword ptr gs:[{K_R14_OFFSET}], r14
+    mov qword ptr gs:[{K_R15_OFFSET}], r15
     mov rsp, rdi
+    test rsi, rsi
+    jz 1f
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+1:
     jmp ofs_isr_return
 
-    /* Returns to the caller of `ofs_sched_start`. */
+    /* Returns to the caller of `ofs_sched_enter` on this CPU. */
     .global ofs_sched_leave
 ofs_sched_leave:
-    mov rbx, qword ptr [rip + SCHED_KERNEL_RBX]
-    mov rbp, qword ptr [rip + SCHED_KERNEL_RBP]
-    mov r12, qword ptr [rip + SCHED_KERNEL_R12]
-    mov r13, qword ptr [rip + SCHED_KERNEL_R13]
-    mov r14, qword ptr [rip + SCHED_KERNEL_R14]
-    mov r15, qword ptr [rip + SCHED_KERNEL_R15]
-    mov rsp, qword ptr [rip + SCHED_KERNEL_RSP]
+    mov rbx, qword ptr gs:[{K_RBX_OFFSET}]
+    mov rbp, qword ptr gs:[{K_RBP_OFFSET}]
+    mov r12, qword ptr gs:[{K_R12_OFFSET}]
+    mov r13, qword ptr gs:[{K_R13_OFFSET}]
+    mov r14, qword ptr gs:[{K_R14_OFFSET}]
+    mov r15, qword ptr gs:[{K_R15_OFFSET}]
+    mov rsp, qword ptr gs:[{K_RSP_OFFSET}]
     ret
 
     /*
@@ -340,7 +390,9 @@ ofs_switch:
 2:
     jmp ofs_isr_return
 
-    /* Enters a kernel continuation saved by `ofs_switch`. Never returns. */
+    /* Enters a kernel continuation saved by `ofs_switch` or `ofs_park`. Never
+     * returns to its caller; this ret lands in the resumed context.
+     */
     .global ofs_resume_kernel
 ofs_resume_kernel:
     mov rsp, rdi
@@ -352,33 +404,62 @@ ofs_resume_kernel:
     pop rbp
     ret
 
-    .bss
-    .align 8
-SCHED_KERNEL_RSP:
-    .quad 0
-SCHED_KERNEL_RBX:
-    .quad 0
-SCHED_KERNEL_RBP:
-    .quad 0
-SCHED_KERNEL_R12:
-    .quad 0
-SCHED_KERNEL_R13:
-    .quad 0
-SCHED_KERNEL_R14:
-    .quad 0
-SCHED_KERNEL_R15:
-    .quad 0
-"#
+    /*
+     * Parks the current kernel continuation: saves the same image `ofs_switch`
+     * saves, stores its stack pointer in `*%rdi` while the kernel lock is still
+     * held, releases the lock, and returns to this CPU's scheduler loop.
+     *
+     * The context is not entering another one: the loop's own continuation,
+     * saved by `ofs_sched_enter` in the per-CPU block, is restored. A wake on
+     * another CPU may pick this context the moment the lock is released, which
+     * is why the stack pointer is stored before the release and not after it
+     * (`specs/smp.md` M4, M8).
+     */
+    .global ofs_park
+ofs_park:
+    push rbp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov qword ptr [rdi], rsp
+    sub rsp, 8
+    call ofs_park_release
+    add rsp, 8
+    jmp ofs_sched_leave
+"#,
+    K_RSP_OFFSET = const crate::cpu::percpu::K_RSP_OFFSET,
+    K_RBX_OFFSET = const crate::cpu::percpu::K_RBX_OFFSET,
+    K_RBP_OFFSET = const crate::cpu::percpu::K_RBP_OFFSET,
+    K_R12_OFFSET = const crate::cpu::percpu::K_R12_OFFSET,
+    K_R13_OFFSET = const crate::cpu::percpu::K_R13_OFFSET,
+    K_R14_OFFSET = const crate::cpu::percpu::K_R14_OFFSET,
+    K_R15_OFFSET = const crate::cpu::percpu::K_R15_OFFSET,
 );
 
 extern "C" {
     fn ofs_resume_frame(frame: u64) -> !;
-    fn ofs_sched_start(frame: u64) -> !;
-    fn ofs_sched_leave() -> !;
+    /// Enters a context on this CPU and returns when it ends. Comes back on the
+    /// same CPU, when [`ofs_sched_leave`] restores the continuation it saved —
+    /// which is why this is not declared `-> !` even though the usual path out of
+    /// a context is a switch to another one (`specs/smp.md` M15).
+    fn ofs_sched_enter(rsp: u64, kind: u64);
+    fn ofs_sched_leave();
     /// Saves the current kernel continuation and enters another process. Returns
     /// only when this process is resumed.
     fn ofs_switch(save: *mut u64, next: u64, kind: u64);
     fn ofs_resume_kernel(rsp: u64) -> !;
+    /// Saves the current kernel continuation into `*save`, releases the lock and
+    /// returns to the scheduler loop. Returns here when the context is resumed.
+    fn ofs_park(save: *mut u64);
+}
+
+/// Releases the kernel lock from `ofs_park`, after the context's stack pointer is
+/// stored and before the loop runs again.
+#[no_mangle]
+extern "C" fn ofs_park_release() {
+    KERNEL_LOCK.leave();
 }
 
 fn processes() -> *mut Process {
@@ -412,13 +493,17 @@ pub fn init() {
         THREADS_ENDED = 0;
         YIELDS = 0;
         YIELD_SWITCHES = 0;
-        CURRENT = 0;
-        RUNNING.store(false, Ordering::SeqCst);
+        crate::cpu::percpu::set_current(0);
+        crate::cpu::percpu::set_running(false);
     }
 
     // The MSRs the syscall instruction uses are configured once; which stack the
     // stub lands on is per process and set on every switch.
     syscall::init();
+
+    // Where the boot CPU halts while it waits for work. An application processor
+    // sets its own as it comes up, before its scheduler loop can wait for anything.
+    init_idle_stack();
 
     console::print("[ofs-kernel] sched: kernel stack arena at ");
     console::print_hex(paging::phys_to_virt(arena));
@@ -512,6 +597,7 @@ pub fn create(image: &[u8], poison: bool) -> Option<u64> {
     unsafe {
         let process = &mut *process(index);
         process.state = State::Ready;
+        process.cpu = NONE_CPU;
         process.pid = pid;
         // The leader's tid is its pid, and its group is itself: an identifier is
         // taken from one counter, so a live context never shares one with another
@@ -557,13 +643,28 @@ pub fn create(image: &[u8], poison: bool) -> Option<u64> {
 
 /// Makes `index` the running process: its kernel stack becomes the one the CPU
 /// switches to, and its address space becomes the loaded one.
+///
+/// The caller holds the kernel lock, so "this context is not running anywhere
+/// else" is a fact that holds from the read to the write. That check is the one
+/// invariant the whole model rests on: two CPUs in the same context would share a
+/// kernel stack, and the second one to take an interrupt would write over the
+/// first one's frame (`specs/smp.md` M4).
 fn prepare(index: usize) {
-    // SAFETY: single-threaded; `index` is in range.
+    // SAFETY: called with the kernel lock held, so no other CPU is in the table.
     unsafe {
         let (top, group) = {
+            let cpu = crate::cpu::percpu::this();
             let process = &mut *process(index);
+            if process.state == State::Running || process.cpu != NONE_CPU {
+                panic::panic_now("a context is already running on another CPU");
+            }
+            if process.state != State::Ready {
+                panic::panic_now("the scheduler picked a context that was not ready");
+            }
             process.state = State::Running;
-            CURRENT = index;
+            process.cpu = cpu as u8;
+            crate::cpu::percpu::set_current(index);
+            crate::cpu::percpu::count_context(index);
             (process.kernel_top, process.group as usize)
         };
 
@@ -573,6 +674,13 @@ fn prepare(index: usize) {
         // stack (`specs/threads.md` T7).
         gdt::set_kernel_stack(top);
         syscall::set_kernel_stack(top);
+
+        // Same reason as the kernel stack: the ring-3 stack of a syscall in
+        // flight is per CPU, and the context that is about to run may have
+        // blocked on a different one (`specs/smp.md` M3). For a context entered
+        // through an interrupt frame this is unused -- the frame carries `%rsp` --
+        // and writing it costs one store.
+        crate::cpu::percpu::set_user_rsp((*process(index)).user_rsp);
 
         // The address space belongs to the group, not to the context: a thread
         // shares the one its process built, and the only thing the switch has to
@@ -586,6 +694,10 @@ fn prepare(index: usize) {
 /// The next ready process after `from`, wrapping, or `None` if `from` is the only
 /// one. A dead process is never a candidate; that is why scanning is enough to
 /// guarantee every ready process runs within one turn.
+///
+/// Only `Ready` counts. A context that is `Running` on another CPU is not
+/// available, and the state is the whole of the answer: the CPU that took it
+/// changed the state under the lock before it left the kernel (`specs/smp.md` M4).
 fn next_ready(from: usize) -> Option<usize> {
     for offset in 1..=MAX_PROCESSES {
         let index = (from + offset) % MAX_PROCESSES;
@@ -595,6 +707,63 @@ fn next_ready(from: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// Any process that is ready, scanning from slot 0.
+///
+/// This is what a CPU with nothing of its own to run looks for. It is a scan, not
+/// a queue: the table is eight slots, and a scan cannot leak a slot the way a
+/// queue can if a context is woken twice.
+fn pick_ready() -> Option<usize> {
+    for index in 0..MAX_PROCESSES {
+        // SAFETY: `index` is in range.
+        if unsafe { (*process(index)).state } == State::Ready {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// What the whole machine has: the counts a CPU with nothing to run needs to tell
+/// "someone else is working" from "everything is stuck".
+///
+/// Read under the kernel lock, so it is one instant and not eight (`specs/smp.md`
+/// M16).
+#[derive(Clone, Copy, Default)]
+struct Machine {
+    ready: u32,
+    running: u32,
+    waiting: u32,
+    /// Waiting for input specifically, which the keyboard can end without any
+    /// other context running.
+    waiting_input: u32,
+}
+
+fn machine_scan() -> Machine {
+    let mut machine = Machine::default();
+    for index in 0..MAX_PROCESSES {
+        // SAFETY: `index` is in range.
+        let process = unsafe { &*process(index) };
+        match process.state {
+            State::Ready => machine.ready += 1,
+            State::Running => machine.running += 1,
+            State::Waiting => {
+                machine.waiting += 1;
+                if process.wait == WaitFor::Input {
+                    machine.waiting_input += 1;
+                }
+            }
+            State::Free | State::Dead | State::Zombie => {}
+        }
+    }
+    machine
+}
+
+impl Machine {
+    /// Nothing is left to run and nothing is waiting: every process has ended.
+    fn finished(&self) -> bool {
+        self.ready == 0 && self.running == 0 && self.waiting == 0
+    }
 }
 
 /// What is left of a slot once the context that was running on it has gone.
@@ -619,6 +788,7 @@ impl Process {
     /// back is a stack the next `entry_frame` writes from the top again.
     fn release(&mut self) {
         self.state = State::Free;
+        self.cpu = NONE_CPU;
         self.pid = 0;
         self.tid = 0;
         self.group = 0;
@@ -628,6 +798,7 @@ impl Process {
         self.wait = WaitFor::Child(0);
         self.resume = Resume::Frame;
         self.rsp = 0;
+        self.user_rsp = 0;
         self.handles = [OpenFile::EMPTY; MAX_HANDLES];
         self.blocked_reported = false;
     }
@@ -644,8 +815,9 @@ impl Process {
 /// (S19 holds at the moment it ends) and only its pid and status remain, which is
 /// exactly what the parent is waiting for (`specs/process-lifecycle.md` L11).
 fn finish(dying: usize, retire: Retire) {
-    // SAFETY: single-threaded; every index is in range.
+    // SAFETY: called with the kernel lock held, so no other CPU is in the table.
     unsafe {
+        FINISHED += 1;
         let leader = match retire {
             Retire::Thread => {
                 // A thread owns a stack and nothing else: no space to free, no
@@ -706,81 +878,50 @@ fn finish(dying: usize, retire: Retire) {
 
 /// Leaves the context that was running, for good.
 ///
-/// The caller has already marked it `Dead`; this picks the next context, loads it,
-/// retires the dead one, and never returns (`specs/scheduler.md` S16).
+/// The caller has already marked it `Dead`, so there is no state to save: the only
+/// decisions left are who runs next and what to do when nobody can. Both are the
+/// scheduler entry loop's, which every CPU has one of and which this returns to
+/// once the dying context's slot is freed (`specs/scheduler.md` S16).
+///
+/// A context that blocks on input and a context that ends take the same road out:
+/// the loop idles until something becomes runnable. Keeping that in one place is
+/// what stops four CPUs from each inventing their own answer to "nothing to run"
+/// (`specs/smp.md` M16).
 fn leave(dying: usize, retire: Retire) -> ! {
-    // SAFETY: called with interrupts off on a single CPU, and every index is in
-    // range.
+    // SAFETY: called with the kernel lock held and interrupts off; every index is
+    // in range.
     unsafe {
-        // A context blocked on input is woken by the scheduler, not by another
-        // context ending, so an empty ready set is not necessarily a deadlock: idle
-        // until a reader can run (`specs/tty.md` T5). `RUNNING` is cleared first so
-        // the tick does not also try to switch away from a context that is already
-        // dead.
-        if next_ready(dying).is_none() && input_waiter_exists() {
-            // The scheduler is out of the way until a reader exists to run.
-            RUNNING.store(false, Ordering::SeqCst);
-            loop {
-                if next_ready(dying).is_some() {
-                    break;
-                }
-                if crate::kbd::pending() > 0 {
-                    // A character exists, so the reading context can be made
-                    // runnable right here. Waiting for the tick instead would be a
-                    // wait on a tick that cannot arrive: the loop below halts with
-                    // interrupts on, but a character that is *already* in the ring
-                    // leaves this loop spinning with them off
-                    // (`specs/tty.md` T5).
-                    wake_input_waiters();
-                    if next_ready(dying).is_none() {
-                        panic::panic_now("deadlock: a character is waiting and no reader can take it");
-                    }
-                    break;
-                }
-                // Nothing to hand over: sleep until a key raises the keyboard's
-                // line or the tick comes round. The count is atomic, so this test
-                // cannot be hoisted out of the loop.
-                crate::time::enable_interrupts();
-                // SAFETY: halting with interrupts enabled returns on the next
-                // interrupt, and a key raises the keyboard's line as the byte is
-                // queued in the controller.
-                core::arch::asm!("hlt", options(nomem, nostack));
-                crate::time::disable_interrupts();
+        // `running` is cleared first so the tick that arrives while this CPU is
+        // idle does not try to switch away from a context that is already dead.
+        crate::cpu::percpu::set_running(false);
+        {
+            let cpu = crate::cpu::percpu::this() as u8;
+            let dying_process = &mut *process(dying);
+            if dying_process.cpu != NONE_CPU && dying_process.cpu != cpu {
+                panic::panic_now("a dying context is running on another CPU");
             }
-            RUNNING.store(true, Ordering::SeqCst);
+            dying_process.cpu = NONE_CPU;
         }
 
-        match next_ready(dying) {
-            Some(index) => {
-                // Load the next address space first, then free the one we are
-                // leaving.
-                prepare(index);
-                finish(dying, retire);
-                SWITCHES += 1;
-                // SAFETY: `index` was just made running, and this call does not
-                // return.
-                resume_saved(index)
-            }
-            None => {
-                // Every other context has ended too. A blocked one left here could
-                // never be woken, so it is a deadlock and saying so is better than
-                // returning to a kernel that thinks it is done.
-                if any_waiting() {
-                    panic::panic_now("deadlock: every remaining context is blocked");
-                }
-                // Return to the kernel through its own address space, so the dying
-                // process's tables can be freed safely. Interrupts are still off
-                // here, which is what `finish` needs; they are switched back on
-                // before leaving, because the kernel code that called `run` was
-                // running with them on and did not agree to give them up.
-                RUNNING.store(false, Ordering::SeqCst);
-                CURRENT = 0;
-                paging::load_cr3(paging::kernel_pml4());
-                finish(dying, retire);
-                crate::time::enable_interrupts();
-                ofs_sched_leave()
-            }
-        }
+        // The next context's tables are loaded by `prepare`, but the dying one's
+        // are freed by `finish`, which reads and writes memory that must not be
+        // the dying process's: `space.destroy` runs on the kernel's own tables.
+        crate::cpu::percpu::set_current(0);
+        paging::load_cr3(paging::kernel_pml4());
+
+        // The slot is retired under the lock, so no other CPU can see a half-freed
+        // process, and the frame count is settled before this CPU reports that it
+        // has nothing to run.
+        finish(dying, retire);
+        SWITCHES += 1;
+        // This context never returns to the dispatcher that took the lock, so the
+        // lock goes with it (`specs/smp.md` M8).
+        KERNEL_LOCK.release_all();
+
+        // Back to this CPU's scheduler entry loop, which picks the next context or
+        // idles. It never returns to the caller: this context has ended.
+        ofs_sched_leave();
+        panic::panic_now("the scheduler returned to a context that had ended");
     }
 }
 
@@ -858,29 +999,6 @@ pub fn wake_pipe_waiters() {
     }
 }
 
-/// True when some process is blocked on input, which the timer can still wake.
-///
-/// The state matters as much as the reason: a process that has ended keeps the
-/// reason it last blocked with, and counting that as a waiter would make the
-/// scheduler idle for a reader that is itself dead.
-fn input_waiter_exists() -> bool {
-    // SAFETY: single-threaded; every index is in range.
-    unsafe {
-        (0..MAX_PROCESSES).any(|index| {
-            let process = &*process(index);
-            process.state == State::Waiting && process.wait == WaitFor::Input
-        })
-    }
-}
-
-/// True when some process is blocked and could still be woken.
-fn any_waiting() -> bool {
-    // SAFETY: single-threaded; every index is in range.
-    unsafe {
-        (0..MAX_PROCESSES).any(|index| (*process(index)).state == State::Waiting)
-    }
-}
-
 /// Resumes whatever `index` was doing when it last gave up the CPU. Never
 /// returns. `prepare` must already have run.
 ///
@@ -915,27 +1033,32 @@ pub fn on_tick(frame: u64) -> Option<u64> {
         if crate::kbd::pending() > 0 {
             wake_input_waiters();
         }
-        if !RUNNING.load(Ordering::SeqCst) {
+        if !crate::cpu::percpu::running() {
             return None;
         }
-        let current = CURRENT;
+        let current = crate::cpu::percpu::current();
         // Only a process that was actually running is preempted. A waiting one
-        // can be standing on this very stack -- the idle loop that blocks inside
-        // a call halts with its own frame on it -- and marking that process ready
-        // would make a wait that has no character behind it schedulable, which is
-        // the spin T4 forbids wearing a delay. Such a process is resumed by a
-        // wake and by nothing else.
+        // is parked in the scheduler loop, not on this CPU's running context, and
+        // marking it ready here would make a wait with no character behind it
+        // schedulable, which is the spin T4 forbids wearing a delay. Such a
+        // process is resumed by a wake and by nothing else.
         if (*process(current)).state != State::Running {
             return None;
         }
         let next = next_ready(current)?;
 
+        let cpu = crate::cpu::percpu::this() as u8;
         let running = &mut *process(current);
+        if running.cpu != cpu {
+            panic::panic_now("a timer preempted a context that is not on this CPU");
+        }
         running.state = State::Ready;
+        running.cpu = NONE_CPU;
         running.resume = Resume::Frame;
         running.rsp = frame;
 
         PREEMPTIONS += 1;
+        crate::cpu::percpu::count_preemption();
         SWITCHES += 1;
         prepare(next);
         match (*process(next)).resume {
@@ -943,7 +1066,16 @@ pub fn on_tick(frame: u64) -> Option<u64> {
             // The blocked syscall resumes on its own kernel stack; the interrupt
             // frame this handler is standing on belongs to the process that was
             // interrupted and stays saved on that process's stack.
-            Resume::Kernel => resume_saved(next),
+            //
+            // This never returns to the dispatcher, so the lock the dispatcher
+            // took at entry has to be released here: the continuation it jumps to
+            // is a syscall that will take the lock again after `ofs_resume_kernel`
+            // (`specs/smp.md` M8). The old direct jump left the depth at one and
+            // the next syscall's leave could never reach zero.
+            Resume::Kernel => {
+                KERNEL_LOCK.release_all();
+                resume_saved(next)
+            }
         }
     }
 }
@@ -958,8 +1090,8 @@ pub fn on_tick(frame: u64) -> Option<u64> {
 pub fn exit_current(value: u64, faulted: bool) -> ! {
     // SAFETY: single-threaded; `CURRENT` names a running context.
     let (current, leader) = unsafe {
-        let process = &*process(CURRENT);
-        (CURRENT, process.group as usize)
+        let process = &*process(crate::cpu::percpu::current());
+        (crate::cpu::percpu::current(), process.group as usize)
     };
 
     // SAFETY: as above.
@@ -1013,7 +1145,7 @@ pub fn exit_current(value: u64, faulted: bool) -> ! {
 pub fn exit_thread(value: u64) -> ! {
     // SAFETY: single-threaded; `CURRENT` names a running context.
     let (current, is_leader) = unsafe {
-        let current = CURRENT;
+        let current = crate::cpu::percpu::current();
         (current, (*process(current)).pid != 0)
     };
     // The leader owns the pid, the address space and the stack the others stand
@@ -1040,7 +1172,7 @@ pub fn handles() -> &'static mut [OpenFile; MAX_HANDLES] {
     // SAFETY: single-threaded; `CURRENT` names a running context, and its group is
     // in range.
     unsafe {
-        let group = (*process(CURRENT)).group as usize;
+        let group = (*process(crate::cpu::percpu::current())).group as usize;
         &mut (*process(group)).handles
     }
 }
@@ -1233,29 +1365,25 @@ pub fn block_until(reason: WaitFor) {
     // SAFETY: single-threaded, interrupts off (this is a syscall), and every index
     // is in range.
     unsafe {
-        let current = CURRENT;
+        let current = crate::cpu::percpu::current();
         // The group's pid, so a thread that blocks says which process it is
         // blocking for rather than "pid 0".
         let pid = (*process((*process(current)).group as usize)).pid;
-        let next = {
+        {
+            let cpu = crate::cpu::percpu::this() as u8;
             let process = &mut *process(current);
-            process.state = State::Waiting;
-            process.wait = reason;
-            match next_ready(current) {
-                Some(next) => Some(next),
-                None => {
-                    // Nothing else can run. For a child that is a deadlock worth
-                    // naming; an input waiter, though, is woken by the timer, so
-                    // this process idles on its own kernel stack instead
-                    // (`specs/tty.md` T4). A parent waiting for a child that is
-                    // itself waiting for input is the same case.
-                    if !input_waiter_exists() {
-                        panic::panic_now("deadlock: nothing can run while a context waits");
-                    }
-                    None
-                }
+            if process.cpu != cpu {
+                panic::panic_now("a blocking context is not on this CPU");
             }
-        };
+            process.state = State::Waiting;
+            process.cpu = NONE_CPU;
+            process.wait = reason;
+            // The ring-3 stack pointer of the call in flight is per CPU, and this
+            // context may be resumed on another one. Saving it here, while this
+            // CPU still has it, is what lets the syscall return to the right user
+            // stack after a move (`specs/smp.md` M3).
+            process.user_rsp = crate::cpu::percpu::user_rsp();
+        }
         match reason {
             WaitFor::Child(target) => {
                 console::print("[ofs-kernel] sched: pid ");
@@ -1285,40 +1413,28 @@ pub fn block_until(reason: WaitFor) {
 
         BLOCKS += 1;
 
-        let Some(next) = next else {
-            // Idle rather than switch: there is no one to switch to, and the one
-            // thing that can end this wait is a character arriving. The condition
-            // is the ring's own atomic count, not this process's state: a plain
-            // read of `state` in a loop is a read the compiler may hoist out of
-            // the loop, which turns the wait into a spin that never notices its
-            // own end (`specs/tty.md` T4).
-            while crate::kbd::pending() == 0 {
-                crate::time::enable_interrupts();
-                // SAFETY: halting with interrupts enabled returns on the next
-                // interrupt; the timer arrives at least every 10 ms and a key
-                // raises the keyboard's line as soon as one is pressed.
-                core::arch::asm!("hlt", options(nomem, nostack));
-                crate::time::disable_interrupts();
-            }
-            (*process(current)).state = State::Running;
-            return;
-        };
-
-        prepare(next);
-
-        let current_process = &mut *process(current);
-        current_process.resume = Resume::Kernel;
-        // The call returns here when this process is resumed; see the doc comment.
+        // Waiting is not a critical section. Save this context's continuation,
+        // release the lock, and return to this CPU's scheduler loop; the loop
+        // picks a ready context or idles on its own stack. Ending the wait is
+        // somebody else's doing -- a parent reaps its child, a writer fills the
+        // pipe, the tick finds a character -- and any CPU may resume this context
+        // once it is `Ready` (`specs/smp.md` M8, M16).
         //
-        // The last argument is the *next* process's kind, not this one's: the next
-        // process may be an ordinary ready process with an interrupt frame, and
-        // resuming a frame as if it were a continuation pops the frame as
-        // registers and returns to whatever the stack happens to hold.
-        ofs_switch(
-            &mut current_process.rsp,
-            (*process(next)).rsp,
-            (*process(next)).resume.code(),
-        );
+        // The stack pointer is stored while the lock is still held, inside
+        // `ofs_park`; releasing the lock is the last thing before control returns
+        // to the loop. If the lock were released first, a wake on another CPU
+        // could pick a context whose saved stack pointer was not written yet, and
+        // the old halt-in-place loop did exactly that: its context stayed
+        // physically on this CPU's stack while another CPU was free to resume it
+        // (`specs/smp.md` M4).
+        let process = &mut *process(current);
+        process.resume = Resume::Kernel;
+        crate::cpu::percpu::set_running(false);
+        crate::cpu::percpu::set_current(0);
+        ofs_park(&mut process.rsp);
+        // Resumed: `prepare` made this context `Running` and the resumer left the
+        // lock free for the continuation's syscall to take again.
+        KERNEL_LOCK.enter();
     }
 }
 
@@ -1447,7 +1563,7 @@ fn exec_replace(
 ) -> u64 {
     // SAFETY: single-threaded, and the caller runs with interrupts off.
     unsafe {
-        let current = CURRENT;
+        let current = crate::cpu::percpu::current();
         let pid = match (*process(current)).pid {
             // `exec` would replace the address space the other threads of this
             // process are standing in, which is a decision for the slice that has
@@ -1549,10 +1665,12 @@ fn exec_replace(
         // every other entry frame lives. The caller *is* that process, so the top
         // of that stack is the frame the syscall that got us here is running on:
         // writing 176 bytes over it and then returning into code whose locals may
-        // have been in that range is a self-inflicted overwrite. One static is
-        // enough because one CPU can only have one process inside `exec`, and the
-        // frame is dead the moment `iretq` has popped it.
-        let frame_address = (&raw mut EXEC_FRAME) as u64;
+        // have been in that range is a self-inflicted overwrite. One frame per CPU
+        // is enough because only its own CPU enters `exec` for it, and the frame is
+        // dead the moment `iretq` has popped it.
+        let cpu = crate::cpu::percpu::this() as usize;
+        let frames = &raw mut EXEC_FRAMES;
+        let frame_address = &raw mut (*frames)[cpu] as u64;
         let entry = InterruptFrame::user_entry(loaded.entry, rsp, gdt::USER_CODE, gdt::USER_DATA);
         core::ptr::write(frame_address as *mut InterruptFrame, entry);
 
@@ -1593,7 +1711,11 @@ fn exec_replace(
 
         // The only way out. `ofs_resume_frame` pops the frame just written and
         // `iretq`s into ring 3, which is the same path a process the kernel created
-        // takes (`E10`).
+        // takes (`E10`). It never returns to the syscall dispatcher, so the lock
+        // has to be released here: otherwise this CPU would carry the kernel lock
+        // into ring 3 with no kernel frame left that would ever release it
+        // (`specs/smp.md` M5, M8).
+        KERNEL_LOCK.release_all();
         ofs_resume_frame(frame_address)
     }
 }
@@ -1604,7 +1726,7 @@ fn exec_replace(
 pub fn fork_current(args: &syscall::SyscallArgs) -> u64 {
     // SAFETY: single-threaded, interrupts off (called from the syscall path).
     unsafe {
-        let current = CURRENT;
+        let current = crate::cpu::percpu::current();
         let parent_pid = match (*process(current)).pid {
             // A thread cannot fork: the copy would be of an address space another
             // context is standing in, and the child would inherit one context's
@@ -1694,6 +1816,7 @@ pub fn fork_current(args: &syscall::SyscallArgs) -> u64 {
 
         let child = &mut *process(index);
         child.state = State::Ready;
+        child.cpu = NONE_CPU;
         child.pid = pid;
         // A forked child is a process, not a thread of its parent: its own tid (the
         // pid it was given) and its own group (`specs/threads.md` §3).
@@ -1706,6 +1829,8 @@ pub fn fork_current(args: &syscall::SyscallArgs) -> u64 {
         child.resume = Resume::Frame;
         child.kernel_top = top;
         child.rsp = rsp;
+        child.user_rsp = 0;
+        child.blocked_reported = false;
         // L7a: the same entries at the same offsets, in the child's own table. The
         // body is shared, the position in it is not.
         child.handles = (*process(current)).handles;
@@ -1805,7 +1930,12 @@ pub fn serve_page_fault(error: u64, address: u64) -> bool {
 
     // SAFETY: single-threaded; the fault came from the running context, and its
     // group is the slot that owns the address space.
-    let (group, pid) = unsafe { ((*process(CURRENT)).group as usize, current_pid()) };
+    let (group, pid) = unsafe {
+        (
+            (*process(crate::cpu::percpu::current())).group as usize,
+            current_pid(),
+        )
+    };
     let Some((slot, index)) = AddressSpace::locate(address) else {
         return false;
     };
@@ -1860,7 +1990,7 @@ pub fn serve_page_fault(error: u64, address: u64) -> bool {
 pub fn touch_user_range(start: u64, end: u64, for_write: bool) -> bool {
     // SAFETY: single-threaded; the caller is the running context's process.
     unsafe {
-        let group = (*process(CURRENT)).group as usize;
+        let group = (*process(crate::cpu::percpu::current())).group as usize;
         let Some(space) = (*process(group)).space.as_mut() else {
             return false;
         };
@@ -1915,7 +2045,7 @@ pub fn fault_current(vector: u64) -> ! {
 pub fn current_pid() -> u64 {
     // SAFETY: single-threaded, and the group of the running context is in range.
     unsafe {
-        let context = &*process(CURRENT);
+        let context = &*process(crate::cpu::percpu::current());
         if context.pid != 0 {
             context.pid
         } else {
@@ -1974,7 +2104,7 @@ pub fn thread_create(entry: u64, stack: u64, argument: u64, flags: u64) -> u64 {
 
     // SAFETY: single-threaded; every index is in range.
     unsafe {
-        let current = CURRENT;
+        let current = crate::cpu::percpu::current();
         let group = (*process(current)).group as usize;
         let pid = (*process(group)).pid;
 
@@ -1999,6 +2129,7 @@ pub fn thread_create(entry: u64, stack: u64, argument: u64, flags: u64) -> u64 {
 
         let process = &mut *process(index);
         process.state = State::Ready;
+        process.cpu = NONE_CPU;
         // No pid: a thread is not a process, and this is the one field the rest of
         // the kernel reads to tell the two apart.
         process.pid = 0;
@@ -2014,6 +2145,7 @@ pub fn thread_create(entry: u64, stack: u64, argument: u64, flags: u64) -> u64 {
         process.space = None;
         process.kernel_top = top;
         process.rsp = rsp;
+        process.user_rsp = 0;
         // No handles either: the group's table is the process's table, and a
         // thread reaches it through `handles()` (`T2`).
         process.handles = [OpenFile::EMPTY; MAX_HANDLES];
@@ -2053,7 +2185,7 @@ pub fn thread_create(entry: u64, stack: u64, argument: u64, flags: u64) -> u64 {
 pub fn thread_yield() -> u64 {
     // SAFETY: single-threaded, interrupts off (this is a syscall).
     unsafe {
-        let current = CURRENT;
+        let current = crate::cpu::percpu::current();
 
         let Some(next) = next_ready(current) else {
             // Nothing is ready, so there is nothing to give the CPU to. Not
@@ -2065,8 +2197,13 @@ pub fn thread_yield() -> u64 {
         YIELDS += 1;
 
         {
+            let cpu = crate::cpu::percpu::this() as u8;
             let process = &mut *process(current);
+            if process.cpu != cpu {
+                panic::panic_now("a yield left a context that is not on this CPU");
+            }
             process.state = State::Ready;
+            process.cpu = NONE_CPU;
             process.resume = Resume::Kernel;
         }
 
@@ -2076,11 +2213,13 @@ pub fn thread_yield() -> u64 {
 
         // The call returns here when this context is resumed; `ofs_switch` writes
         // this call's kernel stack pointer into `rsp` on the way out.
+        KERNEL_LOCK.leave();
         ofs_switch(
             &mut (*process(current)).rsp,
             (*process(next)).rsp,
             (*process(next)).resume.code(),
         );
+        KERNEL_LOCK.enter();
         0
     }
 }
@@ -2097,7 +2236,7 @@ pub fn thread_setaffinity(tid: u64, mask: u64) -> u64 {
     }
     // SAFETY: single-threaded; every index is in range.
     unsafe {
-        let group = (*process(CURRENT)).group as usize;
+        let group = (*process(crate::cpu::percpu::current())).group as usize;
         for index in 0..MAX_PROCESSES {
             let process = &*process(index);
             if process.state == State::Free || process.group as usize != group {
@@ -2129,36 +2268,476 @@ pub fn reset_thread_stats() {
     }
 }
 
+/// Brings up the other CPUs and reports what happened.
+///
+/// This is the last process test on purpose: everything before it runs on one
+/// CPU, so a failure here is a failure in the SMP code and not in a scheduler
+/// that suddenly has four of them (`specs/smp.md` §5).
+pub fn smp_self_test(bi: &crate::bootinfo::BootInfo) {
+    console::println("[ofs-kernel] smp self test");
+
+    let info = match crate::acpi::apic_info(bi.acpi_rsdp) {
+        Ok(info) => info,
+        Err(_) => {
+            crate::console::println("[ofs-kernel] smp: no madt, staying on one cpu");
+            return;
+        }
+    };
+
+    // Every counter read by this test is cleared before any AP exists, so what
+    // the summary reports happened with the other CPUs online and not in the
+    // single-CPU tests above (`specs/smp.md` §5).
+    crate::time::disable_interrupts();
+    KERNEL_LOCK.enter();
+    crate::cpu::percpu::reset_evidence();
+    KERNEL_LOCK.leave();
+
+    let online = crate::cpu::smp::start_aps(&info);
+    let enumerated = (info.apic_id_count as u32).min(crate::cpu::percpu::MAX_CPUS as u32);
+    if online != enumerated || online < 2 {
+        crate::panic::panic_now("not every CPU the firmware described came online");
+    }
+
+    // M1/M2 on the boot CPU: each AP checks the same two facts about itself
+    // before it marks itself online in `ap_main`. The boot CPU's `%gs` base is
+    // its own block too, not the one an AP left in the MSR.
+    if crate::cpu::percpu::gs_base() != crate::cpu::percpu::block_addr(0) {
+        crate::panic::panic_now("the boot CPU's %gs base is not its own block");
+    }
+
+    // --- the lock, under load -------------------------------------------------
+    //
+    // `user/smp.asm` is four contexts of one process writing sixteen-byte blocks
+    // into one pipe at once, plus a fifth context spinning so the table stays
+    // oversubscribed. The pipe's ring is shared kernel state whose head is read,
+    // changed and written back, so two CPUs inside `pipe_write` together lose or
+    // duplicate bytes unless the kernel lock keeps them apart (`specs/smp.md` §5).
+    //
+    // Create the process and take the retirement baseline in the same critical
+    // section: once the lock is released an AP may pick the context up, and the
+    // run has to count it from zero (`specs/smp.md` M4, M13).
+    KERNEL_LOCK.enter();
+    reset_outcomes();
+    if create(user::SMP_IMAGE, false).is_none() {
+        crate::panic::panic_now("cannot create the smp test process");
+    }
+    let before = finished_count();
+    KERNEL_LOCK.leave();
+    let finished = run_since(before);
+
+    // M14: the boot CPU halts through the same idle stack path as an AP once, so
+    // every CPU has executed it before the counters are read. The APs reach it
+    // from their scheduler loops; the tick window below gives all of them time to.
+    idle_wait();
+
+    // M17: wall time is counted once, by CPU 0's timer, not once per CPU. Wait
+    // 20 ticks with interrupts on while every CPU is alive, then compare the
+    // wall delta with CPU 0's own timer delta while every CPU's timer advances.
+    let ticks_before = crate::time::ticks();
+    let mut timers_before = [0u64; crate::cpu::percpu::MAX_CPUS];
+    for index in 0..online as usize {
+        timers_before[index] = crate::cpu::percpu::timer_ticks_of(index);
+    }
+    crate::time::enable_interrupts();
+    crate::time::wait_until(ticks_before + 20);
+    crate::time::disable_interrupts();
+    let wall_delta = crate::time::ticks() - ticks_before;
+    let cpu0_delta = crate::cpu::percpu::timer_ticks_of(0) - timers_before[0];
+    let mut active_timers = 0u32;
+    for index in 0..online as usize {
+        if crate::cpu::percpu::timer_ticks_of(index) > timers_before[index] {
+            active_timers += 1;
+        }
+    }
+    if wall_delta < 20 || wall_delta != cpu0_delta {
+        crate::panic::panic_now(
+            "the wall tick and CPU 0's timer disagree: a tick was lost or counted twice",
+        );
+    }
+    if active_timers != online {
+        crate::panic::panic_now("a CPU's timer did not fire during the tick window");
+    }
+
+    // --- read and report one snapshot under the lock -------------------------
+    KERNEL_LOCK.enter();
+
+    let outcomes = outcomes();
+    let mut clean = 0;
+    for outcome in outcomes {
+        console::print("[ofs-kernel] sched: pid ");
+        console::print_dec(outcome.pid);
+        if outcome.faulted {
+            console::print(" faulted, vector ");
+            console::println("");
+            crate::panic::panic_now("the smp test process faulted instead of exiting");
+        }
+        console::print(" exited with status ");
+        console::print_dec(outcome.value);
+        console::println("");
+        if outcome.value != 0 {
+            crate::panic::panic_now("the smp test reported a failed check");
+        }
+        clean += 1;
+    }
+    // One process, five contexts: the leader, three writers and the spinner.
+    if clean != 1 || finished != 5 {
+        console::print("[ofs-kernel] sched: ");
+        console::print_dec(finished as u64);
+        console::println(" context(s) retired");
+        crate::panic::panic_now("the smp test did not retire five contexts");
+    }
+
+    // --- per-CPU setup: one block, one AP stack, one TSS and three IST stacks -
+    //
+    // Every address is checked to be non-zero and distinct from the earlier
+    // CPUs' before the marker claims the count: two CPUs sharing a stack or a
+    // TSS is exactly the bug M12 forbids.
+    let mut seen_blocks = [0u64; crate::cpu::percpu::MAX_CPUS];
+    let mut seen_tss = [0u64; crate::cpu::percpu::MAX_CPUS];
+    let mut seen_ist = [0u64; 3 * crate::cpu::percpu::MAX_CPUS];
+    let mut seen_ist_count = 0usize;
+    for index in 0..online as usize {
+        let block = crate::cpu::percpu::block_addr(index);
+        if block == 0 || seen_blocks[..index].contains(&block) {
+            crate::panic::panic_now("two CPUs share a per-CPU block");
+        }
+        seen_blocks[index] = block;
+
+        let tss = gdt::tss_base(index);
+        if tss == 0 || seen_tss[..index].contains(&tss) {
+            crate::panic::panic_now("two CPUs share a TSS");
+        }
+        seen_tss[index] = tss;
+
+        for slot in 0..3 {
+            let top = gdt::ist_stack_top(index, slot);
+            if top == 0 || seen_ist[..seen_ist_count].contains(&top) {
+                crate::panic::panic_now("two CPUs share an IST stack");
+            }
+            seen_ist[seen_ist_count] = top;
+            seen_ist_count += 1;
+        }
+    }
+    let mut seen_ap_stacks = [0u64; crate::cpu::percpu::MAX_CPUS];
+    let mut ap_stacks = 0usize;
+    for index in 1..online as usize {
+        let top = crate::cpu::smp::ap_stack_top(index);
+        if top == 0 || seen_ap_stacks[..ap_stacks].contains(&top) {
+            crate::panic::panic_now("two application processors share a bring-up stack");
+        }
+        seen_ap_stacks[ap_stacks] = top;
+        ap_stacks += 1;
+    }
+    console::print("[ofs-kernel] smp: per-cpu: ");
+    console::print_dec(online as u64);
+    console::print(" block(s), gs base ok, ");
+    console::print_dec(ap_stacks as u64);
+    console::print(" ap stack(s), ");
+    console::print_dec(online as u64);
+    console::print(" tss, ");
+    console::print_dec(online as u64);
+    console::println(" ist set");
+
+    // --- how much of the machine actually took part ---------------------------
+    //
+    // `contexts` is the scheduler's: a context ran on that CPU. `contended` is
+    // the lock's: two CPUs were in the kernel at the same time, which is the
+    // only way a missing lock can lose a byte. `timer`, `preempted` and `halted`
+    // are the per-CPU tick evidence: this CPU's timer fired, this CPU's own
+    // running context was preempted, and this CPU halted rather than spinning.
+    let mut used = 0u32;
+    let mut preempted_total = 0u64;
+    let mut preempted_cpus = 0u32;
+    for index in 0..online as usize {
+        let contexts = crate::cpu::percpu::contexts_of(index);
+        if contexts > 0 {
+            used += 1;
+        }
+        let interrupts = crate::cpu::percpu::interrupts_of(index);
+        let timer = crate::cpu::percpu::timer_ticks_of(index);
+        let preempted = crate::cpu::percpu::preemptions_of(index);
+        let halted = crate::cpu::percpu::halts_of(index);
+        if interrupts == 0 {
+            crate::panic::panic_now("a CPU took no interrupt at all: its timer is not running");
+        }
+        if timer == 0 {
+            crate::panic::panic_now("a CPU counted no timer interrupt of its own");
+        }
+        if halted == 0 {
+            crate::panic::panic_now("a CPU never halted while it had nothing to run");
+        }
+        preempted_total += preempted;
+        if preempted > 0 {
+            preempted_cpus += 1;
+        }
+        console::print("[ofs-kernel] smp: cpu ");
+        console::print_dec(index as u64);
+        console::print(" ran ");
+        console::print_dec(contexts);
+        console::print(" context(s), took ");
+        console::print_dec(interrupts);
+        console::print(" interrupt(s), timer ");
+        console::print_dec(timer);
+        console::print(" tick(s), preempted ");
+        console::print_dec(preempted);
+        console::print(" context(s), halted ");
+        console::print_dec(halted);
+        console::print(" time(s), apic id ");
+        console::print_dec(crate::cpu::percpu::apic_id(index) as u64);
+        console::println("");
+    }
+    console::print("[ofs-kernel] smp: ");
+    console::print_dec(preempted_total);
+    console::print(" preemption(s) over ");
+    console::print_dec(preempted_cpus as u64);
+    console::println(" cpu(s)");
+
+    let contended = crate::cpu::percpu::contended();
+    let takes = crate::cpu::percpu::takes();
+    console::print("[ofs-kernel] smp: ");
+    console::print_dec(takes);
+    console::print(" lock take(s), ");
+    console::print_dec(contended);
+    console::println(" contended");
+    if used < 2 {
+        crate::panic::panic_now("only one CPU ran a context: the test proved nothing about smp");
+    }
+    if contended == 0 {
+        crate::panic::panic_now("the kernel lock was never contended: no two CPUs met");
+    }
+    if takes == 0 {
+        crate::panic::panic_now("the kernel lock was never taken");
+    }
+    if preempted_total == 0 {
+        crate::panic::panic_now("the timer never preempted a context while more than one CPU was online");
+    }
+    if preempted_cpus < 2 {
+        crate::panic::panic_now("the timer only preempted on one CPU: preemption was not per CPU");
+    }
+
+    // M7: take the lock the summary already holds twice more, then release one
+    // level at a time. The depth has to count 3, 2, 1 on the way out and the
+    // last release has to leave it unlocked; a design that spun on itself would
+    // never get past the second take.
+    KERNEL_LOCK.enter();
+    KERNEL_LOCK.enter();
+    if crate::cpu::percpu::lock_depth() != 3 {
+        crate::panic::panic_now("a nested kernel lock take did not count the depth");
+    }
+    KERNEL_LOCK.leave();
+    if crate::cpu::percpu::lock_depth() != 2 {
+        crate::panic::panic_now("releasing a nested kernel lock take unlocked too early");
+    }
+    KERNEL_LOCK.leave();
+    if crate::cpu::percpu::lock_depth() != 1 {
+        crate::panic::panic_now("releasing the inner lock takes left the outer one unlocked");
+    }
+    console::print("[ofs-kernel] smp: ticks ");
+    console::print_dec(wall_delta);
+    console::print(" wall, ");
+    console::print_dec(cpu0_delta);
+    console::print(" on cpu 0, timers on ");
+    console::print_dec(active_timers as u64);
+    console::println(" cpu(s), no tick lost");
+    KERNEL_LOCK.leave();
+    if crate::cpu::percpu::lock_depth() != 0 {
+        crate::panic::panic_now("the last kernel lock release left the lock held");
+    }
+    console::println("[ofs-kernel] smp: nested lock depth 3 -> 2 -> 1 -> 0, last release unlocked");
+    console::println("[ofs-kernel] smp self test passed");
+}
+
+/// The scheduler loop an application processor runs after bring-up.
+///
+/// An AP has no work of its own: it takes contexts from the shared table when
+/// there are any and halts when there are not, so an idle CPU costs no power and
+/// contends for no lock (`specs/smp.md` M14). It never leaves the loop: the boot
+/// CPU decides when the machine is done, and powers it off with every AP still
+/// idling.
+pub fn ap_run() -> ! {
+    scheduler_loop(true);
+    // Only the boot CPU's loop returns, and only for the `run` that asked for it.
+    panic::panic_now("an application processor left the scheduler loop");
+}
+
+/// Contexts retired so far. The caller must hold the kernel lock, so the number
+/// is one instant and can be paired with [`run_since`].
+pub fn finished_count() -> u64 {
+    // SAFETY: every write is under the lock, which the caller holds.
+    unsafe { FINISHED }
+}
+
+/// Runs processes until every context ends, and returns how many retired since
+/// `before`, which must have been read with the lock held in the same critical
+/// section that made the work ready.
+///
+/// Keeping the baseline outside the run is what makes an SMP test count
+/// contexts that another CPU picked up before the boot CPU reached this loop.
+pub fn run_since(before: u64) -> usize {
+    scheduler_loop(false);
+    KERNEL_LOCK.enter();
+    // SAFETY: every write is under the lock, which is held here.
+    let after = unsafe { FINISHED };
+    KERNEL_LOCK.leave();
+    (after - before) as usize
+}
+
 /// Runs processes until the last one ends.
 ///
 /// Returns how many processes ran to completion; their outcomes are available
 /// through [`outcomes`].
 pub fn run() -> usize {
-    let mut first = None;
-    for index in 0..MAX_PROCESSES {
-        // SAFETY: `index` is in range.
-        if unsafe { (*process(index)).state } == State::Ready {
-            first = Some(index);
-            break;
-        }
-    }
-    let Some(index) = first else {
-        return 0;
-    };
+    crate::time::disable_interrupts();
+    KERNEL_LOCK.enter();
+    let before = finished_count();
+    KERNEL_LOCK.leave();
+    run_since(before)
+}
 
+/// Where a CPU stands while it has nothing to run.
+///
+/// One stack per CPU, used only by the halt in [`scheduler_loop`]. It exists
+/// because the interrupt that ends the wait pushes a frame, and a frame pushed on
+/// the loop's own stack lands on the slot holding the return address the loop
+/// needs when the next context ends (`specs/smp.md` M15). Standing somewhere else
+/// keeps the loop's frame exactly as `ofs_sched_start` left it.
+const IDLE_STACK_SIZE: usize = 16 * 1024;
+
+#[repr(C, align(16))]
+struct IdleStack([u8; IDLE_STACK_SIZE]);
+
+const EMPTY_IDLE_STACK: IdleStack = IdleStack([0; IDLE_STACK_SIZE]);
+
+static mut IDLE_STACKS: [IdleStack; crate::cpu::percpu::MAX_CPUS] =
+    [EMPTY_IDLE_STACK; crate::cpu::percpu::MAX_CPUS];
+
+fn idle_stack_top(cpu: usize) -> u64 {
+    // SAFETY: `cpu` is this CPU's own number and the array is a static.
+    unsafe {
+        let stacks = &raw mut IDLE_STACKS;
+        (*stacks)[cpu].0.as_mut_ptr() as u64 + IDLE_STACK_SIZE as u64
+    }
+}
+
+/// Points this CPU at its idle stack. Called once per CPU, before its scheduler
+/// loop can wait for anything.
+pub fn init_idle_stack() {
+    let top = idle_stack_top(crate::cpu::percpu::this() as usize);
+    crate::cpu::percpu::set_idle_rsp(top);
+}
+
+/// Waits for the next interrupt standing on this CPU's idle stack.
+///
+/// Returns with interrupts off, which is the state the loop's next pass wants: it
+/// takes the kernel lock and reads the table, and a tick arriving in between would
+/// see a CPU that is halfway through deciding what to run.
+fn idle_wait() {
+    let top = crate::cpu::percpu::idle_rsp();
+    if top == 0 {
+        panic::panic_now("a CPU waited for work before it had an idle stack");
+    }
+    crate::cpu::percpu::count_halt();
+    // SAFETY: `%rsp` is moved to this CPU's own idle stack for the duration of the
+    // halt and restored before the block ends. The interrupt handler runs on the
+    // idle stack, exactly as it would on a busy CPU, and no other code here touches
+    // the memory the loop's frame occupies.
+    unsafe {
+        core::arch::asm!(
+            "mov {saved}, rsp",
+            "mov rsp, {top}",
+            "sti",
+            "hlt",
+            "cli",
+            "mov rsp, {saved}",
+            saved = out(reg) _,
+            top = in(reg) top,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+/// The loop every CPU runs between contexts, and the only way a context is
+/// entered.
+///
+/// One entry point per CPU is what makes the way out a fixed thing: a context ends
+/// or blocks, `leave` hands this CPU's saved continuation back, and the loop picks
+/// the next one. A CPU that picked a context up in its interrupt handler instead
+/// would have no continuation to come back to, because the frame it was standing on
+/// when it made the decision belongs to the context it left
+/// (`specs/smp.md` M15, M16).
+///
+/// The loop is also where "nothing to run" is decided, once, for every CPU: idle
+/// and let the tick look again, or report that the machine is done, or name the
+/// deadlock it found. An idle CPU halts with the lock released, so it costs no
+/// power and keeps no other CPU out of the kernel.
+pub fn scheduler_loop(is_ap: bool) {
     // A tick must not be able to arrive between "this process is running" and
     // "this process's address space is loaded". `on_tick` would then see a
     // process in the `Running` state while the CPU is still in the kernel's
     // tables, pick a different one, and resume it in the wrong address space.
     // The path into ring 3 carries `RFLAGS.IF` in the fabricated frame, so
     // interrupts come back on by themselves at the `iretq`.
-    //
-    // SAFETY: single-threaded bring-up; the table is not touched concurrently.
-    unsafe {
+    loop {
         crate::time::disable_interrupts();
-        RUNNING.store(true, Ordering::SeqCst);
-        prepare(index);
-        ofs_sched_start((*process(index)).rsp)
+        // A context that ended or blocked must have released the lock before it
+        // returned to the loop. A leaked depth would otherwise turn every later
+        // take on this CPU into a nested one and keep every other CPU waiting on
+        // a ticket this CPU would never release (`specs/smp.md` M8).
+        if crate::cpu::percpu::lock_depth() != 0 {
+            panic::panic_now("a context entered the scheduler holding the kernel lock");
+        }
+        KERNEL_LOCK.enter();
+        if let Some(index) = pick_ready() {
+            // SAFETY: `index` is in range, the lock is held, and this CPU is the
+            // only one that will touch the context from here.
+            unsafe {
+                crate::cpu::percpu::set_running(true);
+                prepare(index);
+                let process = &*process(index);
+                let (rsp, resume) = (process.rsp, process.resume);
+                KERNEL_LOCK.leave();
+                // Interrupts stay off across the entry: the fabricated ring-3
+                // frame carries `RFLAGS.IF`, so they come back at the `iretq`.
+                //
+                // One entry point, and its return lands here: a context that ends
+                // or blocks comes back through `ofs_sched_leave`, and the loop
+                // looks at the table again (`specs/smp.md` M15).
+                ofs_sched_enter(rsp, resume.code());
+            }
+            // Here when this CPU's last context ended or blocked.
+            continue;
+        }
+
+        // Nothing ready on this CPU. What the rest of the machine is doing decides
+        // whether that is the end, a wait, or a bug.
+        // SAFETY: the lock is held, so the scan is one instant.
+        let machine = machine_scan();
+        KERNEL_LOCK.leave();
+
+        // Every context has ended. On the boot CPU that is the end of the run its
+        // caller asked for. An application processor stays in the loop instead:
+        // "nothing has ended" is not "nothing will ever run again", because the
+        // boot CPU creates the next test's process after the last one has been
+        // reaped, and an AP that parked on that moment would sleep through every
+        // later test and prove nothing about four CPUs pulling work
+        // (`specs/smp.md` M16).
+        if !is_ap && machine.finished() {
+            return;
+        }
+
+        // Nothing is runnable, nothing is running, and what is left is waiting for
+        // another context to wake it -- a child, or a pipe with no writer. No such
+        // context exists, and no tick will make one (`specs/smp.md` M16). An input
+        // waiter is not this case: the keyboard can wake it on its own.
+        if machine.running == 0 && machine.waiting > 0 && machine.waiting_input == 0 {
+            panic::panic_now("deadlock: every remaining context is blocked");
+        }
+
+        // Wait for something to change. The next tick is at most 10 ms away and
+        // wakes input waiters; a context that ends or blocks on another CPU changes
+        // the table under the lock. Either way this loop is the clock
+        // (`specs/tty.md` T4).
+        idle_wait();
     }
 }
 

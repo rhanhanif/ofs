@@ -112,8 +112,11 @@ global_asm!(
      */
     .global ofs_syscall_entry
 ofs_syscall_entry:
-    mov qword ptr [rip + SYSCALL_USER_RSP], rsp
-    mov rsp, qword ptr [rip + SYSCALL_KERNEL_RSP]
+    /* The per-CPU block, reached through %gs (`specs/smp.md` M3). Two CPUs in
+       `syscall` at once must not share either pointer, and the two globals this
+       used to read were one pair for the whole machine. */
+    mov qword ptr gs:[{USER_RSP_OFFSET}], rsp
+    mov rsp, qword ptr gs:[{KERNEL_RSP_OFFSET}]
 
     /* SyscallArgs: 16 qwords, 128 bytes. The syscall is entered with the user's
        %rsp, which is 16-byte aligned only if the program kept it so, and `call`
@@ -138,7 +141,7 @@ ofs_syscall_entry:
 
     /* The user stack pointer goes in the frame too, not just the global: this
        frame belongs to this process, and the global does not. */
-    mov rax, qword ptr [rip + SYSCALL_USER_RSP]
+    mov rax, qword ptr gs:[{USER_RSP_OFFSET}]
     mov [rsp + 120], rax
 
     mov rdi, rsp
@@ -174,16 +177,13 @@ ofs_syscall_entry:
      */
     .global ofs_syscall_set_stack
 ofs_syscall_set_stack:
-    mov qword ptr [rip + SYSCALL_KERNEL_RSP], rdi
+    mov qword ptr gs:[{KERNEL_RSP_OFFSET}], rdi
     ret
-
-    .bss
-    .align 8
-SYSCALL_KERNEL_RSP:
-    .quad 0
-SYSCALL_USER_RSP:
-    .quad 0
-"#
+"#,
+    // The offsets come from the struct, so a `PerCpu` that changes shape fails to
+    // build here instead of reading the wrong field at ring 0 (`specs/smp.md` M1).
+    KERNEL_RSP_OFFSET = const crate::cpu::percpu::KERNEL_RSP_OFFSET,
+    USER_RSP_OFFSET = const crate::cpu::percpu::USER_RSP_OFFSET,
 );
 
 extern "C" {
@@ -249,10 +249,10 @@ fn cpu_has_syscall() -> bool {
     edx & (1 << 11) != 0
 }
 
-/// Configures the MSRs the `syscall` instruction uses and points it at the entry
-/// stub. Must run after the GDT is loaded, because the selectors are baked in
-/// here.
-pub fn init() {
+/// Configures this CPU's MSRs for `syscall`; writes only per-CPU state and
+/// prints nothing, so an application processor may call it before the kernel
+/// lock (`specs/smp.md` M13).
+fn configure() {
     if !cpu_has_syscall() {
         crate::panic::panic_now("this CPU has no SYSCALL/SYSRET in 64-bit mode");
     }
@@ -292,7 +292,11 @@ pub fn init() {
     // stub, the kernel is running on the user's stack; an interrupt there would
     // push a frame onto memory the user chose.
     wrmsr(SFMASK, RFLAGS_IF);
+}
 
+/// Configures the boot CPU's `syscall` MSRs and reports them.
+pub fn init() {
+    configure();
     console::print("[ofs-kernel] user: msrs configured, entry ");
     console::print_hex(ofs_syscall_entry as *const () as u64);
     console::print(", star ");
@@ -300,6 +304,12 @@ pub fn init() {
     console::print(", sfmask ");
     console::print_hex(rdmsr(SFMASK));
     console::println("");
+}
+
+/// Configures an application processor's `syscall` MSRs. Silent: before the
+/// lock this CPU owns nothing shared, not even the console (`specs/smp.md` M13).
+pub fn init_ap() {
+    configure();
 }
 
 /// Returns the bytes of a user buffer, or `EFAULT`.
@@ -611,6 +621,17 @@ fn read_thread_request(request: u64) -> Result<[u64; 4], i64> {
 /// exception, and a program discovering what the kernel can do is normal.
 #[no_mangle]
 pub extern "C" fn ofs_syscall_dispatch(args: *const SyscallArgs) -> u64 {
+    // Taken here and released on the way out, with every context switch inside
+    // releasing it in between (`specs/smp.md` M5, M8).
+    let lock = &crate::cpu::percpu::KERNEL_LOCK;
+    lock.enter();
+    let result = dispatch_locked(args);
+    lock.leave();
+    result
+}
+
+/// The dispatch proper, called with the kernel lock held.
+fn dispatch_locked(args: *const SyscallArgs) -> u64 {
     // SAFETY: the caller built this frame on the kernel stack and passed its
     // address; nothing else has a reference to it.
     let args = unsafe { &*args };

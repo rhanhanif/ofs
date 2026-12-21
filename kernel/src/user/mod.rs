@@ -64,6 +64,10 @@ pub const PAGEGAP_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pageg
 /// A program that reads an address outside every slot, and must die doing it.
 pub const PAGEOUTSIDE_IMAGE: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/pageoutside.elf"));
+/// The image that writes into one pipe from four contexts at once. Not in
+/// [`IMAGES`]: the kernel's own test runs it, and its number is the lock's
+/// evidence (`specs/smp.md` §5).
+pub const SMP_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/smp.elf"));
 
 /// Most arguments or environment entries a program may pass to `proc_exec`, and
 /// the longest of each. Limits of the ABI, not of the kernel's buffer: the buffer

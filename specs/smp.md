@@ -46,8 +46,9 @@ what must be true of *this* CPU and nothing else:
 | `kernel_rsp` | the stack `syscall` switches to; one per CPU or two CPUs share a stack |
 | `user_rsp` | the ring-3 stack pointer of the syscall in flight on this CPU |
 | `current` | the context running here, which is not "the" current context |
-| `idle` | the frame this CPU returns to when it has nothing to run |
-| `lock_depth` | how many times this CPU has taken the kernel lock |
+| `lock_depth` | how many times this CPU has taken the kernel lock; above zero is also who owns it |
+| `idle_rsp` | the top of this CPU's idle stack, where the scheduler loop halts while it has nothing to run |
+| `k_rsp`, `k_rbx`, `k_rbp`, `k_r12`–`k_r15` | the continuation the scheduler loop saves, so a context that ends returns to this CPU's own loop |
 
 The block is found through `%gs`, whose base the kernel sets once per CPU
 (`IA32_GS_BASE`). Kernel code writes `%gs:offset` and never has to ask which CPU
@@ -78,17 +79,30 @@ Interrupts are already off inside the kernel (`specs/interrupts.md` R9: interrup
 gates and `syscall`'s `FMASK`), so the lock never has to disable them and cannot
 be interrupted while it holds them.
 
-The lock survives a context switch. A process that blocks inside a syscall
-switches away while holding the lock, and the process that resumes continues
-inside the same critical section and releases it at its own syscall exit. The
-counter that says "this CPU holds it" moves with the CPU, not with the process,
-which is why it lives in the per-CPU block.
+**The lock must not survive a context switch.** The obvious design — keep it and
+let the process that resumes release it — wedges the machine: a shell blocked in
+`tty_read` would hold the lock until a key arrives, and every other CPU would
+spin at its next kernel entry forever. A blocked process is not in a critical
+section; it is waiting. So the one place that switches contexts releases the lock
+first and takes it again when the process is resumed, which is a condition
+variable written with an atomic instead of a queue:
 
-A nested entry on the same CPU — a fault while the kernel is holding the lock —
-must not deadlock against itself. The lock records its owner (`index`), and a
-take by the owning CPU increments `lock_depth` instead of spinning; release
-decrements and only the last leave actually unlocks. A fault at CPL 0 still
-panics, so the depth only ever unwinds.
+```
+switch: lock.leave(); ofs_switch(...); lock.enter();
+```
+
+That is also what makes the depth counter correct: a process that ends inside a
+syscall (`exit`) never returns, so the exit path releases the lock itself, and no
+suspended context is ever holding it.
+
+A nested entry on the same CPU — there is none today, because interrupts are off
+inside the kernel and a CPL-0 fault panics — must not deadlock against itself
+anyway. The lock has no owner field: the per-CPU block's `lock_depth` is the
+ownership fact, because `%gs` names the CPU asking and a depth above zero means
+this CPU holds it. A take by the owning CPU increments `lock_depth` instead of
+spinning; release decrements and only the last leave actually unlocks. The depth
+is what makes "take at entry, release at exit" safe to write as a plain pair of
+calls.
 
 ### 3.3 The boot CPU wakes the others
 
@@ -102,44 +116,46 @@ Starting an AP is the architectural dance and nothing else:
    1 MiB and above the last thing the BIOS wrote) and remember its physical
    address;
 2. send `INIT`, wait 10 ms, send `SIPI` with the trampoline's page number, wait
-   200 µs, send `SIPI` again;
+   200 µs, and send `SIPI` again if the AP has not marked itself online;
 3. wait for the AP to say it arrived, with a bounded wait that fails the boot
-   rather than hanging it.
+   with a message that names the CPU rather than hanging it.
 
 The trampoline does what a real-mode CPU can do: it enables protected mode,
 enables PAE and long mode with the kernel's own page tables, loads a GDT, and
-jumps to `ap_main` with the CPU's index in a register. It runs on a stack the
-boot CPU reserved for that CPU, because an AP has no stack of its own until
-someone gives it one.
+jumps to `ap_main` with the CPU's index in `%rdi`. It runs on a stack the boot CPU
+reserved for that CPU, because an AP has no stack of its own until someone gives
+it one.
 
-`ap_main` is short and ordered: GDT (with this CPU's TSS), IDT (shared, because
-it is the same table on every CPU), `%gs` base, local APIC, timer, then the kernel
-lock, then the scheduler. Everything before the lock is state that belongs to this
-CPU alone; the lock is taken before touching anything shared so that "online" is
-a fact the other CPUs see atomically.
+`ap_main` is short and ordered: GDT (with this CPU's TSS, IST stacks and `%gs`
+base), IDT (shared, because it is the same table on every CPU), `syscall` MSRs,
+local APIC and its timer, then the kernel lock, then the scheduler. Everything
+before the lock is state that belongs to this CPU alone; the lock is taken before
+touching anything shared so that "online" is a fact the other CPUs see atomically.
 
 ### 3.4 The scheduler admits one runner per context
 
 The table is shared and the lock makes every read of it safe, but a context may
-run on exactly one CPU. Two fields do that:
+run on exactly one CPU. The `cpu` field on every context records the CPU running
+it, or `NONE`; checking it and setting it happen under the lock, so a context is
+never picked by two CPUs.
 
-- `cpu` on every context: the CPU running it, or `NONE`;
-- a per-CPU idle context, so every CPU always has something to return to and
-  `hlt` is what an idle CPU does.
-
-The selection is round robin from `start` to `end` around the table, skipping
-anything `Running` on another CPU, and taking the first `Ready` context. A CPU
-with nothing to run resumes its idle context, which halts until the next timer.
-When a context becomes ready and all CPUs are idle, the timer is what notices —
+Every CPU runs its own scheduler loop around a per-CPU idle stack. The selection
+is round robin from `start` to `end` around the table, skipping anything `Running`
+on another CPU, and taking the first `Ready` context. A CPU with nothing to run
+releases the lock and halts (`hlt`) on its idle stack with interrupts on; the next
+timer wake returns it to the scan. Nothing is spinning on the lock while a CPU is
+idle. When a context becomes ready and CPUs are idle, the timer is what notices —
 an idle CPU wakes 100 times a second, which is a latency of at most 10 ms and
 needs no IPI.
 
 ### 3.5 Ticks, time, and preemption are per CPU
 
-Every CPU starts its own APIC timer with the same period; the tick counter is one
-atomic, so `ticks()` still means "ticks since the timer started" and not "ticks
-this CPU saw". A timer interrupt preempts the context running on *that* CPU, which
-is the only context it can preempt.
+Every CPU starts its own APIC timer with the same period and counts the timer
+interrupts it took in its own counter. The global tick counter is advanced only by
+CPU 0's timer, so `time::ticks()` still means "ticks since the timer started" at
+100 Hz, is monotonic across CPUs, and has no concurrent read-modify-write. A timer
+interrupt preempts the context running on *that* CPU, which is the only context it
+can preempt.
 
 ## 4. Requirements
 
@@ -170,8 +186,10 @@ M6. The lock MUST be fair: a CPU that has taken a ticket MUST get the lock befor
 M7. Taking the lock on the CPU that already holds it MUST increase a depth counter
     instead of spinning, and the last release MUST unlock.
 
-M8. A context switch inside a critical section MUST NOT lose the fact that the
-    CPU holds the lock: the owner is the CPU, not the process.
+M8. A context switch MUST release the lock before another context runs and take
+    it again when the switched-away context is resumed, so a process blocked in a
+    syscall never keeps another CPU out of the kernel. A context that ends inside
+    a syscall MUST release the lock on its way out.
 
 ### 4.3 Starting the application processors
 
@@ -194,8 +212,9 @@ M13. An AP MUST NOT touch shared state until it has taken the kernel lock, and i
 
 ### 4.4 Running on more than one CPU
 
-M14. Every CPU MUST have an idle context and MUST `hlt` in it, so an idle CPU does
-     not spin on a lock its sibling is holding.
+M14. Every CPU MUST have an idle stack of its own and MUST `hlt` on it with
+     interrupts on while it has nothing to run, so an idle CPU does not spin on a
+     lock its sibling is holding.
 
 M15. A timer interrupt MUST preempt only the context running on the CPU that took
      it, and MUST NOT change the context of another CPU.
@@ -210,29 +229,114 @@ M17. `time::ticks()` MUST be monotonic across CPUs and MUST NOT lose an incremen
 
 | Marker | Proves |
 |---|---|
-| `[ofs-kernel] smp: N cpu(s) enumerated, starting N-1` | M9 |
-| `[ofs-kernel] smp: cpu N online, apic id N` | M10, M13 |
-| `[ofs-kernel] smp: N cpu(s) online` | M10 |
-| `[ofs-kernel] smp: lock: N take(s), N contended` | M5, M6 |
-| `[ofs-kernel] smp: per-cpu: N stack(s), N tss, N ist set` | M1, M2, M12 |
-| `[ofs-user pid N] data page is still mine after preemption` on all CPUs | M4, M15 |
-| `[ofs-kernel] smp: N preemption(s) over N cpu(s)` | M15 |
-| `[ofs-user pid N] smp: thread N wrote N byte(s)` (one line per thread) | M5, M6, M8 |
-| `[ofs-kernel] smp: pipe held N byte(s), expected N` | M5, M6, M8 |
+| `[ofs-kernel] smp: 4 cpu(s) enumerated, starting 3` | M9 |
+| `[ofs-kernel] smp: cpu N online, apic id N` (one line each, N = 1..3) | M9, M10, M13 |
+| `[ofs-kernel] faulting address 0x0000000000070000` then `[ofs-kernel] recovering: skipping 3 bytes past the faulting instruction` | M11 (the low map's removal is probed, not assumed) |
+| `[ofs-kernel] smp: trampoline 3874 byte(s) at 0x0000000000070000, low identity map removed` | M11 |
+| `[ofs-kernel] smp: 4 cpu(s) online` | M10 |
+| `[ofs-kernel] smp: per-cpu: 4 block(s), gs base ok, 3 ap stack(s), 4 tss, 4 ist set` | M1, M2, M12 |
+| `[ofs-user pid 31] smp: counts 0x11 0x22 0x33 0x44 total 0x00c0 00c0 00c0 00c0 0300` | M5, M6, M8 |
+| `[ofs-user pid 31] smp: every writer's byte arrived exactly as often as it was sent` | M5, M6, M8 |
+| `[ofs-kernel] sched: pid 31 exited with status 0` | M5, M8 |
+| `[ofs-kernel] smp: cpu N ran X context(s), took Y interrupt(s), timer Z tick(s), preempted P context(s), halted H time(s), apic id A` (one line per CPU, counts vary) | M4, M14, M15, M16, M17 |
+| `[ofs-kernel] smp: P preemption(s) over C cpu(s)` | M15, M16 |
+| `[ofs-kernel] smp: T lock take(s), K contended` | M5, M6 |
+| `[ofs-kernel] smp: nested lock depth 3 -> 2 -> 1 -> 0, last release unlocked` | M7 |
+| `[ofs-kernel] smp: ticks 20 wall, 20 on cpu 0, timers on 4 cpu(s), no tick lost` | M17 |
 | `[ofs-kernel] smp self test passed` | all of the above |
 
 The lock is proved by a test whose failure is a *number* and not a hang: one
-process with four threads, each writing its own byte into one pipe, all four
-running at once on four CPUs. The pipe's ring is shared kernel state with a
-read-modify-write on `head`, so two CPUs inside `pipe_write` at the same time lose
-or duplicate bytes. The reader counts each thread's byte and the total; with the
-lock every count is exactly what was written, and without it the totals are short
-or long. Nothing needs a new syscall, a new page, or a new kind of test: threads
-already share a process, and a pipe is already the one object they share.
+process with five contexts — four writers and a spinner — on four CPUs. Each of
+the four writers writes twelve sixteen-byte blocks of its own byte into one pipe;
+the spinner keeps a context ready so the timer preempts on more than one CPU while
+the writers are running. The leader reads the pipe back while the other writers
+are still writing, and counts each byte; with the lock every count is exactly what
+was written. The pipe's ring is shared kernel state with a read-modify-write on
+`head`, `tail` and `count`, so two CPUs inside `pipe_write` at the same time lose
+or duplicate bytes. Nothing needs a new syscall, a new page, or a new kind of
+test: threads already share a process, and a pipe is already the one object they
+share.
+
+The byte counts check the pipe, not the lock: §5.1 records that removing the lock
+from the ring update still produced exact totals in this test, because the
+fourteen-instruction critical section is too narrow for this harness to overlap.
+What the run *does* prove about the lock is in the counters and in the run that
+leaves a CPU with nothing to take: every CPU must have taken interrupts, run a
+context, halted, and ticked its timer, at least two CPUs must have preempted a
+context, the lock must have been taken and contended, and no CPU may be left with
+all the work. The self test then takes the lock twice more and checks the depth
+falls 3 → 2 → 1 → 0 and the last release unlocks. Finally it compares a 20-tick
+wall interval with CPU 0's own timer delta while all four timers fire.
 
 ### 5.1 How each was verified
 
-To be filled with the breaks and the runs, verbatim, as every previous slice did.
+Each assertion is checked by breaking the thing it asserts and confirming the boot
+test fails, recorded with what the run said. A panic ends the run, so every marker
+asserted after the one that broke is missing and shows up as a `FAIL` too; the
+table lists the first test that noticed and the panic, not the markers that never
+got a chance to print.
+
+| Requirement | Break | The run said |
+|---|---|---|
+| M1 | `set_base` gives every CPU CPU 0's block | `PANIC: an application processor's %gs base is not its own block`; `FAIL 0 application processor online line(s), expected 3 for cpu 1..3`; exit 63 |
+| M2 | drop `percpu::set_base` after the `%gs` selector reload in `gdt::init_for` | the same panic: loading the selector zeroed the base and the AP found CPU 0's block |
+| M3 | the syscall stub loads one shared kernel stack top instead of the per-CPU one | `PANIC: unhandled cpu exception`; `FAIL 0 well-formed per-CPU line(s), expected 4`; exit 63 — two CPUs on one kernel stack fault |
+| M4 | `prepare` records the CPU but the context keeps `NONE` | `PANIC: a timer preempted a context that is not on this CPU` |
+| M4 | `pick_ready` treats a context another CPU left `Running` as ready | `PANIC: a context is already running on another CPU` |
+| M5/M6 | the lock takes a ticket and never waits for it, and never serves one | `FAIL only 3 of 4 CPUs ran a context`, `PANIC: the timer never preempted a context while more than one CPU was online` |
+| M5 | exception dispatch does not take the lock | interleaved console output, `PANIC: unhandled cpu exception` |
+| M5/M6 | a contended take is not counted | `FAIL lock takes 3712, contended 0`, `PANIC: the kernel lock was never contended: no two CPUs met` |
+| M5 | a take is not counted | `FAIL lock takes 0, contended 124`, `PANIC: the kernel lock was never taken` |
+| M5/M6/M8 (bytes) | `pipe::write` updates the ring with the lock released | no difference: `ok [ofs-user pid 31] smp: counts 0x11 0x22 0x33 0x44 total 0x00c0 00c0 00c0 00c0 0300` and the whole test passes; see the notes |
+| M6 (fairness) | a test-and-set lock instead of a ticket queue | no difference: full pass; see the notes |
+| M7 | a nested take returns without incrementing the depth | `PANIC: releasing the kernel lock a CPU does not hold` |
+| M8 | `ofs_park_release` keeps the lock | `PANIC: a context entered the scheduler holding the kernel lock` |
+| M9 | `start_aps` records APIC ID 0 for every AP | `PANIC: an application processor is not the APIC the MADT listed for it` |
+| M10 | start none of the enumerated APs | `PANIC: not every CPU the firmware described came online` |
+| M10 (second SIPI) | never send the second SIPI | no difference: full pass; the first SIPI always takes on QEMU |
+| M11 | keep the low identity map after the trampoline | `PANIC: the low identity map survived the trampoline` |
+| M12 (TSS) | every CPU's TSS descriptor points at CPU 0's TSS | `PANIC: unhandled cpu exception` during AP bring-up, before the `two CPUs share a TSS` check |
+| M12 (IST) | every CPU's IST entries point at CPU 0's stacks | `PANIC: two CPUs share an IST stack` |
+| M12 (AP stack) | every AP is given CPU 0's bring-up stack | `PANIC: releasing the kernel lock a CPU does not hold` and a second `PANIC:` line as one AP's stack write lands in another AP's block, before the stack check |
+| M13 (console) | an AP calls `syscall::init()` (which prints) before taking the lock | no difference: full pass; see the notes |
+| M13 (online) | mark online and print without taking the lock | `PANIC: releasing the kernel lock a CPU does not hold` (the unmatched release), `FAIL 2 application processor online line(s), expected 3 for cpu 1..3` |
+| M14 | no CPU counts its halt | `PANIC: a CPU never halted while it had nothing to run` |
+| M15 (preemption) | every CPU's preemption is credited to CPU 0 | `FAIL preemption totals: aggregate 8/1, per-CPU 8/1`, `PANIC: the timer only preempted on one CPU: preemption was not per CPU` |
+| M15 (interrupts) | no CPU counts an interrupt | `PANIC: a CPU took no interrupt at all: its timer is not running` |
+| M16 | an application processor never takes a context | `FAIL only 1 of 4 CPUs ran a context`, `PANIC: only one CPU ran a context: the test proved nothing about smp` |
+| M17 (wall) | every CPU advances `TICKS` | `PANIC: the wall tick and CPU 0's timer disagree: a tick was lost or counted twice` |
+| M17 (timer) | an AP never starts its timer | `PANIC: a CPU's timer did not fire during the tick window` |
+
+Four breaks changed nothing, and each is recorded rather than turned into a pass:
+
+- **The pipe byte counts do not distinguish a missing lock.** Unlocking the ring
+  around `put`, with the leader already draining concurrently, still produced
+  `total 0x00c0 00c0 00c0 00c0 0300` and the `every writer's byte arrived` line.
+  The unprotected window is a sixteen-byte copy — a few dozen instructions — and
+  four vCPUs inside it at the same instant is something this test cannot force
+  under QEMU's TCG. A wider window (sixty-four-byte writes) did not change that.
+  The byte counts are therefore evidence that the pipe keeps its promise, not
+  that the lock is what keeps it; the lock's evidence is the take/contended
+  counters and the run that leaves a CPU with no context. Catching this class of
+  bug needs a writer whose critical section is long enough to overlap, which is a
+  test to write when there is a way to force the overlap.
+- **M6's fairness is not observed.** The test-and-set lock passes the whole
+  suite. The unfair variant did inflate `contended` to 380332 against 3731 takes,
+  because it counted every spin, but no assertion bounds that number; a lock that
+  is fair and one that is merely correct look the same to this run. Fairness is
+  chosen by reading the ticket queue, not proved by the boot.
+- **M13's console before the lock is not observed.** An AP that calls
+  `syscall::init()` and prints before taking the lock still produced well-formed
+  online lines: the boot CPU starts one AP and waits for it before starting the
+  next, so the ordering is the boot CPU's, not the lock's.
+- **M10's second SIPI is not observed.** Skipping it changed nothing; QEMU's first
+  SIPI always takes. The retry exists for hardware this test does not have.
+
+The TSS break is worth one more sentence: the crash came before the distinctness
+check, so the check itself was not what noticed. The IST break did reach its
+check, and the TSS and AP-stack checks stay for the case where sharing the
+structure does not immediately fault — a crash is still a failed boot, which is
+what M12 asks for.
 
 ## 6. Deliberate limitations
 

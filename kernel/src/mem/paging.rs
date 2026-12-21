@@ -244,6 +244,18 @@ fn enable_nx() {
     }
 }
 
+/// Enables the per-CPU paging features every CPU needs: `CR0.WP` so a ring-0
+/// write to a read-only user page faults (the copy-on-write check depends on it),
+/// and `EFER.NXE` so the no-execute bits in the tables are legal.
+///
+/// The boot CPU calls this from `init`; an application processor calls it from
+/// `ap_main`, because these are CPU state and the trampoline only sets what it
+/// must set before paging comes on.
+pub fn enable_cpu_features() {
+    enable_nx();
+    enable_write_protect();
+}
+
 fn enable_write_protect() {
     // SAFETY: toggling CR0.WP only changes permission enforcement.
     unsafe {
@@ -387,6 +399,41 @@ pub fn map_mmio(phys: u64, len: u64) -> u64 {
     flush_tlb();
 
     added
+}
+
+/// Temporarily identity-maps the 2 MiB page that contains `phys`.
+///
+/// An application processor starts in real mode below 1 MiB, and the last thing
+/// its trampoline does is turn paging on. The instruction after that one is still
+/// executing below 1 MiB, and this kernel maps nothing low, so without this the
+/// first fetch after `CR0.PG` faults. The map exists only while APs are being
+/// started and is removed by `unmap_low` once the last one is out of the
+/// trampoline (`specs/smp.md` M11).
+///
+/// Returns the 2 MiB base that was mapped, which `unmap_low` wants back.
+pub fn map_low(phys: u64) -> u64 {
+    let base = align_down(phys, HUGE_PAGE_SIZE);
+    let pml4 = (&raw mut PML4) as *mut PageTable;
+    // Executable on purpose: the trampoline is code, and the identity map is the
+    // only place it is mapped.
+    if map_huge(pml4, base, base, PRESENT | WRITABLE | HUGE).is_err() {
+        out_of_tables();
+    }
+    flush_tlb();
+    base
+}
+
+/// Removes the identity map `map_low` installed.
+pub fn unmap_low(base: u64) {
+    assert!(base & (HUGE_PAGE_SIZE - 1) == 0, "unmap_low wants a 2 MiB base");
+    let pml4 = (&raw mut PML4) as *mut PageTable;
+    // SAFETY: `map_low` created all three levels on the way to this entry.
+    unsafe {
+        let pdpt = table_at(*table_entry(pml4, 0));
+        let pd = table_at(*table_entry(pdpt, 0));
+        *table_entry(pd, ((base >> 21) & 0x1FF) as usize) = 0;
+    }
+    flush_tlb();
 }
 
 /// Maps one 2 MiB page at `virt` to the physical page `phys`.

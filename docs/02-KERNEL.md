@@ -111,7 +111,7 @@ userspace servers).
 | Paging | 4-level, higher-half split, HHDM direct map, KASLR, guard pages, stack canaries |
 | Interrupts | 8259 → APIC (IOAPIC + LAPIC), MSI/MSI-X, per-CPU IDT |
 | Timers | TSC calibrated against HPET, LAPIC timer, tickless idle |
-| SMP | ACPI MADT, AP trampoline, per-CPU data, spinlocks plus RCU-lite |
+| SMP | ACPI MADT, AP trampoline, per-CPU data, one ticket lock (done); fine-grained locks, RCU-lite (later) |
 | Syscalls | `SYSCALL`/`SYSRET`, per-personality tables, `swapgs`, strict pointer validation |
 
 #### 2.1.1 What the bring-up slice already does
@@ -926,9 +926,58 @@ rather than recorded as a pass:
 - A break that removed one report line left the other path printing the same
   words, so the marker still matched. Both paths now go through one reporter.
 
+#### 2.2.9 Four CPUs and one lock
+
+[`specs/smp.md`](../specs/smp.md) is the contract. Every slice before this one was
+allowed to assume `static mut` was safe and "the current process" was a single
+thing; this is the slice where those assumptions become a sentence with a lock
+around it.
+
+**Starting a CPU is an architectural conversation and nothing more.** The MADT's
+enabled processor entries are recorded by APIC ID in firmware order, so CPU `n`
+is the `n`th entry. The boot CPU copies a position-independent real-mode
+trampoline to a page below 1 MiB, sends `INIT`, waits 10 ms, sends `SIPI`, and
+sends a second `SIPI` only if the CPU has not said it arrived. A bounded wait
+turns a dead CPU into a message that names it instead of a hang. The trampoline
+enables protected mode, PAE and long mode with the kernel's own tables and jumps
+to `ap_main`. The temporary identity map it needs is removed once the last AP is
+past it, and the removal is *probed*: a read of the page must fault, and the run
+records the fault before it records the removal.
+
+**What is per CPU is chosen once.** A 120-byte block found through `%gs` holds the
+syscall stack, the user stack of the call in flight, the running context, the
+lock depth, the idle stack and the scheduler continuation. Each CPU builds its own
+GDT, TSS, three IST stacks and bring-up stack before it takes an interrupt; each
+starts its own APIC timer. Only CPU 0 advances the wall clock, because four 100 Hz
+timers summing into one counter would make a second last a quarter of one.
+
+**One ticket lock, taken at the door.** `syscall`, interrupts and exceptions take
+`KERNEL_LOCK` on entry and release it on exit, so ring 3 runs on every CPU and ring
+0 on one at a time. The lock must not survive a context switch: a blocked process
+is not in a critical section, so parking releases it and resuming takes it again.
+Ownership is the per-CPU depth, not an owner field — a take by the CPU that
+already holds it increments the depth, and only the last leave unlocks. That is
+what makes "take at entry, release at exit" safe to write as a plain pair of
+calls, including the paths that never return.
+
+**The test found the bug the rule existed for.** The scheduler loop now refuses to
+run a context that reached it holding the lock, and that invariant caught `exec`
+returning to ring 3 without releasing: one CPU would have carried the kernel lock
+into user mode with no kernel frame left to release it. `exec` now releases before
+`iretq`, and its return frame is per CPU because a second CPU may enter `exec`
+while the first is still popping its frame.
+
+The byte-count half of the lock test did not distinguish an unlocked pipe ring
+from a locked one — the unprotected window is a sixteen-byte copy, too narrow for
+this harness to overlap. [`specs/smp.md`](../specs/smp.md) §5.1 records that
+honestly, together with the four other breaks that changed nothing; what the run
+does prove is the per-CPU counters, the contended take, the missing owner check
+and the empty CPU that must take work.
+
 ### 2.3 Scheduler
 
-What ships in P1 is above: round-robin, one CPU, no priorities. What P2 adds:
+What ships in P1 is above: round-robin over one shared table, every CPU pulling
+from it, no priorities. What P2 adds:
 
 - One runqueue per CPU with work stealing.
 - Classes: `idle`, `normal` (EEVDF-lite), `realtime` (FIFO/RR, reserved for

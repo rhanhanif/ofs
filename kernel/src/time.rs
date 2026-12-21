@@ -1,10 +1,15 @@
 //! The tick counter.
 //!
-//! One source of time, incremented by the local APIC timer at 100 Hz. The counter
-//! is read by anything that needs to know how much time passed, so it has to be
-//! readable with interrupts enabled and it must not go backwards.
+//! One source of time, incremented by the boot CPU's local APIC timer at 100 Hz.
+//! Every CPU starts a timer at the same period so it can be preempted, but only
+//! CPU 0 advances the wall clock: summing four CPUs' 100 Hz interrupts would make
+//! a second last a quarter of one (`specs/smp.md` M17). Each CPU counts its own
+//! timer interrupts separately, for the test that shows all four timers run.
 //!
-//! Requirements: `specs/interrupts.md` R15, R17.
+//! The counter is read by anything that needs to know how much time passed, so it
+//! has to be readable with interrupts enabled and it must not go backwards.
+//!
+//! Requirements: `specs/interrupts.md` R15, R17, `specs/smp.md` M17.
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -18,11 +23,17 @@ pub const TICK_MICROS: u64 = 1_000_000 / TICK_HZ;
 
 static TICKS: AtomicU64 = AtomicU64::new(0);
 
-/// The interrupt handler. Kept to an atomic increment: it runs 100 times a
-/// second and touching the console from an interrupt would make the tick rate
-/// depend on how fast the framebuffer is.
+/// The interrupt handler. Runs on every CPU's timer, 100 times a second on each.
+///
+/// The per-CPU count says this CPU's timer fired. Only CPU 0 advances `TICKS`,
+/// so wall time stays 100 Hz however many CPUs are online; the atomic increment
+/// is kept because it is the one counter every tick reader shares and an
+/// interrupt handler must not need the kernel lock to update it.
 fn on_tick() {
-    TICKS.fetch_add(1, Ordering::Relaxed);
+    crate::cpu::percpu::count_timer_tick();
+    if crate::cpu::percpu::this() == 0 {
+        TICKS.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Installs the tick handler on the timer vector.
