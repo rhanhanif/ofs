@@ -16,7 +16,10 @@ use crate::drivers::virtio_blk;
 /// against these five methods, which is what makes a second device (AHCI, NVMe) a
 /// new implementation and not a new layer (`specs/block.md` B1).
 pub trait BlockDevice {
-    fn label(&self) -> &'static str;
+    /// What to call this device in an error line. A device is `vda`; a partition
+    /// held as a device is `vda0`, because an error that named the disk and not the
+    /// partition would send a reader to the wrong place on a disk with four of them.
+    fn label(&self) -> &str;
     fn capacity(&self) -> u64;
     fn lba_size(&self) -> u32;
     fn read(&mut self, sector: u64, count: u16, buffer: &mut [u8]) -> Result<(), ()>;
@@ -78,23 +81,115 @@ impl Partition {
         self.sectors() * lba_size as u64
     }
 
-    /// Reads a sector of the partition, translating to the device's numbering.
-    pub fn read(
-        &self,
-        device: &mut dyn BlockDevice,
-        sector: u64,
-        count: u16,
-        buffer: &mut [u8],
-    ) -> Result<(), ()> {
-        if sector + count as u64 > self.sectors() {
-            crate::console::print("[ofs-kernel] partition ");
-            crate::console::print_dec(self.index as u64);
-            crate::console::println(": a read past its last sector");
-            return Err(());
+}
+
+/// A partition held as a device: the offset arithmetic and the range check, and
+/// nothing else.
+///
+/// This is what a filesystem is handed. It reads sector 0 of `vda0` and knows
+/// nothing about the table, the offset, or the disk underneath — which is what makes
+/// a second filesystem, or the same filesystem on a whole disk with no table, the
+/// same code (`specs/block.md` B4).
+pub struct PartitionDevice<'a> {
+    device: &'a mut dyn BlockDevice,
+    partition: Partition,
+    /// `vda0`: the underlying device's name and this partition's index. Held as
+    /// bytes because `label` returns a slice borrowed from `self`.
+    label: [u8; 12],
+    label_len: usize,
+}
+
+impl<'a> PartitionDevice<'a> {
+    pub fn new(device: &'a mut dyn BlockDevice, partition: Partition) -> Self {
+        let mut label = [0u8; 12];
+        let base = b"vda";
+        label[..base.len()].copy_from_slice(base);
+        let mut label_len = base.len();
+
+        let mut digits = [0u8; 3];
+        let mut count = 0;
+        let mut value = partition.index;
+        loop {
+            digits[count] = b'0' + (value % 10) as u8;
+            count += 1;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
         }
-        device.read(self.first_lba + sector, count, buffer)
+        for digit in digits[..count].iter().rev() {
+            label[label_len] = *digit;
+            label_len += 1;
+        }
+
+        Self {
+            device,
+            partition,
+            label,
+            label_len,
+        }
     }
 
+    /// True when `count` sectors starting at `sector` are all inside the partition.
+    ///
+    /// `checked_add` because a caller's arithmetic can overflow, and a wrap would
+    /// turn a refusal into a read of the disk's first sector.
+    fn inside(&self, sector: u64, count: u16) -> bool {
+        match sector.checked_add(count as u64) {
+            Some(end) => end <= self.partition.sectors(),
+            None => false,
+        }
+    }
+
+    /// Says no, and says where. The numbers are the partition's own: a reader who
+    /// sees `past the partition's 16384 sectors` does not have to subtract an offset.
+    fn refuse(&self, what: &str, sector: u64, count: u16) {
+        crate::console::print("[ofs-kernel] ");
+        crate::console::print(self.label());
+        crate::console::print(": a ");
+        crate::console::print(what);
+        crate::console::print(" of ");
+        crate::console::print_dec(count as u64);
+        crate::console::print(" sector(s) at ");
+        crate::console::print_dec(sector);
+        crate::console::print(" is past the partition's ");
+        crate::console::print_dec(self.partition.sectors());
+        crate::console::println(" sectors");
+    }
+}
+
+impl BlockDevice for PartitionDevice<'_> {
+    fn label(&self) -> &str {
+        core::str::from_utf8(&self.label[..self.label_len]).unwrap_or("vda?")
+    }
+
+    fn capacity(&self) -> u64 {
+        self.partition.sectors()
+    }
+
+    fn lba_size(&self) -> u32 {
+        self.device.lba_size()
+    }
+
+    fn read(&mut self, sector: u64, count: u16, buffer: &mut [u8]) -> Result<(), ()> {
+        if !self.inside(sector, count) {
+            self.refuse("read", sector, count);
+            return Err(());
+        }
+        self.device.read(self.partition.first_lba + sector, count, buffer)
+    }
+
+    fn write(&mut self, sector: u64, count: u16, buffer: &[u8]) -> Result<(), ()> {
+        if !self.inside(sector, count) {
+            self.refuse("write", sector, count);
+            return Err(());
+        }
+        self.device.write(self.partition.first_lba + sector, count, buffer)
+    }
+
+    fn flush(&mut self) -> Result<(), ()> {
+        self.device.flush()
+    }
 }
 
 /// The boot's storage self test: find the device, read the table, and read the
@@ -172,15 +267,21 @@ pub fn self_test() {
     console::print_dec(partition.sectors());
     console::println(" sectors");
 
+    // From here on the disk is reached the way a filesystem reaches it: through a
+    // partition held as a device, which applies the offset and checks the range.
+    let mut held = PartitionDevice::new(device, partition);
+
     // The filesystem's magic, at offset 16 of its first block: the first sixteen
     // bytes are the checksum, so a reader that looked at byte zero would be looking
     // at a hash. A read that forgot the partition offset would find the MBR's
     // zeroes here instead (`specs/ofsfs.md` F1, `specs/block.md` B4).
-    if partition.read(device, 0, 1, &mut sector).is_err() {
+    if held.read(0, 1, &mut sector).is_err() {
         console::println("[ofs-kernel] blk: the ofsfs partition could not be read");
         return;
     }
-    console::print("[ofs-kernel] blk: partition block 0 reads ");
+    console::print("[ofs-kernel] blk: ");
+    console::print(held.label());
+    console::print(" block 0 reads ");
     for byte in &sector[16..20] {
         console::print_hex_byte(*byte);
     }
@@ -194,6 +295,31 @@ pub fn self_test() {
     // SAFETY: every byte kept above is printable ASCII, which is valid UTF-8.
     console::print(unsafe { core::str::from_utf8_unchecked(&magic) });
     console::println(")");
+
+    // The partition's own last sector, by the partition's numbering: the read that
+    // proves the extent is where the table said and not one sector short. The last
+    // sector of the image's partition is inside the file, so this succeeds; the
+    // next read is the one that must not.
+    let last = held.capacity() - 1;
+    if held.read(last, 1, &mut sector).is_err() {
+        console::println("[ofs-kernel] blk: the partition's last sector could not be read");
+        return;
+    }
+    console::print("[ofs-kernel] blk: ");
+    console::print(held.label());
+    console::print(" sector ");
+    console::print_dec(last);
+    console::println(" is its last, and reads");
+
+    // The refusal, asked for on purpose: a read that starts where the partition ends
+    // must be refused by the layer and not left to the disk, which would happily
+    // return the next partition's first sector (`specs/block.md` B4). A boot that
+    // never asks is a boot that never proves the check exists.
+    if held.read(held.capacity(), 1, &mut sector).is_ok() {
+        console::println("[ofs-kernel] blk: a read past the partition's end was allowed");
+        return;
+    }
+    console::println("[ofs-kernel] blk: the read past the partition's end was refused");
 
     // The write proof is left to `write_self_test`, which runs after the boot budget
     // has been measured: a flush is a synchronous call into the host's disk, and on

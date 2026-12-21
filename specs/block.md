@@ -215,8 +215,11 @@ commits, each with its own markers:
    gpt: vda has 128 entries of 128 bytes at lba 2, header at 1, 1 in use
    gpt: partition 0 [34..16417] 8 MiB type 6f66732d-6673-7631-0000-000000000001
    gpt: ofsfs on partition 0, 16384 sectors
-   blk: partition block 0 reads 4f465346 (OFSF)
-   blk: sector 32 written, flushed and read back, 11 request(s)
+   blk: vda0 block 0 reads 4f465346 (OFSF)
+   blk: vda0 sector 16383 is its last, and reads
+   vda0: a read of 1 sector(s) at 16384 is past the partition's 16384 sectors
+   blk: the read past the partition's end was refused
+   blk: sector 32 written, flushed and read back, 7 request(s)
    storage self test passed
    ```
 
@@ -254,10 +257,19 @@ commits, each with its own markers:
      request and loops; a refusal there would have made every table on every disk
      unreadable while every unit test of the arithmetic passed.
 
-2. **The filesystem's view.** A partition as a block device — landed with commit 1,
-   because the self test reads through `Partition` and not through the driver. What
-   is still missing is a partition device the filesystem can hold: the trait is
-   there, the offset arithmetic is there, and nothing yet mounts through it.
+2. **The filesystem's view.** Done. A partition is now a device: `PartitionDevice`
+   holds the underlying device, the partition and the offset, implements the same
+   five methods, and applies the range check in the partition's own numbering. The
+   label it answers to is `vda0` and not `vda`, because an error line that named the
+   disk and not the partition would send a reader to the wrong place on a disk with
+   four of them — and a filesystem will only ever be handed the partition.
+
+   The self test reaches the disk only through it, which is the point: the magic, the
+   partition's last sector and the refusal of a read one sector past the end are all
+   the layer's answers, not the driver's. The refusal is asked for on purpose: the
+   sector past the end of this partition is the first sector of the gap before the
+   next one, and the disk would return it without complaint, so a boot that never
+   asked would never know the check was there.
 3. **The first mount.** `ofsfs.md` F13: read the superblock from that partition, two
    copies, checksums, and name the generation. No tree walk yet.
 
@@ -278,7 +290,9 @@ built, booted, reverted; what the run said is quoted.
 | the header's CRC not checked | the damaged primary is accepted: `gpt: primary header, crc ok`, and the refusal the test wants never appears |
 | the protective MBR not checked | an ordinary 0x83 MBR is accepted and the header behind it read: `gpt: primary header, crc ok`, then the partition |
 | P4's range check turned into a clamp | `gpt: partition 0 [34..32767] 15 MiB` — a partition invented out of an entry that named sectors past the end of the disk |
-| the partition offset dropped | `blk: partition block 0 reads 00000000 (....)`: the read lands on the MBR instead of the filesystem, which is the mistake B4 exists to prevent |
+| the partition offset dropped | `blk: vda0 block 0 reads 00000000 (....)`: the read lands on the MBR instead of the filesystem, which is the mistake B4 exists to prevent. (The line said `partition block 0` when this break was run, because the partition was not yet a device with a name; the break is the same one.) |
+| the partition's range check removed from reads | `blk: a read past the partition's end was allowed`: the disk hands over the next sector and says nothing, which is why the check belongs to the layer and not to the medium |
+| the table's inclusive last LBA read as exclusive (`last - first` for `last - first + 1`) | `gpt: ofsfs on partition 0, 16383 sectors`, `blk: vda0 sector 16382 is its last`, and the refusal moves one sector in: an off-by-one the log names in three places |
 | `flush`'s header descriptor without `NEXT` | `blk: the device did not answer a flush within a second`, then `blk: the scratch write failed`: the chain was one descriptor long and the status byte was never sent. (The first version of the message said `at sector 0`, because a flush has no sector and the field it printed was zero — a line that named the wrong thing was worth fixing.) |
 | a request larger than the data frame refused instead of split | `blk: a request of 16384 bytes is not one this driver makes`, then `the entry array could not be read` — every table on every disk, unreadable |
 

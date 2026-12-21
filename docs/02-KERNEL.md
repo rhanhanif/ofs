@@ -1282,6 +1282,15 @@ the backup at the last LBA, checked the same way, and the log says which one was
 used. An entry that runs past the device is reported and skipped, never clamped: a
 clamp turns a wrong table into a partition that looks plausible.
 
+**A partition is a device.** `PartitionDevice` holds the underlying device, the
+partition and the offset, implements the same five methods, and range-checks in the
+partition's own numbering. It names itself `vda0`, not `vda`: an error that named the
+disk and not the partition sends a reader to the wrong place on a disk with four of
+them. The self test reaches the disk only through it — the magic, the partition's own
+last sector, and a read one sector past the end that must be refused. That last one is
+asked for on purpose, because the sector past this partition's end is the gap before
+the next and the disk would hand it over without a word.
+
 **What a damaged disk proves.** `scripts/test-storage.sh` boots seven of them, one
 per refusal — bad header CRC, bad array CRC, missing signature, no primary header at
 all, an ordinary MBR, an entry past the end — and asserts both halves each time: the

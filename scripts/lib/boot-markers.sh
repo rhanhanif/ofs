@@ -1164,8 +1164,28 @@ check_kernel() {
     check_marker "$log" "[ofs-kernel] gpt: partition 0 [34..16417] 8 MiB type 6f66732d-6673-7631-0000-000000000001" || fail=1
     check_marker "$log" "[ofs-kernel] gpt: ofsfs on partition 0, 16384 sectors" || fail=1
     # B4: the offset is real. A read that forgot it would return the MBR's zeroes,
-    # so four bytes of the filesystem's magic are the proof that it did not.
-    check_marker "$log" "[ofs-kernel] blk: partition block 0 reads 4f465346 (OFSF)" || fail=1
+    # so four bytes of the filesystem's magic are the proof that it did not. The name
+    # is the partition's own -- `vda0`, not `vda` -- because that is the device the
+    # filesystem will be handed.
+    check_marker "$log" "[ofs-kernel] blk: vda0 block 0 reads 4f465346 (OFSF)" || fail=1
+    # B4 again, from the other end: the last sector of the partition is addressable
+    # in the partition's numbering, so the extent is the one the table named.
+    last_line=$(grep -oE '^\[ofs-kernel\] blk: vda0 sector [0-9]+ is its last, and reads$' "$log" | head -1)
+    if [[ "$last_line" =~ vda0\ sector\ ([0-9]+)\ is\ its\ last ]]; then
+        if [[ "${BASH_REMATCH[1]}" -eq 16383 ]]; then
+            echo "  ok   blk: vda0 sector ${BASH_REMATCH[1]} is its last, and reads"
+        else
+            echo "  FAIL blk: the partition's last sector is ${BASH_REMATCH[1]}, expected 16383"
+            fail=1
+        fi
+    else
+        echo "  FAIL no partition last-sector marker"
+        fail=1
+    fi
+    # And the refusal: a read that starts where the partition ends must be the
+    # layer's answer, not the next partition's first sector. Asked for on purpose.
+    check_marker "$log" "[ofs-kernel] vda0: a read of 1 sector(s) at 16384 is past the partition's 16384 sectors" || fail=1
+    check_marker "$log" "[ofs-kernel] blk: the read past the partition's end was refused" || fail=1
     check_marker "$log" "[ofs-kernel] storage self test passed" || fail=1
     # B5: a write is not a commit and a flush is, so the write path is exercised in
     # both steps and the bytes are read back instead of trusted. It runs after the

@@ -95,7 +95,7 @@ Each of those four is now a number rather than a claim (`specs/resilience.md` §
 
 | Clause | Evidence |
 |---|---|
-| the `fork`/`exec`/`wait`/`pipe` suite | 262 boot assertions on UEFI, 270 on BIOS, 521 from the hybrid ISO, plus seven damaged disks refused by name in `scripts/test-storage.sh` |
+| the `fork`/`exec`/`wait`/`pipe` suite | 265 boot assertions on UEFI, 273 on BIOS, 527 from the hybrid ISO, plus seven damaged disks refused by name in `scripts/test-storage.sh` |
 | the shell | `ls`, `cat`, `echo`, `ps`, `help`, `exit`, and a session that echoes and exits cleanly |
 | one hour without a crash | `168 726 iterations, no failure` in 3 600 s, plus `69 754` in 1500 s and `70 680` on the committed pre-tickless tree; `frames 126475 -> 126475`, `heap 4/2096016 -> 4/2096016`, `slots 0/0`, `zombies 0/0` |
 | boot under 2 seconds | 1 930 208–1 949 992 µs under KVM over the six runs of the storage slice, and 1 590 164–1 955 589 over the P1 slice, host load printed with every number; TCG reports and does not assert. The range includes the idle test's deliberate sleep — 140 ms of a machine with nothing to run, which is the measurement the tickless slice makes — so the headroom is 2.5 %; if it ever fails, the idle window is what to shorten and `specs/tickless.md` §5 says which assertions depend on its length. One run this slice came out at 2 063 705 µs while the host load was 1.50 and three other QEMU suites were around it: that is contention and it was written down rather than averaged away. The disk is not in this number yet, and `specs/block.md` §7 names that debt |
