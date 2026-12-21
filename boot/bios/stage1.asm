@@ -8,7 +8,7 @@
 ;
 ; Disk layout assumed by both stages (see scripts/build-image.sh):
 ;
-;   LBA 0                     this MBR, with a FAT32 partition entry at LBA 2048
+;   LBA 0                     this MBR, with a FAT32 partition entry at LBA 4096
 ;   LBA 1                     unused (room for the partition table / future use)
 ;   LBA 2 .. 2+N-1            stage 2, contiguous, N sectors (max 32)
 ;   LBA 34 ..                 kernel ELF, contiguous (see stage2.asm)
@@ -174,14 +174,15 @@ msg_bad_magic:  db "[ofs-bios] FATAL: stage 2 magic mismatch", 13, 10, 0
 
 times 446 - ($ - $$) db 0
 
-; Partition 1: FAT32 LBA, active, starts at LBA 2048. Type 0x0C is understood by
-; every firmware and by every tool that writes USB sticks.
+; Partition 1: FAT32 LBA, active, starts at LBA 4096. Type 0x0C is understood by
+; every firmware and by every tool that writes USB sticks. The start is 2 MiB in,
+; which leaves the contiguous kernel area before it room to grow.
 partition_table:
     db 0x80                     ; bootable
     db 0x00, 0x02, 0x00         ; start CHS (placeholder, LBA is authoritative)
     db 0x0C                     ; type: FAT32 LBA
     db 0xFE, 0xFF, 0xFF         ; end CHS (placeholder)
-    dd 2048                     ; start LBA
+    dd 4096                     ; start LBA
     dd 0                        ; sector count, patched by the image builder
 
 times 510 - ($ - $$) db 0

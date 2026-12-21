@@ -32,8 +32,8 @@ in P1.
 ```
 LBA 0                 MBR, 446 bytes of code plus the partition table
 LBA 2 .. 33           stage 2, contiguous, 16 KiB reserved
-LBA 34 .. 2047        kernel ELF, contiguous
-LBA 2048 ..           partition 1 (unused by the boot path)
+LBA 34 .. 4095        kernel ELF, contiguous (2 MiB max)
+LBA 4096 ..           partition 1 (unused by the boot path)
 ```
 
 1. **Stage 1** (`stage1.asm`): sets up segments and a stack, initialises COM1 so

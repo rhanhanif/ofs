@@ -34,7 +34,7 @@
 ;
 ; Disk layout: stage 2 occupies LBA 2..33, the kernel starts at LBA 34 and is
 ; contiguous. The kernel must fit in the reserved area before the partition at
-; LBA 2048; scripts/build-image.sh enforces that and fails loudly.
+; LBA 4096; scripts/build-bios-image.sh enforces that and fails loudly.
 ; ---------------------------------------------------------------------------
 
 BITS 16

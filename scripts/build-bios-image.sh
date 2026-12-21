@@ -5,8 +5,8 @@
 #   LBA 0             stage 1 (MBR + partition table)
 #   LBA 1             unused
 #   LBA 2 .. 33       stage 2 (16 KiB maximum)
-#   LBA 34 .. 2047    kernel ELF, contiguous
-#   LBA 2048 .. end   partition 1 (unused for now; the ESP lives here in the ISO)
+#   LBA 34 .. 4095    kernel ELF, contiguous (2 MiB max)
+#   LBA 4096 .. end   partition 1 (unused for now; the ESP lives here in the ISO)
 #
 # The layout is deliberately filesystem-free: the BIOS path needs no FAT driver,
 # and the kernel is addressed by LBA. Anything larger than the reserved area is
@@ -22,7 +22,7 @@ KERNEL="${KERNEL:-$ROOT/kernel/target/x86_64-unknown-none/release/ofs-kernel}"
 STAGE2_LBA=2
 STAGE2_SECTORS=32
 KERNEL_LBA=34
-PART_LBA=2048
+PART_LBA=4096
 IMAGE_SECTORS=16384                    # 8 MiB
 
 command -v nasm >/dev/null || { echo "missing nasm"; exit 1; }
