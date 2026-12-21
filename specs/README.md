@@ -36,6 +36,8 @@ document changes first.
 | [`smp.md`](smp.md) | Four CPUs, per-CPU state, one kernel lock, AP bring-up | draft |
 | [`vma.md`](vma.md) | A process's user memory as regions; `mmap`/`munmap`; faults over regions | draft |
 | [`tickless.md`](tickless.md) | A TSC-backed clock and a one-shot, deadline-driven timer; idle without a tick | normative for P1 |
+| [`block.md`](block.md) | Block devices, virtio-blk over modern PCI, the GPT partition table | draft |
+| [`ofsfs.md`](ofsfs.md) | OFSFS v1 on-disk format: superblock, checksummed COW B-trees, snapshots, free space | draft |
 | [`higher-half.md`](higher-half.md) | Kernel at `0xFFFF_FFFF_8000_0000`, no identity map | draft |
 | [`syscall-ofs.md`](syscall-ofs.md) | Native syscall numbering and conventions | draft |
 | [`linux-abi.md`](linux-abi.md) | Linux syscall coverage, personality rules, vDSO | draft |
