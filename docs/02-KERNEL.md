@@ -1303,24 +1303,67 @@ vectors, and the 64 KiB superblock is the length no vector file contains — tha
 is checked by the two implementations agreeing, which is the only thing that can
 check it.
 
-**What a damaged disk proves.** `scripts/test-storage.sh` boots nine of them, one
+**The mount.** `ofsfs::mount` is the first code in this kernel allowed to believe a
+block, and it earns that in a fixed order: the checksum, the magic, the version, the
+block size, then `block_count` against the device (`specs/ofsfs.md` F1). Then the
+copy rule: both copies are read, always, and the higher generation that verifies
+wins (F2). Then the feature word: a filesystem that uses a bit this kernel does not
+implement is refused rather than read (F3). Nothing is written, so a disk the
+firmware or another kernel has touched can be mounted safely (F4).
+
+Two properties of that order are worth the prose. First, a copy that fails its
+checksum is never asked for its generation, because a generation read out of an
+unverified block is a number a damaged sector chose. Second, the order decides the
+*diagnosis*: a magic byte damaged without the checksum being recomputed is a bad
+sector and the log says `its checksum does not match`; a block whose checksum is
+recomputed over a wrong magic is a foreign filesystem and the log says `not a
+superblock`. Swap the two checks and one damaged byte gets reported as the other
+thing — which the break table records, because it was done.
+
+**What a damaged disk proves.** `scripts/test-storage.sh` boots fifteen of them, one
 per refusal — bad header CRC, bad array CRC, missing signature, no primary header at
-all, an ordinary MBR, an entry past the end, a superblock whose generation changed
-after its checksum was taken, and a superblock whose checksum was recomputed over a
-block that is not one — and asserts both halves each time: the
-line that names the problem, and that the boot went on to finish. This is where the
+all, an ordinary MBR, an entry past the end, a damaged superblock copy, both copies
+damaged, a wrong magic with a valid checksum, a wrong magic with a stale one, a
+version 2, a 4096-byte block size, a block count that is not the device's, and an
+unknown feature bit — and asserts both halves each time: the
+line that names the problem, and that the boot went on to finish. One case is not a
+refusal at all: the secondary copy is newer and the mount must *use* it, which is F2
+from the side where doing nothing looks like working. This is where the
 slice found that **EDK2 repairs a corrupt primary GPT before the kernel runs**, so an
 earlier version of that test was reading a disk the firmware had already fixed. The
 refusal test boots SeaBIOS, which does not touch the disk; the coverage of the damaged
 cases is a property of the firmware and had to be discovered, not designed.
 
-**The disk test sits behind the boot budget line, and that is a statement about what
-the number is for.** Every request here waits on the host's disk — the table read is
-a seek, the scratch write's flush is another — and inside a two-second budget that
-wait pushed the boot over the clause three runs in a row (1.96, 1.97, 2.03 s). The
-number stays P1's, measured where it was earned. The debt is named rather than
-hidden: when the first mount lands, a product boot really does read its root
-filesystem, and that read belongs inside the number.
+**The read sits inside the boot budget and the write does not, and the difference is
+what the number is for.** Through the first two commits every storage line came after
+the budget marker: a flush is 462 758 µs of the guest waiting on the host's medium,
+against 27 510 µs for the whole read path, and inside two seconds that wait pushed the boot over the clause three
+runs running. With the mount, the boundary moved, because a product boot really does
+read its root filesystem before it is finished — the hash's vectors, the table, both
+superblock copies and the mount now run in step 7c, before the marker, and only the
+scratch write stayed behind it. A boot reads its disk; it does not write a scratch
+sector to prove a driver works.
+
+That cost 27 ms — the table, both superblock copies and the mount, at half a
+millisecond per request — and it arrived when the boot had three milliseconds of room
+under the clause. The obvious fixes were both wrong: taking the read back out of the
+budget would have meant the number never measured the thing a product boot does, and
+shortening a self test to make room would have bought margin with coverage.
+
+So the boot was measured step by step, and one of the lines in it was not a test but
+a bug. The masked-clock test needs a wait no interrupt can end, so it spins instead
+of halting; the spin was an iteration count (`millis * 2_000_000` turns), which is a
+statement about the CPU and not about time. It **took 279 ms to wait the thirty it
+was asked for** under KVM, and 11.19 s under TCG. The test asked whether the clock
+had moved — it had — and nothing asked whether the wait had lasted what it claimed.
+Waiting on the same clock the budget is measured with, and asserting the wait
+(30 000–45 000 µs), took 468 ms out of the boot and put in a number where a claim had
+been (`specs/tickless.md` §3.7.1, T21).
+
+The boot now measures 1 773 957–1 865 274 µs over six runs at host load 0.84–1.10,
+with the mount inside it and at least 135 ms of room. The margin is still printed as
+a range with the load beside it on every run: the argument for measuring it was never
+that the number should be close.
 
 **A machine with no disk still boots**, which is what a live image needs: the self
 test prints `storage: no virtio-blk device` and the boot proceeds. The stress run is

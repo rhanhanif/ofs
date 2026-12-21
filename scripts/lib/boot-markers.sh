@@ -174,6 +174,18 @@ check_kernel() {
         echo "  FAIL no masked-clock line"
         fail=1
     fi
+    # T16's other half, and the line that found a bug rather than confirmed one: the
+    # busy wait measures itself. The value is asserted in the kernel, where it can
+    # panic; here the assertion is that the measurement exists at all and the number
+    # is put in the log, because a marker that re-checked a bound the kernel already
+    # panics on would be a check that can never differ.
+    spin=$(grep -oE 'timer: thirty milliseconds of spinning took [0-9]+ us' "$log" | head -1)
+    if [[ -n "$spin" ]]; then
+        echo "  ok   the busy wait measured itself: ${spin#timer: }"
+    else
+        echo "  FAIL the busy wait did not say how long it took"
+        fail=1
+    fi
     check_marker "$log" "[ofs-kernel] timer self test passed" || fail=1
 
     # --- the IO APIC, and a key from the controller into a buffer ----------
@@ -1191,12 +1203,18 @@ check_kernel() {
     # parent node, which is where a tree mistake shows up first.
     check_marker "$log" "[ofs-kernel] blake3: 1025 bytes -> d00278ae47eb27b34faecf67b4fe263f" || fail=1
     check_marker "$log" "[ofs-kernel] blake3 self test passed" || fail=1
-    # F1/F5: the superblock's checksum, computed over the block with its own field
-    # zeroed, and the generation it carries. The image was written by the host's
-    # separate implementation, so this is two implementations agreeing on a length no
-    # published vector covers (`specs/ofsfs.md` §6.1).
-    check_marker "$log" "[ofs-kernel] ofsfs: superblock checksum ok, generation 1" || fail=1
-    check_marker "$log" "[ofs-kernel] ofsfs: magic 4f465346530d0a00 (OFSFS), and the checksum covers it" || fail=1
+    # F1/F2: both copies verify, and the primary is used because the generations are
+    # equal — which also proves the secondary was read, since a mount that stopped at
+    # the first good copy could not name the other one's generation at all.
+    check_marker "$log" "[ofs-kernel] ofsfs: primary superblock verifies, generation 1" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: secondary superblock verifies, generation 1" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: using the primary, generation 1 (the secondary says 1)" || fail=1
+    # F1: `block_count` is the device's own size, and the mount line names both the
+    # block size and the count so that a mount of half a filesystem is visible.
+    check_marker "$log" "[ofs-kernel] ofsfs: mounted read-only, 64 KiB blocks, 128 blocks, uuid 0f535953-0001-4000-8000-0f5359530001" || fail=1
+    # §5: the fields a mount kept but cannot yet use. All four roots are zero because
+    # no tree exists, which is what "an empty tree" means in the format.
+    check_marker "$log" "[ofs-kernel] ofsfs: a superblock from the primary, generation 1, oldest live 1, no trees yet: roots 0 0 0 0" || fail=1
     check_marker "$log" "[ofs-kernel] storage self test passed" || fail=1
     # B5: a write is not a commit and a flush is, so the write path is exercised in
     # both steps and the bytes are read back instead of trusted. It runs after the

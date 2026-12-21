@@ -3,9 +3,12 @@
 **Version:** 0.1 · **Status:** draft · **Applies to:** `ofs-kernel` (`fs::ofsfs`),
 `ofs-snap`, `ofs-store`, `scripts/mkdisk.py`
 
-**Implementation state:** none yet. This document is the contract; §9 lists the
-partitions of it that arrive in separate commits, each with the markers it has to
-produce, and §10 what no test in this slice can prove.
+**Implementation state:** commit 1 of §9 landed — a mount that reads both
+superblocks, runs F1's five checks in order, applies F2's generation rule, refuses
+F3's unknown feature bits, and writes nothing (F4). Commit 2 (the tree walk) is next;
+until it lands the mount prints four zero roots and stops, and nothing below the
+superblock has been read by this kernel. §10 lists what no test in this slice can
+prove.
 
 ## 1. Scope
 
@@ -113,6 +116,48 @@ F3. A mount MUST refuse a filesystem that sets a feature bit this kernel does no
 
 F4. A mount MUST be possible with the medium write-disabled (F16) and MUST NOT write
     anything, including a "last mounted" stamp, on a read-only mount.
+
+### 5.1 What a mount says, and in which order
+
+The order is the contract (F1), and the lines are how a boot proves the order was
+followed. A copy is named `primary` (block 0) or `secondary` (block 1); nothing in
+this document calls them "good" or "bad", because which one that is only becomes
+known after the checks run.
+
+For each copy, in order primary then secondary, one of:
+
+```
+ofsfs: primary superblock verifies, generation 7
+ofsfs: primary superblock: its checksum does not match, so it carries no field worth reading
+ofsfs: primary superblock: its magic is 4f46534653460d00, not a superblock
+ofsfs: primary superblock: version 2, and this kernel reads version 1
+ofsfs: primary superblock: blocks of 4096 bytes, and this kernel reads 65536
+ofsfs: primary superblock: it claims 512 blocks, and the device holds 256
+ofsfs: primary superblock: it uses feature bit 1, which this kernel does not implement
+```
+
+Then exactly one of:
+
+```
+ofsfs: using the primary, generation 7 (the secondary says 6)
+ofsfs: using the secondary, generation 6 (the primary does not verify)
+ofsfs: neither copy verifies, so there is nothing to mount
+```
+
+and, when a copy was used:
+
+```
+ofsfs: mounted read-only, 64 KiB blocks, 256 blocks, uuid 0f535953-0001-4000-8000-0f5359530001
+```
+
+Two rules the lines exist to keep visible:
+
+- A copy that fails any check contributes no field to the mount. In particular a
+  copy whose checksum fails is not asked for its generation, because a generation
+  read out of an unverified block is a number a damaged sector chose.
+- `version`, `blocks of` and `feature bit` are refusals of the *filesystem*, not of
+  the copy, and they are still reported per copy: a mount that said only "refused"
+  would leave a reader unable to tell a wrong kernel from a damaged disk.
 
 ## 6. Every block carries its own answer
 
@@ -268,12 +313,22 @@ F16. A mount MUST be read-only when the device is read-only or when the caller s
 The format above arrives in four commits, each with the markers its part of the
 contract needs:
 
-1. **Mount and identify.** Read both superblocks, verify checksums and the fields,
-   refuse the cases F1–F3 name, and print generation, block count, UUID and the
-   oldest live generation. Nothing is walked. The test image is written by
-   `scripts/mkdisk.py`, which is the only implementation of this format until the
-   kernel's own writer exists, and its output is checked against this document by
-   reading it twice: once from the host, once from the kernel.
+1. **Mount and identify.** Landed. Read both superblocks, verify checksums and the
+   fields, refuse the cases F1–F3 name, and print generation, block count, UUID and
+   the oldest live generation. Nothing is walked, and nothing is written. The test
+   image is written by `scripts/mkdisk.py`, which is the only implementation of this
+   format until the kernel's own writer exists, and its output is checked against
+   this document by reading it twice: once from the host, once from the kernel —
+   including the checksum, which both sides compute from the same published BLAKE3
+   definition and neither from the other's code (§6.1).
+
+   The refusals are exercised by fifteen images booted under SeaBIOS, one per case,
+   each asserted twice: the line that names the problem, and that the boot went on to
+   finish. F1's *order* needed two of them rather than an argument: a magic byte
+   damaged without its checksum being recomputed is a bad sector and says so, and the
+   same byte with a recomputed checksum is a foreign filesystem and says that instead.
+   One case is not a refusal: a secondary copy at a higher generation must be the one
+   used, which is F2 from the side where doing nothing looks like working.
 2. **Walk.** Descend the four trees from the superblock, verify every node's
    checksum and generation, count nodes and items per type, and print the count. A
    deliberately corrupted copy of the block at a known level MUST fail the walk with

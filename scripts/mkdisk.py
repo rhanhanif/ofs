@@ -242,32 +242,45 @@ def header(my_lba: int, alternate: int, first_usable: int, last_usable: int,
     return bytes(sector)
 
 
-def superblock(partition_sectors: int, generation: int) -> bytes:
+def superblock(partition_sectors: int, generation: int, *, version: int = 1,
+               block_size: int = BLOCK, block_count: int | None = None,
+               features: int = 0) -> bytes:
     """A 64 KiB block: the superblock of `specs/ofsfs.md` §5.
 
     The checksum covers the whole block with its own field zeroed, exactly as the
-    kernel will compute it before comparing (`specs/ofsfs.md` §6.1, F5).
+    kernel computes it before comparing (`specs/ofsfs.md` §6.1). The keyword arguments
+    exist so that a damaged image can name a refusal by its own field — a version 2, a
+    4096-byte block, a block count that is not the device's — with a checksum that
+    still verifies. Otherwise the kernel would refuse the checksum and never reach the
+    check the case was written for.
     """
     block = bytearray(BLOCK)
     # 0..16 stays zero while the digest is taken, and is filled in at the end.
     block[16:24] = b"OFSFS\r\n\x00"
-    block[24:28] = struct.pack("<I", 1)
-    block[28:32] = struct.pack("<I", BLOCK)
-    block[32:40] = struct.pack("<Q", partition_sectors * SECTOR // BLOCK)
+    block[24:28] = struct.pack("<I", version)
+    block[28:32] = struct.pack("<I", block_size)
+    if block_count is None:
+        block_count = partition_sectors * SECTOR // BLOCK
+    block[32:40] = struct.pack("<Q", block_count)
     block[40:48] = struct.pack("<Q", generation)
     # No trees yet: every root is 0, which the format defines as an empty tree.
     for offset in (48, 56, 64, 72):
         block[offset:offset + 8] = struct.pack("<Q", 0)
     block[80:96] = OFSFS_UUID.bytes_le
-    block[96:104] = struct.pack("<Q", 0)
+    block[96:104] = struct.pack("<Q", features)
     block[104:112] = struct.pack("<Q", generation)
     block[0:16] = blake3(bytes(block))[:16]
     return bytes(block)
 
 
 DAMAGE = ("none", "header-crc", "entries-crc", "signature", "no-protective-mbr",
-          "no-primary-header", "entry-past-end", "superblock-checksum",
-          "superblock-magic")
+          "no-primary-header", "entry-past-end",
+          # The superblock: one copy damaged, both copies damaged, and one field that
+          # the mount must refuse by name with its checksum intact.
+          "superblock-primary-checksum", "superblock-both-checksums",
+          "superblock-version", "superblock-block-size",
+          "superblock-block-count", "superblock-features", "superblock-magic",
+          "superblock-magic-stale")
 
 
 def damage(image: bytearray, what: str, disk_sectors: int, first: int) -> None:
@@ -275,8 +288,14 @@ def damage(image: bytearray, what: str, disk_sectors: int, first: int) -> None:
 
     Each of these is a case `specs/block.md` P1/P2/P4 name as "must be refused", and
     a refusal no test has ever triggered is a branch whose behaviour is unknown.
+
+    The superblock's cases are not here: they are built by `write_superblocks` below,
+    because a damaged superblock needs a *valid checksum* over the damaged field and
+    poking bytes after the fact would break the checksum instead.
     """
-    if what == "none":
+    if what == "none" or what.startswith("superblock-"):
+        # The filesystem's cases are already in the image by the time this is called:
+        # `write_superblocks` builds them with a valid checksum over the damaged field.
         return
     last_lba = disk_sectors - 1
     if what == "header-crc":
@@ -302,25 +321,6 @@ def damage(image: bytearray, what: str, disk_sectors: int, first: int) -> None:
         # F2/P2 exists for, and the one that must *succeed* by falling back.
         image[SECTOR:2 * SECTOR] = bytes(SECTOR)
         return
-    if what == "superblock-checksum":
-        # The generation changed after the checksum was taken: the block is internally
-        # consistent and unsigned, which is the case F5 exists for. The kernel must say
-        # so and must not use one byte of it.
-        at = first * SECTOR + 40
-        image[at] ^= 0xFF
-        return
-    if what == "superblock-magic":
-        # A checksum that verifies over a block that is not a superblock. F1 puts the
-        # checksum first, so this case proves the magic is checked *after* the hash and
-        # not instead of it.
-        at = first * SECTOR + 16
-        image[at] ^= 0xFF
-        # The magic changed, so the checksum no longer matches unless it is recomputed.
-        block = bytearray(image[first * SECTOR:first * SECTOR + BLOCK])
-        block[0:16] = bytes(16)
-        block[0:16] = blake3(bytes(block))[:16]
-        image[first * SECTOR:first * SECTOR + BLOCK] = block
-        return
     if what == "entry-past-end":
         # The one used entry claims to run past the last sector. The kernel must skip
         # it and say so, not clamp it into a partition that is not there.
@@ -338,6 +338,69 @@ def damage(image: bytearray, what: str, disk_sectors: int, first: int) -> None:
     raise SystemExit(f"mkdisk: unknown damage {what}")
 
 
+def write_superblocks(image: bytearray, partition_sectors: int, first: int, *,
+                      generation: int, secondary_generation: int, damage: str) -> None:
+    """Writes both copies of the superblock (`specs/ofsfs.md` §4: blocks 0 and 1).
+
+    Both, always — a filesystem with one copy is a filesystem F2 cannot be tested on.
+    The generations differ only when a case asks them to, and then the point is F2:
+    the newer copy wins even when it is the secondary.
+
+    A damaged case changes one field and recomputes the checksum, so that the refusal
+    the case is named for is the one the kernel reaches. A case that left the checksum
+    stale would be a checksum case wearing another case's name — which is how one of
+    these was briefly written.
+    """
+    copies = [
+        (0, generation, {}),
+        (BLOCK // SECTOR, secondary_generation, {}),
+    ]
+    field = None
+    if damage == "superblock-primary-checksum":
+        # The primary corrupted *after* its checksum was taken: the block is internally
+        # consistent and unsignable, which is the case a checksum exists for.
+        copies[0] = (copies[0][0], copies[0][1], {"after": "age"})
+    elif damage == "superblock-both-checksums":
+        copies[0] = (copies[0][0], copies[0][1], {"after": "age"})
+        copies[1] = (copies[1][0], copies[1][1], {"after": "age"})
+    elif damage == "superblock-version":
+        field = {"version": 2}
+    elif damage == "superblock-block-size":
+        field = {"block_size": 4096}
+    elif damage == "superblock-block-count":
+        # One block more than the device holds, which is the narrowest possible lie.
+        field = {"block_count": partition_sectors * SECTOR // BLOCK + 1}
+    elif damage == "superblock-features":
+        # Bit 1: dedup, a feature this kernel does not implement and whose absence
+        # would make its trees unreadable rather than merely slow.
+        field = {"features": 2}
+
+    for block_index, copy_generation, extra in copies:
+        kwargs = {"generation": copy_generation}
+        if field:
+            kwargs.update(field)
+        block = bytearray(superblock(partition_sectors, **kwargs))
+        if damage == "superblock-magic-stale":
+            # A magic byte damaged without the checksum being recomputed: a corrupt
+            # sector, not a foreign filesystem. F1 puts the checksum first precisely so
+            # that this is reported as damage and the other case, `superblock-magic`,
+            # is reported as a block that is not a superblock. Two cases, two messages,
+            # and the order is what makes the difference.
+            block[16] ^= 0xFF
+        if damage == "superblock-magic":
+            # A checksum that verifies over a block that is not a superblock. The
+            # magic changes and the checksum is recomputed, so F1's *order* is what
+            # this case tests: the hash passes and the magic is what refuses it.
+            block[16] ^= 0xFF
+            block[0:16] = bytes(16)
+            block[0:16] = blake3(bytes(block))[:16]
+        if extra.get("after") == "age":
+            # The generation changed after the checksum was taken.
+            block[40] ^= 0xFF
+        at = first * SECTOR + block_index * SECTOR
+        image[at:at + BLOCK] = block
+
+
 def main() -> int:
     blake3_self_test()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -346,6 +409,10 @@ def main() -> int:
     parser.add_argument("--partition-mib", type=int, default=8)
     parser.add_argument("--damage", choices=DAMAGE, default="none",
                         help="write the image with one thing deliberately wrong")
+    parser.add_argument("--generation", type=int, default=1,
+                        help="the primary superblock's generation")
+    parser.add_argument("--secondary-generation", type=int, default=None,
+                        help="the secondary's, defaulting to the primary's")
     arguments = parser.parse_args()
 
     disk_sectors = arguments.mib * 1024 * 1024 // SECTOR
@@ -373,8 +440,13 @@ def main() -> int:
         last_lba, 1, FIRST_USABLE, last_usable, DISK_GUID, backup_entry_lba, entries)
     # The filesystem, at the partition's first sector, so a read that forgot the
     # offset reads the MBR's zeroes instead of a magic that happens to match.
-    block = superblock(partition_sectors, 1)
-    image[first * SECTOR:first * SECTOR + BLOCK] = block
+    secondary_generation = (arguments.secondary_generation
+                            if arguments.secondary_generation is not None
+                            else arguments.generation)
+    write_superblocks(image, partition_sectors, first,
+                      generation=arguments.generation,
+                      secondary_generation=secondary_generation,
+                      damage=arguments.damage)
 
     damage(image, arguments.damage, disk_sectors, first)
 
@@ -383,8 +455,8 @@ def main() -> int:
 
     print(f"mkdisk: {arguments.path}: {arguments.mib} MiB, GPT, "
           f"ofsfs {partition_sectors} sectors at lba {first}, "
-          f"superblock generation 1, checksum written, "
-          f"damage {arguments.damage}")
+          f"superblock generations {arguments.generation}/{secondary_generation}, "
+          f"checksummed, damage {arguments.damage}")
     return 0
 
 

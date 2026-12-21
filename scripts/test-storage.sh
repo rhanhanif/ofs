@@ -51,6 +51,10 @@ mkdir -p "$OUT"
 "$ROOT/scripts/build-bios-image.sh"   # writes build/bios/ofs-bios.img
 
 fail=0
+cases=0
+# Extra `mkdisk.py` arguments for the next `boot_case`: the generation cases need to
+# say which copy is newer, and a case that cannot say that cannot test F2.
+MKDISK_ARGS=()
 
 # boot_case NAME DAMAGE MUST_SAY
 #
@@ -64,7 +68,9 @@ boot_case() {
     shift 2
     local messages=("$@")
 
-    "$ROOT/scripts/mkdisk.py" --path "$DISK" --damage "$damage" >/dev/null
+    cases=$((cases + 1))
+    "$ROOT/scripts/mkdisk.py" --path "$DISK" --damage "$damage" \
+        "${MKDISK_ARGS[@]}" >/dev/null
     rm -f "$LOG"
     set +e
     timeout 90 qemu-system-x86_64 \
@@ -137,18 +143,67 @@ boot_case "no-protective-mbr" "no-protective-mbr" \
 boot_case "entry-past-end" "entry-past-end" \
     "sectors, skipped" \
     "gpt: no ofsfs partition"
-# F5: a superblock whose generation changed after its checksum was taken. The block
-# is internally consistent, which is exactly the case a checksum exists for, and the
-# kernel must not read a byte of it as a field.
-boot_case "superblock-checksum" "superblock-checksum" \
-    "ofsfs: superblock checksum MISMATCH" \
-    "ofsfs: the block carries " \
-    "and hashes to "
-# F1: a checksum that verifies over a block that is not a superblock. The order is the
-# assertion: the hash passes and the magic is what refuses it.
+# --- the mount, and the copy that disagrees ------------------------------------
+#
+# F2: the primary is damaged after its checksum was taken and the secondary is intact.
+# A mount must use the secondary and say which copy it left behind -- refusing here
+# would turn a recoverable disk into an unrecoverable one, which is the sentence F2
+# was written for.
+boot_case "superblock-primary-checksum" "superblock-primary-checksum" \
+    "ofsfs: primary superblock: its checksum does not match" \
+    "ofsfs: secondary superblock verifies, generation 1" \
+    "ofsfs: using the secondary, generation 1 (the primary does not verify)" \
+    "ofsfs: mounted read-only, 64 KiB blocks, 128 blocks"
+# F2, both copies damaged: there is nothing left to believe, and the mount must say
+# so instead of mounting a filesystem whose every field is a guess.
+boot_case "superblock-both-checksums" "superblock-both-checksums" \
+    "ofsfs: primary superblock: its checksum does not match" \
+    "ofsfs: secondary superblock: its checksum does not match" \
+    "ofsfs: neither copy verifies, so there is nothing to mount" \
+    "ofsfs: not mounted"
+# F1's order, and the reason it is an order: a magic byte damaged *without* the
+# checksum being recomputed is a bad sector, not a foreign filesystem, and the line
+# says so because the checksum ran first.
+boot_case "superblock-magic-stale" "superblock-magic-stale" \
+    "ofsfs: primary superblock: its checksum does not match" \
+    "ofsfs: neither copy verifies" \
+    "ofsfs: not mounted"
+# F1's ordering, per copy: the checksum passes over a block whose magic is wrong.
+# Both copies are damaged the same way, so the magic is the only thing standing
+# between the mount and a block that is not a superblock.
 boot_case "superblock-magic" "superblock-magic" \
-    "ofsfs: superblock checksum ok" \
-    "ofsfs: the block is not a superblock, its magic is b0465346530d0a00"
+    "ofsfs: primary superblock: its magic is b0465346530d0a00, not a superblock" \
+    "ofsfs: secondary superblock: its magic is b0465346530d0a00, not a superblock" \
+    "ofsfs: neither copy verifies"
+# F1: a version other than 1. The checksum verifies, the magic is right, and the
+# *version* is what refuses it -- with both numbers in the line, because a reader has
+# to be able to tell a newer filesystem from a damaged one.
+boot_case "superblock-version" "superblock-version" \
+    "ofsfs: primary superblock: version 2, and this kernel reads version 1" \
+    "ofsfs: neither copy verifies"
+boot_case "superblock-block-size" "superblock-block-size" \
+    "ofsfs: primary superblock: blocks of 4096 bytes, and this kernel reads 65536" \
+    "ofsfs: neither copy verifies"
+# F1's last check: a count that is not the device's. One block more is the narrowest
+# lie there is, and it must still be refused.
+boot_case "superblock-block-count" "superblock-block-count" \
+    "ofsfs: primary superblock: it claims 129 blocks, and the device holds 128" \
+    "ofsfs: neither copy verifies"
+# F2 from the other side: both copies verify and the secondary is newer. A mount that
+# took the first good copy would take generation 1 and silently lose a commit that
+# landed -- so this is the case where "read both, always" is the whole behaviour.
+MKDISK_ARGS=(--generation 1 --secondary-generation 2)
+boot_case "superblock-secondary-newer" "none" \
+    "ofsfs: primary superblock verifies, generation 1" \
+    "ofsfs: secondary superblock verifies, generation 2" \
+    "ofsfs: using the secondary, generation 2 (the primary says 1)" \
+    "ofsfs: mounted read-only, 64 KiB blocks, 128 blocks, uuid 0f535953-0001-4000-8000-0f5359530001"
+MKDISK_ARGS=()
+# F3: a feature bit this kernel does not implement. Every checksum verifies, which is
+# the point -- only the feature word says the trees are ones this kernel would misread.
+boot_case "superblock-features" "superblock-features" \
+    "ofsfs: primary superblock: it uses feature bit 1, which this kernel does not implement" \
+    "ofsfs: neither copy verifies"
 
 echo
 if [[ "$fail" -ne 0 ]]; then
@@ -157,4 +212,4 @@ if [[ "$fail" -ne 0 ]]; then
     exit 1
 fi
 
-echo "PASS: storage refusal test (nine damaged images, each refused by name)"
+echo "PASS: storage refusal test ($cases images, each refusal named)"

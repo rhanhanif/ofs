@@ -223,6 +223,27 @@ is **replaced**, not deleted: with the clock on the TSC that assertion now says 
 opposite of the truth. What must not advance while interrupts are disabled is the
 *preemption* count; the clock must advance, and the test asserts both.
 
+### 3.7.1 A wait measured in time, not in laps
+
+The masked-clock test needs a wait that no interrupt can end, so it spins instead
+of halting. That spin was written as an iteration count — `millis * 2_000_000`
+turns of the loop — and an iteration count is a statement about the CPU, not about
+time: the same thirty milliseconds took 279 ms under KVM and 11.19 s under TCG, and
+the test only asked whether the clock had moved at all. It had. The wait's length
+was never asserted, because nothing claimed it and nothing measured it (`T21`).
+
+It is now a wait on the same clock the boot budget is measured with: read
+`monotonic_micros`, spin until thirty thousand of them have passed, and assert the
+number afterwards. The bound is 30 000–45 000 µs — loose because the TSC's own rate
+comes from a ten-millisecond PIT window, tight enough to catch a factor, which is
+what the bug was.
+
+This is not decoration. Those 249 extra milliseconds were 12 % of the boot budget,
+and they were invisible until the boot was measured step by step: the step-by-step
+measurement that was started to justify the storage mount found the mount costing
+10 ms and a timer test costing 477 ms. The line is printed, and the marker asserts
+that the measurement exists — the value itself is asserted where it can panic.
+
 ### 3.8 The wake IPI is not an interrupt slot
 
 `IRQ_BASE..IRQ_BASE+16` are the sixteen IO APIC slots, and the IO APIC computes a
@@ -262,6 +283,7 @@ CPU needs no timer to be reachable.
 | T18 | The tty cost bound and every other duration printed in microseconds MUST come from `monotonic_micros()`, not from a tick difference. |
 | T19 | An application processor MUST be able to read the clock for `wait_micros` during bring-up, and a clock read there MUST NOT panic for a reason that is not "the offset was not measured yet". |
 | T20 | The number of timer interrupts a CPU takes while idle MUST be observable in the log, so "idle is silent" is a number and not a claim. |
+| T21 | A wait MUST be bounded by the clock, not by an iteration count: `busy_wait_millis(n)` MUST take `n` milliseconds to within a factor the calibration window cannot explain, and the self test MUST assert it. |
 
 ## 5. Verification
 
@@ -275,6 +297,7 @@ form is in stage B's table.
 | Marker | What it proves |
 |---|---|
 | `timer: clock N tick(s) with interrupts off, M preemption(s)` | T1, T16: a 30 ms `hlt`-free busy wait with `cli` advances the clock and preempts nothing. `N > 0` and `M == 0` are both asserted |
+| `timer: thirty milliseconds of spinning took N us` | T21: **added during P2**, and the line that found a bug rather than confirming one. The wait is 30 000–45 000 µs, asserted in the kernel because that is where it can panic; the marker asserts the line exists and puts the number in the log |
 | `timer: cpu N offset D us behind, clock C us at bring-up` | T5, T6, T7, T19: each AP measured its own offset against the boot CPU's marker, reads the clock, and is behind by 1 µs..200 ms. All three readings are the same clock to within a second |
 | `timer: 20 tick(s) of wall time, 20 timer interrupt(s) on cpu 0` | T2, T10, T17: two independent clocks — the TSC and the 100 Hz APIC timer — agree to within two ticks over twenty. Before this slice this compared a number with itself. **Rewritten in stage B**: with a one-shot timer the same twenty ticks cost one interrupt, and the count that must be zero is the idle CPUs' |
 | `smp: timer(s) fired on 4 cpu(s) during the tick window` | T17's other half: every CPU's timer ran, so the agreement above is not one CPU's. **Rewritten in stage B** for the same reason: four firing meant four CPUs taking a tick they did not need |
@@ -333,6 +356,8 @@ the only witness, not of a guard being unnecessary.
 | T14 | `arm_ticks` ignores its argument and arms one quantum | `timer: 20 tick(s) of wall time, 20 timer interrupt(s) on cpu 0` and `PANIC: the timer fired once per tick instead of once for the deadline`, 228 / 16. The deadline waited for is met and the wait still works — only the count says the timer was programmed for a tick instead of for the instant asked for |
 | T13 | `send_wake` writes no `ICR` | `timer: 0 of 3 parked cpu(s) answered a wake ipi` and `PANIC: a parked cpu did not answer its wake ipi`, 225 / 19. Silence without death is not enough: the message has to arrive |
 | T15 | `sleep_millis` divides milliseconds by `TICK_MICROS`, the tick in microseconds — the bug this slice found in the tree | `timer: 1 tick(s) idle` and `PANIC: a sleep of a hundred milliseconds returned before ten ticks`, 225 / 21. With the periodic tick this was invisible: the idle interval was still silent, still had zero interrupts, and only its *length* was wrong by a factor of ten |
+| T21 | `busy_wait_millis` restored to the iteration count it was written with (`millis * 2_000_000` turns) | `timer: thirty milliseconds of spinning took 11193119 us` and `PANIC: a busy wait for thirty milliseconds did not take thirty milliseconds` — under TCG. The same break under KVM (`scripts/test-boot-budget.sh`) measured `279 ms`. Both are the real bug, booted rather than imagined, and the two numbers are why the requirement is about the clock: the same source produced 11.19 s and 279 ms for the same thirty |
+| T21 | `busy_wait_millis` waits a tenth of the time asked for | `timer: thirty milliseconds of spinning took 3000 us` and the same panic. The lower bound is a separate assertion from the upper one and needed its own break |
 | T2 | `arm_quantum` arms half the calibrated count | `timer: one quantum 5312 us against 10000 us asked for` and `PANIC: the timer's period is not the hundredth of a second it claims`, 37 / 212. Both the kernel's bound and the marker's bound fail, which is the point of measuring the period instead of trusting the calibration constant |
 
 ## 7. Deliberate limitations

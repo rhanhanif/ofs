@@ -644,12 +644,13 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     // because `exec` resolves its path here.
     fs::init();
 
-    // --- 7c. the disk ------------------------------------------------------
-    // Not here: the disk's self test runs after the boot budget line, because it
-    // waits on the host's disk and that wait is not the kernel's boot time
-    // (`specs/block.md` §7). It comes back to this spot when the first filesystem
-    // on a disk is mounted from here, and then the budget will have to include the
-    // read and be earned again.
+    // --- 7c. the disk, and the filesystem on it ----------------------------
+    // Inside the budget, where a product boot's root filesystem belongs: a machine
+    // that has to read a disk to finish booting has to pay for that read, and P1's
+    // number was earned without one (`specs/block.md` §7). Read-only; the scratch
+    // write stays outside, because it is a test and not something a boot does.
+    storage::blake3::self_test();
+    storage::self_test();
 
     // --- 8. processes and the scheduler -----------------------------------
     sched::self_test();
@@ -726,15 +727,13 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     console::println(" us to P1 slice complete");
     console::println("[ofs-kernel] P1 slice complete");
 
-    // --- 11b. the disk -----------------------------------------------------
-    // After the budget line, for two reasons that are the same reason: the boot
-    // budget is P1's, and every request this makes waits on the host's disk — the
-    // table read is a seek, the scratch write's flush is another, and on a 5400 rpm
-    // drive the two together are half a second of the guest doing nothing. A
-    // machine with no disk returns silently, which is the stress run
-    // (`specs/block.md` §7).
-    storage::blake3::self_test();
-    storage::self_test();
+    // --- 11b. the disk's write half ----------------------------------------
+    // Outside the budget, and the only storage work that is: a flush is a synchronous
+    // wait on the host's medium, and on the drive this was written on it is 462 758 µs
+    // — four hundred and sixty-three milliseconds the kernel spends doing nothing at
+    // all, against the 27 510 µs the whole read path costs. A boot reads its disk; it
+    // does not write a scratch sector to prove the driver can, so that proof is a test
+    // and it is measured where a test belongs (`specs/block.md` §7).
     storage::write_self_test();
 
     // --- 12. the stress run ------------------------------------------------

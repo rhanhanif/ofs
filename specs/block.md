@@ -196,19 +196,26 @@ P7. The kernel MUST find the OFSFS partition by its type GUID (§6) and MUST NOT
 The GUID is this project's own and is not registered anywhere: it identifies a
 partition this kernel mounts, and nothing else reads it.
 
-## 7. What the first commit implements
+## 7. What the three commits implement
 
-The contract above is final for this slice; the implementation arrives in three
-commits, each with its own markers:
+The contract above is final for this slice; the implementation arrived in three
+commits, each with the markers its part of the contract needs. The markers below are
+in the order the boot prints them, which is not the order the commits landed: the
+hash's vectors and the mount came last and print first, because a boot reads its disk
+before it proves it can write one.
 
 1. **Discovery, GPT, read.** Done. virtio-blk bring-up over modern PCI, one queue,
    read and write and flush; the protective MBR; the primary and backup GPT headers;
-   the entry array; one log line per partition; a read of the OFSFS partition's first
-   block that prints its magic; a scratch write, flush and read back; and a boot with
-   no device at all, which is the stress run. The markers, in the order the boot
-   prints them:
+   the entry array; one log line per partition; the hash's four published vectors; the
+   mount that reads both superblocks; a scratch write, flush and read back; and a boot
+   with no device at all, which is the stress run.
 
    ```
+   blake3: 0 bytes -> af1349b9f5f9a1a6a0404dea36dcc949
+   blake3: 1024 bytes -> 42214739f095a406f3fc83deb889744a
+   blake3: 1025 bytes -> d00278ae47eb27b34faecf67b4fe263f
+   blake3: 31744 bytes -> 62b6960e1a44bcc1eb1a611a8d6235b6
+   blake3 self test passed
    blk: virtio-blk at 0:2.0, vendor 0x… device 0x… class 0100
    blk: features 0x…:0x…
    blk: queue 8 descriptors, 32768 sectors of 512 bytes (16 MiB)
@@ -218,32 +225,78 @@ commits, each with its own markers:
    gpt: ofsfs on partition 0, 16384 sectors
    blk: vda0 block 0 reads 4f465346 (OFSF)
    blk: vda0 sector 16383 is its last, and reads
+   ofsfs: primary superblock verifies, generation 1
+   ofsfs: secondary superblock verifies, generation 1
+   ofsfs: using the primary, generation 1 (the secondary says 1)
+   ofsfs: mounted read-only, 64 KiB blocks, 128 blocks, uuid 0f535953-0001-4000-8000-0f5359530001
+   ofsfs: a superblock from the primary, generation 1, oldest live 1, no trees yet: roots 0 0 0 0
+   ofsfs: 128 blocks is this device written out exactly
    vda0: a read of 1 sector(s) at 16384 is past the partition's 16384 sectors
    blk: the read past the partition's end was refused
-   blk: sector 32 written, flushed and read back, 7 request(s)
-   blake3: 1025 bytes -> d00278ae47eb27b34faecf67b4fe263f
-   blake3 self test passed
-   ofsfs: superblock checksum ok, generation 1
-   ofsfs: magic 4f465346530d0a00 (OFSFS), and the checksum covers it
    storage self test passed
+   ```
+
+   and, after the budget line, the half of the driver a boot does not use:
+
+   ```
+   blk: sector 32 written, flushed and read back, N request(s)
    ```
 
    and, on a machine with no disk, `storage: no virtio-blk device`.
 
-   They are printed **after** the boot budget line, and that is a deliberate
-   boundary rather than an accident of ordering. Every request this test makes waits
-   on the host's disk: the table read is a seek into a 16 MiB image, the scratch
-   write's flush is another, and on the machine this was written on the two together
-   are half a second in which the guest is doing nothing. Measured inside the boot,
-   the budget came out 1.96 s, 1.97 s, 2.03 s over three runs — over the two second
-   clause for a reason that has nothing to do with the kernel. With the disk outside
-   it, six runs on an idle machine measured 1.930–1.950 s; a seventh, taken at host
-   load 1.50 with other QEMU suites around it, still came out at 2.064 s and was
-   recorded as contention rather than averaged into the others. So the number stays
-   P1's, where it was measured and earned, and the disk arrives behind it. The
-   debt this creates is named: when the first mount lands (commit 3), a product boot
-   *does* read its root filesystem before it is finished, that read belongs inside
-   the number, and the budget will have to be earned again with it.
+   **Where they sit, and the debt that was paid to put them there.** Through the
+   first two commits these lines were printed *after* the boot budget line, and the
+   reason was honest: every request waits on the host's disk, and the scratch write's
+   flush alone is 462 758 µs — four hundred and sixty-three milliseconds — of the
+   guest doing nothing. Inside the boot, the table read and the flush together pushed
+   the number to 1.96, 1.97 and 2.03 s over three runs: over the clause for a reason
+   that had nothing to do with the kernel. With the disk outside it, six idle-machine
+   runs measured 1.930–1.950 s.
+
+   With the mount, that boundary stops being defensible: a product boot really does
+   read its root filesystem before it is finished, so the read belongs inside the
+   number. The read-only path — the hash's vectors, the table, both superblock
+   copies, the mount — moved into step 7c, before the budget line, and the scratch
+   write stayed behind it, because a boot reads its disk and does not write a scratch
+   sector to prove a driver works.
+
+   **What the move cost, and what it found.** The read path is 27 510 µs from the
+   partition's first sector to the mount line — half a millisecond per request over
+   the thirty-odd requests a 64 KiB superblock and a table cost, against a disk-backed
+   image on this machine — and the mount's own share of it is 9 772 µs. Both numbers
+   come from the boot that was measured step by step, and the step-by-step
+   measurement is why they are known at all: the first bracket for the storage test
+   said 56 254 µs, because it included device discovery and the GPT read, and a
+   number that answers the wrong question is what started the measurement.
+
+   With the mount in, the boot first measured 1 993 685–1 997 654 µs and then
+   2 022 550 µs: the clause was being met by three milliseconds, and three
+   milliseconds is not a margin, it is a coin toss. The answer was not to move the
+   read back out or to shorten a test — a boot that reads its root filesystem has to
+   pay for it — and it was not to restate the clause either. It was to find where
+   1.9 s was going. Measured step by step, the boot was: 34.7 ms to the kernel, 5 ms
+   of frame allocator, 11 ms of descriptor tables, then **479 ms in the interrupt
+   bring-up — 477 ms of which was the timer self test** — 14 ms of heap, 27 ms of
+   storage, 101 ms of scheduling, and thereafter fifty to two hundred milliseconds
+   per subsystem self test, with **535 ms in `smp_self_test`, 130 ms of it a
+   deliberate sleep**.
+
+   Inside that, one line was not a test but a bug. The masked-clock test needs a wait
+   no interrupt can end, so it spins; the spin was written as an iteration count
+   (`millis * 2_000_000` turns of a loop) and **took 279 ms to wait the thirty it was
+   asked for** — and 11.19 s under TCG, which is the same code on a slower CPU. The
+   test asserted that the clock had moved, which it had; nothing asserted that the
+   wait had lasted the time it claimed (`specs/tickless.md` T21). Waiting on the TSC
+   instead, and asserting the wait, took 468 ms out of the boot.
+
+   The number is now **1 773 957–1 865 274 µs** over six runs at host load
+   0.84–1.10, against the 2 000 000 µs clause: the mount is inside the budget with at
+   least 135 ms of room in the worst run and 226 ms in the best, and the room is real
+   work removed rather than a test shortened. The spread across those six runs is
+   91 ms, and the slowest is the one taken at load 1.10 — which is why the range is
+   printed with the load beside it and never a single number. The margin is still reported as a range on every run, because an
+   assertion that passes by three milliseconds is an assertion that will one day fail
+   for a reason that has nothing to do with the change that broke it.
 
    Three things the implementation had to get right that the contract only implies,
    each of them found by a boot that failed:
@@ -284,19 +337,25 @@ be one this repository cannot mount, and no unit test of either side would notic
    sector past the end of this partition is the first sector of the gap before the
    next one, and the disk would return it without complaint, so a boot that never
    asked would never know the check was there.
-3. **The first mount.** In progress, and the hash is what made it start here: the
-   superblock's checksum is BLAKE3, so that had to exist and be proved before any
-   block could be trusted or written. What has landed is the hash itself (§6.1's
-   four kernel vectors) and the verification of the block both copies carry: the
-   checksum over the block with its own field zeroed, then the magic — F1's order,
-   which the damaged-magic image exercises by passing the hash and failing the
-   magic. The writer computes the same checksum, so the image the test boots is
-   checksummed by code that shares nothing with the code that checks it.
+3. **The first mount.** Done, as far as a format with no trees allows. The mount
+   reads both copies, runs F1's five checks in F1's order on each, picks the newer
+   generation (F2), refuses unknown feature bits (F3), and writes nothing (F4). The
+   hash came first because it had to: the superblock's checksum is BLAKE3, so there
+   was no verifying anything without it (commit 3a).
 
-   Still to come: the two copies and the generation rule (F2), the feature, version
-   and block-size refusals (F1, F3), `block_count` against the device, and the
-   trees. The superblock is still read without being believed: a boot that found a
-   good checksum and printed the generation has not yet mounted anything.
+   What F1's *order* buys is now visible in two images rather than argued in prose. A
+   magic byte damaged without the checksum being recomputed is a bad sector, and the
+   line says `its checksum does not match`; a block whose checksum is recomputed over
+   a wrong magic is not a superblock, and the line says `its magic is …, not a
+   superblock`. Checking the magic first makes the first case indistinguishable from
+   the second — the break that moved the magic ahead of the hash says `not a
+   superblock` for a disk with one bad byte, which is the wrong diagnosis of a
+   recoverable disk.
+
+   Still to come: the trees. A mounted filesystem here has four roots of zero and no
+   way to walk one, so `specs/ofsfs.md` §5.1's mount line promises the superblock and
+   nothing below it. Nothing writes either — `mount` is a reader, and the first
+   writer will be the commit that has a tree to write.
 
 Nothing in this slice writes to a disk beyond the scratch sector: `write` and
 `flush` exist and are exercised by writing that sector and reading it back, and the
@@ -322,13 +381,19 @@ built, booted, reverted; what the run said is quoted.
 | BLAKE3's parent block length left at 128 (`2 * BLOCK_LEN`) instead of 64 | `blake3: 1025 bytes -> d299cbf36d5e00a5b6247a2a9f61e888 expected d00278ae47eb27b34faecf67b4fe263f`, then `a published vector does not match`: the first length that needs a parent node, which is exactly why the vectors include one-byte-into-the-second-chunk |
 | the superblock's magic not checked | the damaged-magic image is accepted and the checksum line prints over a block that is not a superblock; worse, the old line `magic OFSFS, and its checksum covers it` printed anyway, because it was a claim rather than the bytes — the line now prints the eight bytes it checked |
 | the damaged superblock written at `first + 40` instead of `first * SECTOR + 40` | the damage landed in the MBR and the kernel read a perfect superblock: `ofsfs: superblock checksum ok, generation 1`. A test that damages the wrong byte passes for the wrong reason, which is why the refusal suite asserts on what the kernel said and not only on the exit code |
+| the mount reading only the primary copy, with the secondary's generation 2 on disk | `ofsfs: secondary superblock: the block could not be read`, then `using the primary, generation 1 (the secondary does not verify)`: a committed generation silently lost, which is F2's whole subject |
+| the generation comparison inverted (`<` for `>`) | `ofsfs: using the primary, generation 1 (the secondary says 2)`: the log names both numbers, so the wrong choice is visible rather than plausible |
+| `block_count` not compared with the device | a filesystem claiming 129 blocks on a 128-block device mounts: `mounted read-only, 64 KiB blocks, 129 blocks` |
+| unknown feature bits accepted | a filesystem using bit 1 (dedup) mounts, and every tree below it would be read by a kernel that does not dedup |
+| the version check removed | a version 2 superblock mounts: `using the primary, generation 1`, with the checksum verifying and the layout one field away from the one this kernel reads |
+| the magic checked before the checksum | one damaged magic byte is reported as `its magic is b0465346530d0a00, not a superblock` instead of `its checksum does not match`: a bad sector diagnosed as a foreign filesystem, which is the wrong answer for a disk that is merely damaged |
 | a request larger than the data frame refused instead of split | `blk: a request of 16384 bytes is not one this driver makes`, then `the entry array could not be read` — every table on every disk, unreadable |
 
 One of those breaks is the reason the refusal test boots SeaBIOS: OVMF repairs a
 damaged primary header before the kernel runs (§8), so an earlier version of the
 test passed for the wrong reason.
 
-## 8. What the first commit cannot reach
+## 8. What these commits cannot reach
 
 - **A second device, and a second disk.** One virtio-blk, one queue, one request in
   flight, found by walking bus 0. A machine where the disk is on another bus, or
@@ -345,6 +410,14 @@ test passed for the wrong reason.
   which does not touch the disk. The behaviour is the firmware's and the kernel
   gains nothing from it; what the kernel owes is still to check the header itself,
   and that is what the BIOS-path run observes.
+- **A tree, and therefore a file.** A mount verifies the superblock and stops: four
+  roots of zero name nothing, and no code walks a node. Everything above the root —
+  inodes, dirents, extents, the free-space tree, a snapshot — is a format this kernel
+  has not yet read a single block of. The mount line says what it checked and nothing
+  more (`specs/ofsfs.md` §5.1).
+- **A write.** `mount` is a reader on purpose (F4). The first writer is a commit that
+  has a tree to write, and until then `write` and `flush` are proved by the scratch
+  sector and by nothing else.
 - **A device that stops answering.** The one-second timeout (B6) exists and prints
   the sector it gave up on, and no run has ever reached it: QEMU answers in
   microseconds, and the timeout has only been exercised by reasoning about it. Until

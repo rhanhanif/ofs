@@ -227,11 +227,18 @@ pub fn sleep_millis(millis: u64) {
 
 /// Spins without halting, for the same duration. Used by the self test with
 /// interrupts disabled, where `hlt` would sleep until a timer that cannot arrive.
+///
+/// Spinning on the clock and not on a spin counter, because a counter is a property
+/// of the CPU and a wait is a property of time. The first version of this counted
+/// iterations (`millis * 2_000_000`) and was 279 ms for the thirty it asked for under
+/// KVM -- nine times too long, and the boot budget paid for it until the boot was
+/// measured step by step. The TSC is calibrated by the time this runs, which is the
+/// same clock the boot budget is measured with, so "thirty milliseconds" now means
+/// what it says on any machine.
 fn busy_wait_millis(millis: u64) {
-    let mut spins = 0u64;
-    let budget = millis.saturating_mul(2_000_000);
-    while spins < budget {
-        spins += 1;
+    let started = monotonic_micros();
+    let micros = millis.saturating_mul(1_000);
+    while monotonic_micros().saturating_sub(started) < micros {
         core::hint::spin_loop();
     }
 }
@@ -342,11 +349,27 @@ pub fn self_test() {
     let cpu = crate::cpu::percpu::this() as usize;
     let preemptions_before = crate::cpu::percpu::preemptions_of(cpu);
     let masked_at = ticks();
+    let wait_started = monotonic_micros();
     disable_interrupts();
     busy_wait_millis(30);
+    let wait_micros = monotonic_micros().saturating_sub(wait_started);
     let unmasked_after = ticks();
     let preemptions_masked = crate::cpu::percpu::preemptions_of(cpu);
     enable_interrupts();
+    // The wait itself is asserted, not assumed. A busy wait that spins on a counter
+    // is a wait whose length is set by the hardware it happens to run on: the version
+    // that did took 279 ms to wait thirty, and nothing noticed because the only thing
+    // asserted afterwards was "the clock moved at all". The ceiling is loose because
+    // the TSC's own calibration is a ten millisecond window; it is tight enough to
+    // catch a factor, which is what the bug was.
+    crate::console::print("[ofs-kernel] timer: thirty milliseconds of spinning took ");
+    crate::console::print_dec(wait_micros);
+    crate::console::println(" us");
+    if wait_micros < 30_000 || wait_micros > 45_000 {
+        crate::panic::panic_now(
+            "a busy wait for thirty milliseconds did not take thirty milliseconds",
+        );
+    }
     crate::console::print("[ofs-kernel] timer: clock ");
     crate::console::print_dec((unmasked_after - masked_at) as u64);
     crate::console::print(" tick(s) with interrupts off, ");
