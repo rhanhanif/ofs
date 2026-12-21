@@ -49,6 +49,14 @@ table of 512 four-KiB entries. A slot with no pages has no page table, so a slot
 that is only promised costs nothing until its first fill allocates the table it
 goes into.
 
+The three slots are what this document was written against and what its tests
+were proved on. [`vma.md`](vma.md) replaces them with a list of regions — the same
+page states, a general container — because `mmap` needs ranges the kernel did not
+choose. Where this document says "slot", read "region": the states, the copy rules
+and the counters are unchanged. The word survives here because the break rows in
+§5.1 were recorded against the slot-shaped code, and rewriting history to match
+the newer structure would make them unreadable.
+
 ### 3.2 A page has a state, not just a frame
 
 | State | Page-table entry | Owns a frame? |

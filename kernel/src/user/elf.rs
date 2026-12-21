@@ -12,7 +12,7 @@
 //! loader that assumed there was would hand two processes the same memory.
 
 use crate::console;
-use crate::mem::address_space::{AddressSpace, WINDOW};
+use crate::mem::address_space::{AddressSpace, Kind};
 use crate::mem::frame;
 use crate::mem::paging;
 use crate::user;
@@ -265,10 +265,15 @@ pub fn load(
         }
         let writable = flags & PF_W != 0;
         let executable = flags & PF_X != 0;
-        let (slot, _) = AddressSpace::locate(vaddr).ok_or(LoadError::SegmentOutsideWindow)?;
 
         let first = paging::page_base(vaddr);
         let last = paging::page_base(vaddr + memsz - 1);
+        // One region per segment. The first pass has already proved the segment
+        // lives inside one of the image's two slots and that every segment in a
+        // slot asked for the same permissions, so the regions this creates can
+        // never overlap (`specs/vma.md` V1, V13).
+        let pages = ((last - first) / paging::PAGE_SIZE + 1) as u32;
+        let region = space.add_region(first, pages, writable, executable, Kind::Image);
         let mut page = first;
         while page <= last {
             let Some(frame) = frame::alloc_zeroed() else {
@@ -320,8 +325,8 @@ pub fn load(
                 }
             }
 
-            let page_index = ((page - WINDOW[slot]) / paging::PAGE_SIZE) as usize;
-            if !space.map_page(slot, page_index, frame, writable, executable) {
+            let page_index = ((page - first) / paging::PAGE_SIZE) as usize;
+            if !space.map_page(region, page_index, frame) {
                 frame::release(frame);
                 return Err(LoadError::OutOfMemory);
             }

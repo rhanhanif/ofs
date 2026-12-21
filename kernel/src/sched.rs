@@ -37,7 +37,7 @@ use crate::cpu::gdt;
 use crate::cpu::percpu::KERNEL_LOCK;
 use crate::cpu::idt::InterruptFrame;
 use crate::mem::address_space::{
-    slot_name, AddressSpace, Page, SLOT_PAGES, TABLE_SLOTS, WINDOW_SLOTS,
+    AddressSpace, Page,
 };
 use crate::mem::frame;
 use crate::mem::paging;
@@ -632,9 +632,13 @@ fn create_locked(image: &[u8], poison: bool) -> Option<u64> {
 
     // D1: the stack is a promise, not a frame. A program touches the few pages at
     // the top of it, and the pages it never touches cost nothing at all
-    // (`specs/cow.md` D1).
-    for page in 0..SLOT_PAGES {
-        space.promise_page(2, page, true, false);
+    // (`specs/cow.md` D1, `specs/vma.md` §3.3).
+    if space.promise_stack().is_none() {
+        console::println("[ofs-kernel] sched: cannot promise the stack");
+        space.destroy();
+        // SAFETY: single-threaded, and nothing else has used this pid.
+        unsafe { NEXT_PID -= 1 };
+        return None;
     }
 
     let top = kernel_top(index);
@@ -1226,6 +1230,23 @@ pub fn on_tick(frame: u64) -> Option<u64> {
     }
 }
 
+/// The name a log line gives a region the image loader placed.
+///
+/// The image's layout is a contract (`specs/user-mode.md` U5): code below the data
+/// region, data below the stack. A region the process created with `mmap` is not
+/// any of those, and its address is what a reader needs.
+fn region_label(base: u64) -> Option<&'static str> {
+    if base >= user::CODE_BASE && base < user::DATA_BASE {
+        Some("code")
+    } else if base >= user::DATA_BASE && base < user::STACK_BASE {
+        Some("data")
+    } else if base >= user::STACK_BASE && base < user::STACK_TOP {
+        Some("stack")
+    } else {
+        None
+    }
+}
+
 /// Ends the running process: its identity, every other thread in it, and its
 /// handles. Never returns.
 ///
@@ -1607,11 +1628,11 @@ fn write_user(space: &mut AddressSpace, address: u64, bytes: &[u8]) -> bool {
     let mut done = 0usize;
     while done < bytes.len() {
         let at = address + done as u64;
-        let Some((slot, index)) = AddressSpace::locate(at) else {
+        let Some((region, page)) = space.locate(at) else {
             return false;
         };
-        let frame = match space.page(slot, index) {
-            Page::Promise { .. } => match space.fill_page(slot, index) {
+        let frame = match space.page(region, page) {
+            Page::Promise => match space.fill_page(region, page) {
                 Some(frame) => {
                     // The argument block of an `exec` is written before the
                     // program exists, so this is the one fill that no process
@@ -1622,8 +1643,8 @@ fn write_user(space: &mut AddressSpace, address: u64, bytes: &[u8]) -> bool {
                 }
                 None => return false,
             },
-            Page::Private { .. } | Page::Shared { .. } => {
-                match space.page_phys(slot, index) {
+            Page::Private | Page::Shared => {
+                match space.page_phys(region, page) {
                     Some(frame) => frame,
                     None => return false,
                 }
@@ -1750,8 +1771,9 @@ fn exec_replace(
 
         // D1 again: `exec` promises the stack and lets the argument block fill
         // only the pages it is actually written into.
-        for page in 0..SLOT_PAGES {
-            space.promise_page(2, page, true, false);
+        if space.promise_stack().is_none() {
+            space.destroy();
+            return ENOMEM;
         }
 
         // --- the argument block --------------------------------------------
@@ -1915,7 +1937,7 @@ pub fn fork_current(args: &syscall::SyscallArgs) -> u64 {
         // C2, stated as an assertion: a fork that copied a page is a fork that paid
         // the price this slice removes. The only frames it may take are the three
         // tables of the new space and one page table per slot that has pages.
-        let tables_allowed = (TABLE_SLOTS + WINDOW_SLOTS) as u64;
+        let tables_allowed = 3 + parent_space.regions().len() as u64;
         if tables_taken > tables_allowed {
             space.destroy();
             panic::panic_now("fork took a frame that is not a page table");
@@ -1924,29 +1946,30 @@ pub fn fork_current(args: &syscall::SyscallArgs) -> u64 {
         // C3, stated as an assertion because a writable shared page is a fork that
         // is wrong only until someone writes: every page two spaces now map must be
         // read-only in both, and its count must say how many spaces that is.
-        for slot in 0..WINDOW_SLOTS {
-            for index in 0..SLOT_PAGES {
-                let (parent_page, child_page) = (parent_space.page(slot, index), space.page(slot, index));
+        for region in 0..parent_space.regions().len() {
+            for page in 0..parent_space.regions()[region].pages() as usize {
+                let (parent_page, child_page) = (
+                    parent_space.page(region, page),
+                    space.page(region, page),
+                );
                 let (parent_phys, child_phys) = match (parent_page, child_page) {
-                    (Page::Shared { .. }, Page::Shared { .. }) => {
+                    (Page::Shared, Page::Shared) => {
                         let (Some(a), Some(b)) =
-                            (parent_space.page_phys(slot, index), space.page_phys(slot, index))
+                            (parent_space.page_phys(region, page), space.page_phys(region, page))
                         else {
                             space.destroy();
                             panic::panic_now("fork shared a page with no frame behind it");
                         };
                         (a, b)
                     }
-                    (Page::Private { .. }, _) => {
+                    (Page::Private, _) => {
                         space.destroy();
                         panic::panic_now("fork left the parent's page writable");
                     }
-                    (Page::Absent, Page::Absent) | (Page::Promise { .. }, Page::Promise { .. }) => {
-                        continue
-                    }
+                    (Page::Absent, Page::Absent) | (Page::Promise, Page::Promise) => continue,
                     _ => {
                         space.destroy();
-                        panic::panic_now("fork copied the parent's window instead of sharing it");
+                        panic::panic_now("fork copied the parent's memory instead of sharing it");
                     }
                 };
                 if parent_phys != child_phys {
@@ -2002,20 +2025,27 @@ pub fn fork_current(args: &syscall::SyscallArgs) -> u64 {
         console::print_dec(index as u64);
         let child_space = (*process(index)).space.as_ref().unwrap();
         let mut shared = 0u64;
-        for slot in 0..WINDOW_SLOTS {
+        for region in 0..child_space.regions().len() {
             let mut pages = 0u64;
-            for page_index in 0..SLOT_PAGES {
+            for page in 0..child_space.regions()[region].pages() as usize {
                 if let (Some(a), Some(b)) = (
-                    parent_space.page_phys(slot, page_index),
-                    child_space.page_phys(slot, page_index),
+                    parent_space.page_phys(region, page),
+                    child_space.page_phys(region, page),
                 ) {
                     debug_assert_eq!(a, b, "fork gave the child a different frame");
                     pages += 1;
                 }
             }
             shared += pages;
+            let base = child_space.regions()[region].base();
             console::print(", ");
-            console::print(slot_name(slot));
+            match region_label(base) {
+                Some(label) => console::print(label),
+                // A mapping the kernel did not place has no name, and inventing
+                // one would be worse than printing the address the process asked
+                // for (`specs/vma.md` §3.10).
+                None => console::print_hex(base),
+            }
             console::print(" ");
             console::print_dec(pages);
             console::print(" page(s)");
@@ -2090,17 +2120,20 @@ pub fn serve_page_fault(error: u64, address: u64) -> bool {
             current_pid(),
         )
     };
-    let Some((slot, index)) = AddressSpace::locate(address) else {
-        return false;
-    };
     // SAFETY: single-threaded, and `group` is an index into the table.
     let space = unsafe { (*process(group)).space.as_mut() };
     let Some(space) = space else {
         return false;
     };
+    // The region owns the address, or the fault is a wild pointer and the process
+    // dies (`specs/vma.md` V9). This is asked of the *space*, not of a static list
+    // of slots: a mapping the process made with `mmap` is a region like any other.
+    let Some((region, page)) = space.locate(address) else {
+        return false;
+    };
 
-    match space.page(slot, index) {
-        Page::Promise { .. } if !present => match space.fill_page(slot, index) {
+    match space.page(region, page) {
+        Page::Promise if !present => match space.fill_page(region, page) {
             Some(frame) => {
                 report_page(false, address, pid, frame);
                 // The page was not present a moment ago and the CPU may have
@@ -2108,12 +2141,12 @@ pub fn serve_page_fault(error: u64, address: u64) -> bool {
                 paging::flush_tlb_current();
                 true
             }
-            // Out of frames, or a slot table that could not be allocated: the
+            // Out of frames, or a page table that could not be allocated: the
             // process dies rather than resuming an instruction that faults again.
             None => false,
         },
-        Page::Shared { writable: true, .. } if present && write => {
-            match space.copy_page(slot, index) {
+        Page::Shared if present && write => {
+            match space.copy_page(region, page) {
                 Some(frame) => {
                     report_page(true, address, pid, frame);
                     paging::flush_tlb_current();
@@ -2150,14 +2183,14 @@ pub fn touch_user_range(start: u64, end: u64, for_write: bool) -> bool {
         };
         let mut address = paging::page_base(start);
         while address < end {
-            let Some((slot, index)) = AddressSpace::locate(address) else {
+            let Some((region, page)) = space.locate(address) else {
                 return false;
             };
             let pid = current_pid();
-            match space.page(slot, index) {
+            match space.page(region, page) {
                 Page::Absent => return false,
-                Page::Promise { .. } => {
-                    let Some(frame) = space.fill_page(slot, index) else {
+                Page::Promise => {
+                    let Some(frame) = space.fill_page(region, page) else {
                         return false;
                     };
                     report_page(false, address, pid, frame);
@@ -2166,9 +2199,9 @@ pub fn touch_user_range(start: u64, end: u64, for_write: bool) -> bool {
                     // process is about to read through a syscall.
                     paging::flush_tlb_current();
                 }
-                Page::Private { .. } => {}
-                Page::Shared { writable, .. } if for_write && writable => {
-                    let Some(frame) = space.copy_page(slot, index) else {
+                Page::Private => {}
+                Page::Shared if for_write && space.regions()[region].write() => {
+                    let Some(frame) = space.copy_page(region, page) else {
                         return false;
                     };
                     report_page(true, address, pid, frame);
@@ -2177,7 +2210,7 @@ pub fn touch_user_range(start: u64, end: u64, for_write: bool) -> bool {
                 // Read-only for this process: the caller's writability check
                 // turns the write into `-EFAULT`, which is the answer a program
                 // that tried to have the kernel write to its code should get.
-                Page::Shared { .. } => {}
+                Page::Shared => {}
             }
             address += paging::PAGE_SIZE;
         }
@@ -3476,10 +3509,10 @@ pub fn cow_self_test() {
     // C2: a fork shares what the parent has and takes nothing else. The tables are
     // the three of the new space and one page table per slot that has pages, which
     // for this program is two.
-    if fork_frames > (TABLE_SLOTS + WINDOW_SLOTS) as u64 {
+    if fork_frames > 6 {
         crate::panic::panic_now("the fork test took a frame that is not a page table");
     }
-    if fork_frames < TABLE_SLOTS as u64 {
+    if fork_frames < 3 {
         crate::panic::panic_now("the fork test took fewer frames than an address space needs");
     }
 

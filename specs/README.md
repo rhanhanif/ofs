@@ -34,6 +34,7 @@ document changes first.
 | [`threads.md`](threads.md) | Threads: one process, several contexts, one address space | draft |
 | [`cow.md`](cow.md) | Four-KiB pages, demand fill, pages shared until one side writes | draft |
 | [`smp.md`](smp.md) | Four CPUs, per-CPU state, one kernel lock, AP bring-up | draft |
+| [`vma.md`](vma.md) | A process's user memory as regions; `mmap`/`munmap`; faults over regions | draft |
 | [`higher-half.md`](higher-half.md) | Kernel at `0xFFFF_FFFF_8000_0000`, no identity map | draft |
 | [`syscall-ofs.md`](syscall-ofs.md) | Native syscall numbering and conventions | draft |
 | [`linux-abi.md`](linux-abi.md) | Linux syscall coverage, personality rules, vDSO | draft |

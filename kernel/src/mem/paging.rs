@@ -562,6 +562,7 @@ fn flush_tlb() {
 // Requirements: `specs/scheduler.md` S1, S2.
 
 /// Flags an entry may carry, as the caller spells them.
+pub const ENTRY_PRESENT: u64 = PRESENT;
 pub const ENTRY_WRITABLE: u64 = WRITABLE;
 pub const ENTRY_USER: u64 = USER;
 /// No-execute: what every page that is not code carries.
