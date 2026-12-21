@@ -313,7 +313,7 @@ _start:
     jz      .dirents_done
     cmp     rax, 32
     jne     .fail_dir_count
-    cmp     r15, 9
+    cmp     r15, 10
     jae     .fail_dir_count             ; more records than the seed set
     lea     rdi, [dirent + 8]
     lea     rsi, [expected_names]
@@ -324,7 +324,7 @@ _start:
     inc     r15
     jmp     .dirents
 .dirents_done:
-    cmp     r15, 9
+    cmp     r15, 10
     jne     .fail_dir_count
 
     mov     rax, SYS_LOG_WRITE
@@ -614,7 +614,7 @@ _start:
     mov     rax, SYS_FILE_CLOSE
     mov     rdi, r15
     syscall
-    cmp     r12, 10                     ; nine seeded files plus shared.txt
+    cmp     r12, 11                     ; ten seeded files plus shared.txt
     jne     .fail_inode_count
 
     xor     r15, r15                    ; files created
@@ -641,11 +641,11 @@ _start:
     ja      .fail_full
     jmp     .fill
 .filled:
-; Five were free (sixteen minus the eleven in use), so six attempts and the sixth
+; Four were free (sixteen minus the twelve in use), so five attempts and the fifth
 ; is the refusal. Anything else means the limit is not where it says it is. The
-; counts follow the seed set, which grew by the stress child's image; what the
+; counts follow the seed set, which grew by the vm test's child image; what the
 ; number pins is the table's size, not the seed set's.
-    cmp     r15, 5
+    cmp     r15, 4
     jne     .fail_full
 
     mov     rax, SYS_LOG_WRITE
@@ -852,7 +852,7 @@ exec_arg:
 
 expected_names:
     dq name_motd, name_hello, name_init, name_rogue, name_fork, name_exec
-    dq name_exec_child, name_fs, name_stresschild
+    dq name_exec_child, name_fs, name_stresschild, name_vmchild
 name_motd:
     db "motd", 0
 name_hello:
@@ -871,6 +871,8 @@ name_fs:
     db "fs", 0
 name_stresschild:
     db "stresschild", 0
+name_vmchild:
+    db "vmchild", 0
 
 message_read:
     db "read the seeded file", 0x0A

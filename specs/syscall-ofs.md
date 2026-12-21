@@ -295,6 +295,55 @@ handles, deliberately, are the file handles.
   that is not a thread of the caller's process. With one CPU it stores nothing.
 - A thread may not `fork` or `exec`: both return `EINVAL` (`threads.md` T11).
 
+### 7.7 `mem_map` and `mem_unmap`
+
+`mem_map` creates a mapping and returns its first address; `mem_unmap` removes one.
+The model behind them is [`vma.md`](vma.md): a process's user memory is a list of
+regions, and these are the two calls that change it.
+
+```
+u32 PROT_NONE  = 0
+u32 PROT_READ  = 1
+u32 PROT_WRITE = 2
+u32 PROT_EXEC  = 4
+
+u32 MAP_FIXED      = 0x10
+u32 MAP_ANONYMOUS  = 0x20
+```
+
+The values are Linux's, on purpose: a program that knows `PROT_WRITE == 2` should
+not have to learn a second set, and `ofs-libc` will map one to the other anyway.
+
+`mem_map(hint, len, prot, flags, fd, off)`:
+
+- `len` is rounded up to whole 4 KiB pages. `len == 0` is `EINVAL`.
+- `PROT_READ` is implied by being mapped: x86_64 cannot refuse a read of a present
+  page. `PROT_NONE` therefore maps a region every access faults on, and a program
+  that asks for `PROT_WRITE` without `PROT_READ` gets both.
+- `MAP_ANONYMOUS` is required in v0.1; without it the answer is `ENOSYS`, and `fd`
+  and `off` must be zero or the answer is `EINVAL`.
+- `hint == 0`: the kernel chooses, at the highest address below the previous
+  mapping. `hint != 0` without `MAP_FIXED` is `EINVAL` — a hint that may be ignored
+  is a promise the kernel cannot keep silently.
+- `hint != 0` with `MAP_FIXED`: the range must be page-aligned, inside the covered
+  gigabyte and free. Anything else is `ENOMEM`. A `MAP_FIXED` over an existing
+  mapping does **not** replace it; the call fails.
+- The returned address is page-aligned and is the address the region starts at.
+- The pages cost nothing until they are touched: a mapping of N pages allocates no
+  frames and is filled one page at a time by the fault handler (`vma.md` V5).
+
+`mem_unmap(addr, len)`:
+
+- `addr` is page-aligned and `len` is rounded up; `addr == 0` or `len == 0` is
+  `EINVAL`.
+- The whole range must lie inside the caller's mappings. A range that starts or
+  ends outside them is `EINVAL`, and nothing is unmapped: half a `mem_unmap` is a
+  leak the caller cannot see.
+- A range at either end of a region shortens it; a range in the middle splits it in
+  two. Every frame in the range is released, and a page table whose entries are all
+  gone afterwards is freed, so that a map/unmap pair leaves the frame count where it
+  started.
+
 ## 8. Compliance tests
 
 | ID | Test |

@@ -12,7 +12,7 @@
 //! loader that assumed there was would hand two processes the same memory.
 
 use crate::console;
-use crate::mem::address_space::{AddressSpace, Kind};
+use crate::mem::address_space::AddressSpace;
 use crate::mem::frame;
 use crate::mem::paging;
 use crate::user;
@@ -273,7 +273,7 @@ pub fn load(
         // slot asked for the same permissions, so the regions this creates can
         // never overlap (`specs/vma.md` V1, V13).
         let pages = ((last - first) / paging::PAGE_SIZE + 1) as u32;
-        let region = space.add_region(first, pages, writable, executable, Kind::Image);
+        let region = space.add_region(first, pages, writable, executable);
         let mut page = first;
         while page <= last {
             let Some(frame) = frame::alloc_zeroed() else {

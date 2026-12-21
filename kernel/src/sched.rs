@@ -37,7 +37,7 @@ use crate::cpu::gdt;
 use crate::cpu::percpu::KERNEL_LOCK;
 use crate::cpu::idt::InterruptFrame;
 use crate::mem::address_space::{
-    AddressSpace, Page,
+    AddressSpace, MapError, Page,
 };
 use crate::mem::frame;
 use crate::mem::paging;
@@ -251,6 +251,10 @@ static mut YIELD_SWITCHES: u64 = 0;
 static mut COW_SHARED: u64 = 0;
 static mut COW_COPIED: u64 = 0;
 static mut COW_FILLED: u64 = 0;
+/// Mappings created and removed through `mem_map`/`mem_unmap`, so a test can say
+/// how many of them happened instead of trusting the program's own arithmetic.
+static mut MAPS: u64 = 0;
+static mut UNMAPS: u64 = 0;
 /// Frames the last fork took, which must all be page tables (`specs/cow.md` C2).
 static mut FORK_FRAMES: u64 = 0;
 
@@ -2218,6 +2222,65 @@ pub fn touch_user_range(start: u64, end: u64, for_write: bool) -> bool {
     true
 }
 
+/// `mem_map`: an anonymous region in the running process's own space.
+///
+/// The arguments are already decoded; the rules live in
+/// `specs/syscall-ofs.md` §7.7 and `specs/vma.md` §3.5, and the space refuses
+/// anything it cannot honour with a [`MapError`] the syscall layer turns into
+/// `-errno`.
+pub fn mem_map(hint: u64, len: u64, write: bool, execute: bool, fixed: bool) -> Result<u64, MapError> {
+    // SAFETY: single-threaded under the kernel lock; the caller is the running
+    // context's process.
+    unsafe {
+        let group = (*process(crate::cpu::percpu::current())).group as usize;
+        let Some(space) = (*process(group)).space.as_mut() else {
+            return Err(MapError::NoMemory);
+        };
+        let address = space.map_anonymous(hint, len, write, execute, fixed)?;
+        MAPS += 1;
+        console::print("[ofs-kernel] sched: pid ");
+        console::print_dec(current_pid());
+        console::print(" mmap ");
+        console::print_hex(address);
+        console::print(": ");
+        console::print_dec(space.regions().len() as u64);
+        console::print(" region(s), ");
+        console::print_dec(space.table_count());
+        console::println(" page table(s)");
+        Ok(address)
+    }
+}
+
+/// `mem_unmap`: takes a range away from the running process's space.
+///
+/// The entries the range had are gone from the tables, so the TLB is flushed here
+/// rather than inside the space: this is the one caller that unmaps the space the
+/// CPU is currently using, and a stale translation would let a program read a frame
+/// that is already back in the allocator (`specs/vma.md` V6, V7).
+pub fn mem_unmap(address: u64, len: u64) -> Result<(), MapError> {
+    // SAFETY: single-threaded under the kernel lock; the caller is the running
+    // context's process.
+    unsafe {
+        let group = (*process(crate::cpu::percpu::current())).group as usize;
+        let Some(space) = (*process(group)).space.as_mut() else {
+            return Err(MapError::Invalid);
+        };
+        space.unmap(address, len)?;
+        UNMAPS += 1;
+        console::print("[ofs-kernel] sched: pid ");
+        console::print_dec(current_pid());
+        console::print(" munmap ");
+        console::print_hex(address);
+        console::print(": ");
+        console::print_dec(space.regions().len() as u64);
+        console::print(" region(s), ");
+        console::print_dec(space.table_count());
+        console::println(" page table(s)");
+    }
+    paging::flush_tlb_current();
+    Ok(())
+}
+
 /// Called by the exception dispatcher when the fault came from ring 3. Ends only
 /// the process that took it (`specs/scheduler.md` S15).
 pub fn fault_current(vector: u64) -> ! {
@@ -3618,6 +3681,169 @@ pub fn cow_self_test() {
     }
 
     console::println("[ofs-kernel] cow self test passed");
+}
+
+/// The self test for regions, `mmap` and `munmap` (`specs/vma.md` §5).
+///
+/// Two runs of `user/vm.asm`, and the second is the one that counts. The first run
+/// is what makes the heap big enough to hold 131 072 page states — the arena never
+/// gives a frame back (`specs/heap.md`) — so a frame count compared across it would
+/// be a measurement of the allocator's first growth, not of the mappings. The
+/// second run makes the same requests against an arena that already has room, and
+/// only there does "the frames came back" mean the ranges gave theirs back.
+///
+/// Everything the program cannot see is asserted here: how many mappings were
+/// created and removed, how many pages were filled, and that each run ended with
+/// one clean parent and two children killed by a page fault.
+pub fn vm_self_test() {
+    console::println("[ofs-kernel] sched: vm self test");
+
+    let mut after_first = None;
+    for run_index in 0..2 {
+        // SAFETY: single-threaded, and the previous run has finished.
+        unsafe {
+            OUTCOME_COUNT = 0;
+            MAPS = 0;
+            UNMAPS = 0;
+            COW_SHARED = 0;
+            COW_COPIED = 0;
+            COW_FILLED = 0;
+        }
+
+        let free_before = frame::stats().1;
+        let heap_before = crate::mem::heap::check();
+
+        if create(user::VM_IMAGE, false).is_none() {
+            crate::panic::panic_now("cannot create the vm test process");
+        }
+        run();
+
+        let free_after = frame::stats().1;
+        let heap_after = crate::mem::heap::check();
+        let (shared, copied, filled) = cow_stats();
+        let (maps, unmaps) = unsafe { (MAPS, UNMAPS) };
+
+        console::print("[ofs-kernel] sched: vm run ");
+        console::print_dec(run_index + 1);
+        console::print(": ");
+        console::print_dec(maps);
+        console::print(" mapping(s), ");
+        console::print_dec(unmaps);
+        console::print(" removed, ");
+        console::print_dec(filled);
+        console::print(" page(s) filled, ");
+        console::print_dec(copied);
+        console::print(" copied, ");
+        console::print_dec(shared);
+        console::print(" shared, frames ");
+        console::print_dec(free_before);
+        console::print(" -> ");
+        console::print_dec(free_after);
+        console::print(", heap ");
+        console::print_dec(heap_before.0);
+        console::print("/");
+        console::print_dec(heap_before.1);
+        console::print(" -> ");
+        console::print_dec(heap_after.0);
+        console::print("/");
+        console::print_dec(heap_after.1);
+        console::println("");
+
+        // --- the outcomes ---------------------------------------------------
+        let outcomes = outcomes();
+        let mut parent_clean = 0u64;
+        let mut killed = 0u64;
+        for outcome in outcomes {
+            console::print("[ofs-kernel] sched: pid ");
+            console::print_dec(outcome.pid);
+            if outcome.faulted {
+                console::print(" faulted, vector ");
+                console::print_dec(outcome.value);
+                console::println("");
+                if outcome.value != 14 {
+                    crate::panic::panic_now("a vm test process died of something other than a page fault");
+                }
+                killed += 1;
+            } else {
+                console::print(" exited with status ");
+                console::print_dec(outcome.value);
+                console::println("");
+                if outcome.value != 0 {
+                    crate::panic::panic_now("the vm test process reported a failed check");
+                }
+                parent_clean += 1;
+            }
+        }
+        // One program that exited cleanly, and the two children it forked: the
+        // hole reader and the one that exec'd (`specs/vma.md` V6, V9, V11).
+        if parent_clean != 1 || killed != 2 {
+            crate::panic::panic_now("the vm test did not end with one clean exit and two faults");
+        }
+
+        // --- the counters ---------------------------------------------------
+        // Four mappings the program made: three it placed itself or asked for, and
+        // the half-gigabyte promise. The five refusals are not mappings and must not
+        // be counted, which is also what makes this number a check on the refusals.
+        if maps != 4 {
+            crate::panic::panic_now("the vm test did not make exactly four mappings");
+        }
+        // Six ranges given back: the middle page of the first mapping, its two
+        // halves, the second mapping, the fixed one and the big one. The seventh
+        // `munmap` names a range that is already gone and must be refused.
+        if unmaps != 6 {
+            crate::panic::panic_now("the vm test did not remove exactly six ranges");
+        }
+        // Four pages the program asked for, filled on first touch, and one the
+        // kernel wrote for `exec`: its argument block, on the child's new stack. A
+        // mapping that filled its pages eagerly would move this number by 131 072.
+        if filled != 5 {
+            crate::panic::panic_now("the vm test did not fill exactly the pages it touched");
+        }
+        // Exactly one page copied: the parent's `.bss`, the first time the kernel
+        // stores a child's status into it. The fork shared that page read-only, and
+        // the store is the write that separates them -- the same path the cow test
+        // proves, reached here because a `proc_wait` writes into the caller's memory
+        // (`specs/cow.md` C4). Neither child wrote to a shared page before it died,
+        // so a second copy would be a write nobody asked for.
+        if copied != 1 {
+            crate::panic::panic_now("the vm test did not copy exactly the page a wait wrote into");
+        }
+        if shared == 0 {
+            crate::panic::panic_now("the vm test forked and shared nothing");
+        }
+
+        if run_index == 1 {
+            // V6, V7, V12: the same requests against an arena that already has the
+            // room, so both counters must land exactly where the first run left
+            // them. A range that kept a frame, or a page table that was emptied and
+            // not freed, moves one of the two.
+            let (free_first, heap_first) = after_first.expect("the first run recorded itself");
+            if free_after != free_first {
+                console::print("[ofs-kernel] sched: frames went from ");
+                console::print_dec(free_first);
+                console::print(" to ");
+                console::print_dec(free_after);
+                console::println(" free between two identical runs");
+                crate::panic::panic_now("the vm test leaked frames");
+            }
+            if heap_after != heap_first {
+                console::print("[ofs-kernel] sched: heap went from ");
+                console::print_dec(heap_first.0);
+                console::print("/");
+                console::print_dec(heap_first.1);
+                console::print(" to ");
+                console::print_dec(heap_after.0);
+                console::print("/");
+                console::print_dec(heap_after.1);
+                console::println(" between two identical runs");
+                crate::panic::panic_now("the vm test changed the heap");
+            }
+        } else {
+            after_first = Some((free_after, heap_after));
+        }
+    }
+
+    console::println("[ofs-kernel] vm self test passed");
 }
 
 /// How many pages the last cow test shared, copied and filled.

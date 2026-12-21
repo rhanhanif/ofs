@@ -678,6 +678,12 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     // creates processes in the middle of the list renumbers them all.
     sched::cow_self_test();
 
+    // --- 8h2. the memory a program asks for --------------------------------
+    // After the cow test and before the other CPUs, for the same reason: it forks,
+    // and a test that creates processes in the middle of the list renumbers the
+    // pids every marker above names (`specs/vma.md` §5).
+    sched::vm_self_test();
+
     // --- 8i. the other CPUs -------------------------------------------------
     sched::smp_self_test(bi);
 

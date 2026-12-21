@@ -36,6 +36,8 @@ const SYS_PROC_EXEC: u64 = 0x0003;
 const SYS_PROC_WAIT: u64 = 0x0004;
 const SYS_PROC_GETPID: u64 = 0x0005;
 const SYS_PROC_LIST: u64 = 0x0007;
+const SYS_MEM_MAP: u64 = 0x0010;
+const SYS_MEM_UNMAP: u64 = 0x0011;
 const SYS_THREAD_CREATE: u64 = 0x0020;
 const SYS_THREAD_EXIT: u64 = 0x0021;
 const SYS_THREAD_YIELD: u64 = 0x0022;
@@ -60,10 +62,22 @@ const SYS_LOG_WRITE: u64 = 0x0900;
 // failed" and left the reason to its caller would be a filesystem whose failures
 // cannot be tested.
 
+const ENOMEM: i64 = -5;
 const EFAULT: i64 = -7;
 const EINVAL: i64 = -11;
 const ENOSYS: i64 = -16;
 const ECHILD: i64 = -18;
+
+// --- `mem_map` flags and protections (specs/syscall-ofs.md §7.7) -------------
+//
+// Linux's numbers, so a program that knows them does not have to learn a second
+// set. `PROT_READ` is not checked against a mapping: an entry that is present is
+// readable, so a region that allows anything at all allows reads.
+const PROT_READ: u64 = 1 << 0;
+const PROT_WRITE: u64 = 1 << 1;
+const PROT_EXEC: u64 = 1 << 2;
+const MAP_FIXED: u64 = 0x10;
+const MAP_ANONYMOUS: u64 = 0x20;
 
 /// The registers a syscall sees, in the order the assembly stub stores them.
 ///
@@ -656,6 +670,10 @@ fn dispatch_locked(args: *const SyscallArgs) -> u64 {
         SYS_PROC_WAIT => proc_wait(args.a1, args.a2, args.a3),
         SYS_PROC_GETPID => sched::current_pid(),
         SYS_PROC_LIST => proc_list(args.a1, args.a2),
+        // The two that answer with a sign: an address is never zero, so a negative
+        // result is the only way a caller hears "no" (`specs/syscall-ofs.md` §7.7).
+        SYS_MEM_MAP => mem_map(args.a1, args.a2, args.a3, args.a4, args.a5, args.a6) as u64,
+        SYS_MEM_UNMAP => mem_unmap(args.a1, args.a2) as u64,
         SYS_THREAD_CREATE => thread_create(args.a1),
         SYS_THREAD_EXIT => sched::exit_thread(args.a1),
         SYS_THREAD_YIELD => sched::thread_yield(),
@@ -673,6 +691,66 @@ fn dispatch_locked(args: *const SyscallArgs) -> u64 {
         SYS_TTY_WRITE => tty_write(args.a1, args.a2),
         SYS_LOG_WRITE => log_write(args.a1 as u32, args.a2, args.a3),
         _ => ENOSYS as u64,
+    }
+}
+
+/// `mem_map`: create an anonymous mapping, or explain why not.
+///
+/// The arguments are Linux's `mmap`, minus the parts v0.1 does not implement: a
+/// file behind the pages (`MAP_ANONYMOUS` is required) and a hint that may be
+/// ignored (`MAP_FIXED` or nothing). Everything the space refuses comes back as
+/// `-errno` rather than zero, and a successful address is never zero, so a caller
+/// can tell the two apart by the sign (`specs/syscall-ofs.md` §7.7).
+fn mem_map(hint: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
+    // A flag this kernel does not implement is a promise it cannot keep, and a
+    // program that asked for it would rather be told than silently get less.
+    if flags & !(MAP_FIXED | MAP_ANONYMOUS) != 0 {
+        return EINVAL;
+    }
+    // `PROT_NONE` is refused rather than approximated. A present page is readable
+    // on x86_64 and there is no bit that says otherwise, so a region every access
+    // must fault on would have to be a region with no entry at all -- which is a
+    // guard page, and belongs to the slice that can also `mprotect` one
+    // (`specs/vma.md` §7).
+    if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0
+        || prot & (PROT_READ | PROT_WRITE | PROT_EXEC) == 0
+    {
+        return EINVAL;
+    }
+    // The one kind of mapping there is. A file behind the pages is a slice of its
+    // own, because it has a backing store to specify (`specs/vma.md` §7).
+    if flags & MAP_ANONYMOUS == 0 {
+        return ENOSYS;
+    }
+    if fd != 0 || off != 0 {
+        return EINVAL;
+    }
+    let write = prot & PROT_WRITE != 0;
+    let execute = prot & PROT_EXEC != 0;
+    let fixed = flags & MAP_FIXED != 0;
+    match sched::mem_map(hint, len, write, execute, fixed) {
+        Ok(address) => address as i64,
+        Err(error) => map_errno(error),
+    }
+}
+
+/// `mem_unmap`: remove a range, and release what it held.
+fn mem_unmap(address: u64, len: u64) -> i64 {
+    match sched::mem_unmap(address, len) {
+        Ok(()) => 0,
+        Err(error) => map_errno(error),
+    }
+}
+
+/// The `-errno` a refused mapping answers with.
+fn map_errno(error: crate::mem::address_space::MapError) -> i64 {
+    use crate::mem::address_space::MapError;
+    match error {
+        // An argument the kernel will not guess at.
+        MapError::Invalid => EINVAL,
+        // A range that cannot be placed: no room, or `MAP_FIXED` over somebody
+        // else's mapping.
+        MapError::NoMemory => ENOMEM,
     }
 }
 

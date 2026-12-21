@@ -62,15 +62,21 @@ pub enum Page {
     Shared,
 }
 
-/// Where a region's pages come from.
+/// Why a mapping or an unmapping was refused.
+///
+/// The two answers are different failures, and a caller acts on them differently:
+/// `Invalid` is a call the program got wrong, `NoMemory` is a call that was right
+/// and could not be served. The syscall layer turns them into `-EINVAL` and
+/// `-ENOMEM` (`specs/vma.md` §3.5, §3.6).
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    /// Filled by the ELF loader from a segment.
-    Image,
-    /// The stack: promised, zeroed on first touch.
-    Stack,
-    /// `mmap` with `MAP_ANONYMOUS`: promised, zeroed on first touch.
-    Anonymous,
+pub enum MapError {
+    /// An argument the kernel will not guess at: a length of zero, an unaligned
+    /// address, a hint without `MAP_FIXED`, or a `munmap` of something that is not
+    /// entirely mapped.
+    Invalid,
+    /// A well-formed range that cannot be served: no gap in the covered gigabyte
+    /// large enough, or `MAP_FIXED` over somebody else's mapping.
+    NoMemory,
 }
 
 /// One range of a process's memory.
@@ -79,7 +85,6 @@ pub struct Region {
     pages: u32,
     write: bool,
     execute: bool,
-    kind: Kind,
     state: Vec<Page>,
 }
 
@@ -104,16 +109,6 @@ impl Region {
         self.write
     }
 
-    /// Whether the region allows instruction fetch.
-    pub fn execute(&self) -> bool {
-        self.execute
-    }
-
-    /// Where the pages come from.
-    pub fn kind(&self) -> Kind {
-        self.kind
-    }
-
 }
 
 /// One process's view of memory.
@@ -126,8 +121,6 @@ pub struct AddressSpace {
     pd: u64,
     /// The regions, sorted by `base` and never overlapping (`specs/vma.md` V1).
     regions: Vec<Region>,
-    /// The address the next kernel-chosen `mmap` will end at.
-    mmap_top: u64,
 }
 
 impl AddressSpace {
@@ -171,7 +164,6 @@ impl AddressSpace {
             pdpt,
             pd,
             regions: Vec::new(),
-            mmap_top: MMAP_TOP,
         })
     }
 
@@ -254,6 +246,24 @@ impl AddressSpace {
         true
     }
 
+    /// How many page tables this space holds: the top level, the low half's
+    /// directory-pointer table, the directory that covers the gigabyte, and one per
+    /// 2 MiB area that has a present page in it.
+    ///
+    /// This is what `munmap` gives back (`specs/vma.md` V7): a mapping of 512 MiB
+    /// with a page in it is 256 tables, and removing it must leave the count where
+    /// it was. A count only a destroyed space could be asked about would make "the
+    /// emptied table was freed" a claim nothing could check.
+    pub fn table_count(&self) -> u64 {
+        let mut count = 3;
+        for index in 0..512 {
+            if paging::table_get(self.pd, index) & paging::ENTRY_PRESENT != 0 {
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// The regions of this space, sorted by base.
     pub fn regions(&self) -> &[Region] {
         &self.regions
@@ -297,14 +307,7 @@ impl AddressSpace {
     /// If the range is empty, unaligned, outside the covered gigabyte, or overlaps
     /// a region that is already there. All three are kernel bugs, and the message
     /// carries the address (`specs/vma.md` V13).
-    pub fn add_region(
-        &mut self,
-        base: u64,
-        pages: u32,
-        write: bool,
-        execute: bool,
-        kind: Kind,
-    ) -> usize {
+    pub fn add_region(&mut self, base: u64, pages: u32, write: bool, execute: bool) -> usize {
         if pages == 0
             || base % paging::PAGE_SIZE != 0
             || base >= COVERED_END
@@ -331,11 +334,233 @@ impl AddressSpace {
                 pages,
                 write,
                 execute,
-                kind,
                 state,
             },
         );
         index
+    }
+
+    /// Whether any region overlaps the half-open range `[base, end)`.
+    fn overlaps(&self, base: u64, end: u64) -> bool {
+        self.regions
+            .iter()
+            .any(|region| region.base < end && base < region.end())
+    }
+
+    /// The highest address below the top of the covered gigabyte where `len` bytes
+    /// fit between the regions that are already there.
+    ///
+    /// The walk is stateless: it starts at the top every time and steps below every
+    /// region in its way. Remembering where the last mapping ended would be a
+    /// second copy of the answer, and a `munmap` in the middle would leave it
+    /// pointing into a hole (`specs/vma.md` §3.5).
+    ///
+    /// Each step lowers `top` to the base of a region strictly below the last one,
+    /// so the loop runs once per region at worst.
+    fn place(&self, len: u64) -> Result<u64, MapError> {
+        let mut top = MMAP_TOP;
+        for region in self.regions.iter().rev() {
+            if top < len {
+                return Err(MapError::NoMemory);
+            }
+            let candidate = top - len;
+            if candidate >= region.end() {
+                return Ok(candidate);
+            }
+            top = region.base();
+        }
+        if top < len {
+            return Err(MapError::NoMemory);
+        }
+        Ok(top - len)
+    }
+
+    /// Maps `len` bytes of anonymous memory, every page promised and none
+    /// allocated, and returns the base it used.
+    ///
+    /// The rules are `specs/vma.md` §3.5: `len` rounds up, `hint` is only honoured
+    /// with `MAP_FIXED`, and a `MAP_FIXED` over a mapping is refused rather than
+    /// clobbering it.
+    pub fn map_anonymous(
+        &mut self,
+        hint: u64,
+        len: u64,
+        write: bool,
+        execute: bool,
+        fixed: bool,
+    ) -> Result<u64, MapError> {
+        if len == 0 {
+            return Err(MapError::Invalid);
+        }
+        let Some(len) = len.checked_add(paging::PAGE_SIZE - 1) else {
+            return Err(MapError::Invalid);
+        };
+        let len = len & !(paging::PAGE_SIZE - 1);
+        if len / paging::PAGE_SIZE > u32::MAX as u64 {
+            return Err(MapError::NoMemory);
+        }
+        let pages = (len / paging::PAGE_SIZE) as u32;
+
+        let base = if fixed {
+            // A named address is a promise, so anything that cannot be honoured
+            // exactly is refused: unaligned, outside the gigabyte, or already
+            // mapped (`specs/vma.md` §3.5).
+            if hint % paging::PAGE_SIZE != 0 || hint >= COVERED_END {
+                return Err(MapError::NoMemory);
+            }
+            let Some(end) = hint.checked_add(len) else {
+                return Err(MapError::NoMemory);
+            };
+            if end > COVERED_END || self.overlaps(hint, end) {
+                return Err(MapError::NoMemory);
+            }
+            hint
+        } else {
+            // A hint without `MAP_FIXED` may be ignored, and a promise the kernel
+            // cannot keep silently is not one it should make.
+            if hint != 0 {
+                return Err(MapError::Invalid);
+            }
+            self.place(len)?
+        };
+
+        // `add_region` re-checks the range, so a mis-computed `base` panics here
+        // instead of corrupting the list (`specs/vma.md` V13).
+        let region = self.add_region(base, pages, write, execute);
+        for page in 0..pages as usize {
+            self.promise_page(region, page);
+        }
+        Ok(base)
+    }
+
+    /// Takes `[address, address + len)` away from this space, releasing every frame
+    /// and every page table the range was the last user of.
+    ///
+    /// The rules are `specs/vma.md` §3.6: the whole range must be mapped, and a
+    /// range that covers part of a region splits or shortens it. Nothing is removed
+    /// until the whole range is known to be mapped, because a half-done `munmap` is
+    /// a leak the caller cannot see.
+    pub fn unmap(&mut self, address: u64, len: u64) -> Result<(), MapError> {
+        if address % paging::PAGE_SIZE != 0 || len == 0 {
+            return Err(MapError::Invalid);
+        }
+        let Some(len) = len.checked_add(paging::PAGE_SIZE - 1) else {
+            return Err(MapError::Invalid);
+        };
+        let len = len & !(paging::PAGE_SIZE - 1);
+        let Some(end) = address.checked_add(len) else {
+            return Err(MapError::Invalid);
+        };
+        if end > COVERED_END {
+            return Err(MapError::Invalid);
+        }
+
+        // 1. Every page of the range must belong to a region. The walk jumps from
+        //    one region end to the next, so it is one step per region the range
+        //    touches, not one per page.
+        let mut cursor = address;
+        while cursor < end {
+            let Some(region) = self.region_for(cursor) else {
+                return Err(MapError::Invalid);
+            };
+            let next = self.regions[region].end();
+            cursor = if next < end { next } else { end };
+        }
+
+        // 2. Clear the entries and give the frames back. The regions are still
+        //    whole at this point, so `locate` is valid for every page.
+        let mut cursor = address;
+        while cursor < end {
+            if let Some((region, page)) = self.locate(cursor) {
+                self.clear_page(region, page);
+            }
+            cursor += paging::PAGE_SIZE;
+        }
+
+        // 3. Reshape the list: remove, shorten or split every region the range
+        //    touched. Nothing is inserted before `index`, so the loop only has to
+        //    skip the tail a split leaves behind.
+        let mut index = 0;
+        while index < self.regions.len() {
+            let base = self.regions[index].base;
+            let region_end = self.regions[index].end();
+            if region_end <= address || base >= end {
+                index += 1;
+                continue;
+            }
+            let low = if base > address { base } else { address };
+            let high = if region_end < end { region_end } else { end };
+            let head_pages = ((low - base) / paging::PAGE_SIZE) as usize;
+            let tail_pages = ((region_end - high) / paging::PAGE_SIZE) as usize;
+            let region_pages = self.regions[index].pages as usize;
+            if head_pages == 0 && tail_pages == 0 {
+                self.regions.remove(index);
+                continue;
+            }
+            if head_pages == 0 {
+                // The range starts at the region's base: what is left moves up.
+                self.regions[index]
+                    .state
+                    .drain(..region_pages - tail_pages);
+                self.regions[index].base = high;
+                self.regions[index].pages = tail_pages as u32;
+                index += 1;
+                continue;
+            }
+            if tail_pages == 0 {
+                // The range ends at the region's end: shorten it from the tail.
+                self.regions[index].pages = head_pages as u32;
+                self.regions[index].state.truncate(head_pages);
+                index += 1;
+                continue;
+            }
+            // The range is in the middle: the head stays, the tail becomes a new
+            // region with the same permissions. `rest` holds the removed pages
+            // followed by the tail, so the tail starts `removed` pages in.
+            let removed = region_pages - head_pages - tail_pages;
+            let mut rest: Vec<Page> = self.regions[index].state.split_off(head_pages);
+            let tail = rest.split_off(removed);
+            let write = self.regions[index].write;
+            let execute = self.regions[index].execute;
+            self.regions[index].pages = head_pages as u32;
+            self.regions.insert(
+                index + 1,
+                Region {
+                    base: high,
+                    pages: tail_pages as u32,
+                    write,
+                    execute,
+                    state: tail,
+                },
+            );
+            index += 2;
+        }
+
+        // 4. Free the page tables the range emptied. One check per 2 MiB area, not
+        //    per page, so a 512 MiB `munmap` scans each table once (`V7`).
+        let mut area = address & !(paging::PAGE_SIZE * 512 - 1);
+        while area < end {
+            self.free_table_if_empty(area);
+            area += paging::PAGE_SIZE * 512;
+        }
+        Ok(())
+    }
+
+    /// Clears one page's entry and releases the frame it mapped.
+    fn clear_page(&mut self, region: usize, page: usize) {
+        let address = self.regions[region].base + page as u64 * paging::PAGE_SIZE;
+        match self.regions[region].state[page] {
+            Page::Absent | Page::Promise => {}
+            Page::Private | Page::Shared => {
+                if let Some(phys) = self.page_phys(region, page) {
+                    frame::release(phys);
+                }
+            }
+        }
+        self.regions[region].state[page] = Page::Absent;
+        if let Some(table) = self.existing_table(address) {
+            paging::table_set(table, paging::pt_index(address), 0);
+        }
     }
 
     /// Creates the stack region and promises every page of it.
@@ -343,7 +568,7 @@ impl AddressSpace {
     /// Returns the region index, or `None` when the region could not be recorded
     /// (which can only be the heap failing).
     pub fn promise_stack(&mut self) -> Option<usize> {
-        let region = self.add_region(user::STACK_BASE, STACK_PAGES, true, false, Kind::Stack);
+        let region = self.add_region(user::STACK_BASE, STACK_PAGES, true, false);
         for page in 0..self.regions[region].pages as usize {
             self.promise_page(region, page);
         }
@@ -509,14 +734,13 @@ impl AddressSpace {
     /// cannot be completed leaves no frame behind.
     pub fn clone_space(&mut self) -> Option<Self> {
         let mut copy = Self::new()?;
-        copy.mmap_top = self.mmap_top;
 
         for region in 0..self.regions.len() {
-            let (base, pages, write, execute, kind) = {
+            let (base, pages, write, execute) = {
                 let region = &self.regions[region];
-                (region.base, region.pages, region.write, region.execute, region.kind)
+                (region.base, region.pages, region.write, region.execute)
             };
-            let child = copy.add_region(base, pages, write, execute, kind);
+            let child = copy.add_region(base, pages, write, execute);
             for page in 0..pages as usize {
                 match self.regions[region].state[page] {
                     Page::Absent => {}

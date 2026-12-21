@@ -76,6 +76,11 @@ pub const STRESS_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/stress
 /// What a stress child becomes when it execs: silent, and immediate.
 pub const STRESSCHILD_IMAGE: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/stresschild.elf"));
+/// The program that maps, unmaps and forks, and the child it becomes. The child is
+/// in [`IMAGES`] because `exec` resolves through the namespace; the parent is not,
+/// because the kernel's own test creates it (`specs/vma.md` §5).
+pub const VM_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vm.elf"));
+pub const VMCHILD_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vmchild.elf"));
 
 /// How long the stress image was built to run, in seconds.
 ///
@@ -126,4 +131,5 @@ pub const IMAGES: &[Image] = &[
     // Its name is in the namespace because `proc_exec` resolves through the
     // namespace, not through this table (`specs/resilience.md` R11).
     Image { name: "stresschild", bytes: STRESSCHILD_IMAGE },
+    Image { name: "vmchild", bytes: VMCHILD_IMAGE },
 ];

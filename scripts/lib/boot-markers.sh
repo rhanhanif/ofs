@@ -281,6 +281,87 @@ check_kernel() {
     check_absent "$log" "pagefault: an address outside the window was served" || fail=1
     check_marker "$log" "[ofs-kernel] cow self test passed" || fail=1
 
+    # --- the memory a program asks for: regions, mmap and munmap -----------
+    # specs/vma.md §5 maps each marker to the requirement it proves. The program
+    # runs twice, and the second run is the one that can be compared with itself:
+    # the first grows the heap to hold 131 072 page states.
+    # V4/§3.4: a mapping the kernel placed, page-aligned, above the stack and
+    # inside the covered gigabyte.
+    check_marker "$log" "[ofs-user pid 31] vm: mmap returned a page-aligned address in the mmap area" || fail=1
+    # §3.4: successive placings grow downwards and stay adjacent.
+    check_marker "$log" "[ofs-user pid 31] vm: the next mapping went below the first one" || fail=1
+    # V4: MAP_FIXED puts the region where it was asked to.
+    check_marker "$log" "[ofs-user pid 31] vm: MAP_FIXED mapped the address it was given" || fail=1
+    # V5: half a gigabyte of promise on a machine with 128 MiB. An `mmap` that
+    # allocated its pages here would have answered -ENOMEM instead.
+    check_marker "$log" "[ofs-user pid 31] vm: half a gigabyte of promise cost no frame" || fail=1
+    # V4: a range that cannot be placed is refused, and MAP_FIXED over somebody
+    # else's mapping does not clobber it.
+    check_marker "$log" "[ofs-user pid 31] vm: a mapping that cannot be placed answered ENOMEM" || fail=1
+    check_marker "$log" "[ofs-user pid 31] vm: MAP_FIXED over a mapping was refused and the mapping survived" || fail=1
+    # V4: the arguments the kernel will not guess at.
+    check_marker "$log" "[ofs-user pid 31] vm: every argument the kernel cannot honour was refused" || fail=1
+    # V5: the first touch of a promised page fills it, and the fill is zeroes.
+    check_marker "$log" "[ofs-user pid 31] vm: two written pages kept what was written" || fail=1
+    check_marker "$log" "[ofs-user pid 31] vm: an untouched page read as zero" || fail=1
+    # V6: an unmap in the middle splits the region and leaves both halves usable.
+    check_marker "$log" "[ofs-user pid 31] vm: munmap split a mapping in the middle" || fail=1
+    # V6/V9: the hole is really a hole -- a child that reads it is killed by the
+    # fault handler, with the vector the kernel names.
+    check_marker "$log" "[ofs-user pid 31] vm: a read of the hole killed the child with a page fault" || fail=1
+    check_marker "$log" "[ofs-kernel] sched: pid 32 faulted, vector 14" || fail=1
+    # V11: `exec` builds a new space from the new image's segments. The child that
+    # becomes `vmchild` looks for the parent's fixed mapping and dies instead of
+    # finding it (`user/vmchild.asm`).
+    check_marker "$log" "[ofs-user pid 31] vm: exec did not carry the old program's mapping over" || fail=1
+    check_marker "$log" "[ofs-kernel] sched: pid 33 faulted, vector 14" || fail=1
+    # V8/V10: the forks shared the parent's present pages, and its own values
+    # survived both children.
+    check_marker "$log" "[ofs-user pid 31] vm: the image still maps its own regions after the child ran" || fail=1
+    # V6/V7: the ranges gave their frames back.
+    check_marker "$log" "[ofs-user pid 31] vm: munmap returned every frame it took" || fail=1
+    # V6/V7/V12: the counters, read out of the line by name and exact. Four
+    # mappings, six ranges removed, five pages filled (four the program asked for
+    # and one the kernel wrote for `exec`), one page copied (the `.bss` a wait
+    # stores into), ten pages shared by the two forks. Both runs must print it, and
+    # the frame count must be the same before and after each.
+    #
+    # The frame total is not a constant: it is what the firmware and the direct map
+    # left over, and it differs between UEFI, BIOS and the ISO. What must hold is
+    # that each run's own numbers are equal before and after, so both are read out
+    # of the line and compared with each other.
+    vm_runs=0
+    vm_leaks=0
+    while IFS= read -r line; do
+        if [[ "$line" =~ sched:\ vm\ run\ [12]:\ 4\ mapping\(s\),\ 6\ removed,\ 5\ page\(s\)\ filled,\ 1\ copied,\ 10\ shared,\ frames\ ([0-9]+)\ -\>\ ([0-9]+),\ heap\ ([0-9]+)/([0-9]+)\ -\>\ ([0-9]+)/([0-9]+) ]]; then
+            vm_runs=$((vm_runs + 1))
+            if [[ "${BASH_REMATCH[1]}" != "${BASH_REMATCH[2]}" ]]; then
+                echo "  FAIL a vm run took frames: ${BASH_REMATCH[1]} -> ${BASH_REMATCH[2]}"
+                vm_leaks=1
+            fi
+            if [[ "${BASH_REMATCH[3]}/${BASH_REMATCH[4]}" != "${BASH_REMATCH[5]}/${BASH_REMATCH[6]}" ]]; then
+                echo "  FAIL a vm run changed the heap: ${BASH_REMATCH[3]}/${BASH_REMATCH[4]} -> ${BASH_REMATCH[5]}/${BASH_REMATCH[6]}"
+                vm_leaks=1
+            fi
+        fi
+    done < <(grep 'sched: vm run ' "$log")
+    if [[ "$vm_runs" -eq 2 && "$vm_leaks" -eq 0 ]]; then
+        echo "  ok   both vm runs made 4 mappings, removed 6 and returned every frame"
+    elif [[ "$vm_runs" -ne 2 ]]; then
+        echo "  FAIL the vm counters line is not what two identical runs must print"
+        fail=1
+    else
+        fail=1
+    fi
+    # V7: the tables a range used are given back. The last `munmap` of each run has
+    # emptied every area the program's mappings were in, so the space is down to the
+    # three regions the loader made and the two tables they need -- five, with the
+    # two top levels and the directory. A `munmap` that only cleared entries would
+    # leave two empty tables behind and this number would be seven.
+    check_marker_count "$log" "[ofs-kernel] sched: pid 31 munmap 0x0000000010000000: 3 region(s), 5 page table(s)" 1 || fail=1
+    check_marker_count "$log" "[ofs-kernel] sched: pid 34 munmap 0x0000000010000000: 3 region(s), 5 page table(s)" 1 || fail=1
+    check_marker "$log" "[ofs-kernel] vm self test passed" || fail=1
+
     # --- exec: replacing a process's image ---------------------------------
     # specs/exec.md §5 maps each marker to the requirement it proves.
     # E1/E4: the child became a different image in a different address space.
@@ -319,7 +400,7 @@ check_kernel() {
     # --- ramfs: the namespace and the file calls ---------------------------
     # specs/ramfs.md §5 maps each marker to the requirement it proves.
     # F4: the boot seed set, in the order it was created.
-    check_marker "$log" "[ofs-kernel] fs: 9 entries, 7 of them images" || fail=1
+    check_marker "$log" "[ofs-kernel] fs: 10 entries, 8 of them images" || fail=1
     # F10/F16: a name selected a file, and what was read was what it holds.
     check_marker "$log" "[ofs-user pid 9] read the seeded file" || fail=1
     # F15: the offset moved with the seek, not with something else.
@@ -636,8 +717,10 @@ check_kernel() {
     # M5/M6/M8: four writers' bytes each arrived exactly as often as sent, and
     # the kernel says the pipe holds the expected total. A missing lock shows up
     # as a wrong count here rather than as a hang.
-    check_marker "$log" "[ofs-user pid 31] smp: counts 0x11 0x22 0x33 0x44 total 0x00c0 00c0 00c0 00c0 0300" || fail=1
-    check_marker "$log" "[ofs-user pid 31] smp: every writer's byte arrived exactly as often as it was sent" || fail=1
+    # The pid follows the vm test's six: the smp program is created after it, so a
+    # test that adds processes moves this number and nothing else.
+    check_marker "$log" "[ofs-user pid 37] smp: counts 0x11 0x22 0x33 0x44 total 0x00c0 00c0 00c0 00c0 0300" || fail=1
+    check_marker "$log" "[ofs-user pid 37] smp: every writer's byte arrived exactly as often as it was sent" || fail=1
     check_marker "$log" "[ofs-kernel] sched: pid 31 exited with status 0" || fail=1
     # Per CPU: contexts, interrupts, timer ticks, preemptions, halts and APIC ID.
     # Every CPU has to show all of them, and each CPU's APIC ID must agree with
