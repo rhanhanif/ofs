@@ -207,8 +207,8 @@ before it proves it can write one.
 1. **Discovery, GPT, read.** Done. virtio-blk bring-up over modern PCI, one queue,
    read and write and flush; the protective MBR; the primary and backup GPT headers;
    the entry array; one log line per partition; the hash's four published vectors; the
-   mount that reads both superblocks; a scratch write, flush and read back; and a boot
-   with no device at all, which is the stress run.
+   mount that reads both superblocks and then walks all four trees; a scratch write,
+   flush and read back; and a boot with no device at all, which is the stress run.
 
    ```
    blake3: 0 bytes -> af1349b9f5f9a1a6a0404dea36dcc949
@@ -228,8 +228,13 @@ before it proves it can write one.
    ofsfs: primary superblock verifies, generation 1
    ofsfs: secondary superblock verifies, generation 1
    ofsfs: using the primary, generation 1 (the secondary says 1)
+   ofsfs: tree root: 6 nodes, 6 items (4 inode, 2 dirent)
+   ofsfs: tree subvolumes: 1 node, 1 item (1 subvolume)
+   ofsfs: tree free space: 1 node, 1 item (1 free run)
+   ofsfs: tree pending free: empty
+   ofsfs: 4 trees, 8 nodes, 8 items, every node's checksum verified
    ofsfs: mounted read-only, 64 KiB blocks, 128 blocks, uuid 0f535953-0001-4000-8000-0f5359530001
-   ofsfs: a superblock from the primary, generation 1, oldest live 1, no trees yet: roots 0 0 0 0
+   ofsfs: a superblock from the primary, generation 1, oldest live 1, roots 2 8 9 0
    ofsfs: 128 blocks is this device written out exactly
    vda0: a read of 1 sector(s) at 16384 is past the partition's 16384 sectors
    blk: the read past the partition's end was refused
@@ -289,12 +294,13 @@ before it proves it can write one.
    wait had lasted the time it claimed (`specs/tickless.md` T21). Waiting on the TSC
    instead, and asserting the wait, took 468 ms out of the boot.
 
-   The number is now **1 773 957–1 865 274 µs** over six runs at host load
-   0.84–1.10, against the 2 000 000 µs clause: the mount is inside the budget with at
-   least 135 ms of room in the worst run and 226 ms in the best, and the room is real
-   work removed rather than a test shortened. The spread across those six runs is
-   91 ms, and the slowest is the one taken at load 1.10 — which is why the range is
-   printed with the load beside it and never a single number. The margin is still reported as a range on every run, because an
+   The number is now **1 807 401–1 857 474 µs** over six runs at host load 1.12–1.48
+   with the walk inside it, against the 2 000 000 µs clause: 142–193 ms of room, 7–10 %.
+   Before the walk it was 1 773 957–1 865 274 µs, and the difference is the eight node
+   reads the walk adds — 48–52 ms, measured by timing it, not by subtracting two ranges
+   taken at different machine loads. The margin that made room for it was real work
+   removed rather than a test shortened (`specs/tickless.md` T21), and the range is
+   still printed with the load beside it and never as a single number, because an
    assertion that passes by three milliseconds is an assertion that will one day fail
    for a reason that has nothing to do with the change that broke it.
 
@@ -337,11 +343,11 @@ be one this repository cannot mount, and no unit test of either side would notic
    sector past the end of this partition is the first sector of the gap before the
    next one, and the disk would return it without complaint, so a boot that never
    asked would never know the check was there.
-3. **The first mount.** Done, as far as a format with no trees allows. The mount
-   reads both copies, runs F1's five checks in F1's order on each, picks the newer
-   generation (F2), refuses unknown feature bits (F3), and writes nothing (F4). The
-   hash came first because it had to: the superblock's checksum is BLAKE3, so there
-   was no verifying anything without it (commit 3a).
+3. **The first mount.** Done. The mount reads both copies, runs F1's five checks in
+   F1's order on each, picks the newer generation (F2), refuses unknown feature bits
+   (F3), and writes nothing (F4). The hash came first because it had to: the
+   superblock's checksum is BLAKE3, so there was no verifying anything without it
+   (commit 3a).
 
    What F1's *order* buys is now visible in two images rather than argued in prose. A
    magic byte damaged without the checksum being recomputed is a bad sector, and the
@@ -352,10 +358,23 @@ be one this repository cannot mount, and no unit test of either side would notic
    superblock` for a disk with one bad byte, which is the wrong diagnosis of a
    recoverable disk.
 
-   Still to come: the trees. A mounted filesystem here has four roots of zero and no
-   way to walk one, so `specs/ofsfs.md` §5.1's mount line promises the superblock and
-   nothing below it. Nothing writes either — `mount` is a reader, and the first
-   writer will be the commit that has a tree to write.
+   Then the trees. `specs/ofsfs.md` F10 makes the walk a requirement, so the mount
+   walks all four before it prints the word: every node's checksum verified before any
+   of its bytes is used, its kind against its level, its level against the depth it was
+   reached at, every item inside the block, every key in order and inside its parent's
+   range, every generation no newer than the superblock that names the tree, and no
+   block reached twice within one tree — that last one being the difference between a
+   walk and a hang. `ofsfs: mounted read-only` is now printed after that, which is what
+   makes the word mean the metadata was checked rather than one block was readable.
+
+   The image stopped being four zero roots at the same time: `scripts/mkdisk.py` writes
+   a root tree three levels deep, a subvolume tree and a free-space tree, so a walk that
+   handled leaves only, or that assumed depth 1, fails on the disk every run uses. The
+   counts in the marker list above are that image's, and a host reader written from
+   `specs/ofsfs.md` §7.1 alone printed them first.
+
+   Nothing writes either — `mount` is a reader, and the first writer will be the
+   commit that has a tree to write.
 
 Nothing in this slice writes to a disk beyond the scratch sector: `write` and
 `flush` exist and are exercised by writing that sector and reading it back, and the
@@ -388,6 +407,20 @@ built, booted, reverted; what the run said is quoted.
 | the version check removed | a version 2 superblock mounts: `using the primary, generation 1`, with the checksum verifying and the layout one field away from the one this kernel reads |
 | the magic checked before the checksum | one damaged magic byte is reported as `its magic is b0465346530d0a00, not a superblock` instead of `its checksum does not match`: a bad sector diagnosed as a foreign filesystem, which is the wrong answer for a disk that is merely damaged |
 | a request larger than the data frame refused instead of split | `blk: a request of 16384 bytes is not one this driver makes`, then `the entry array could not be read` — every table on every disk, unreadable |
+| the walk's checksum check removed | `ofsfs: tree root: block 6: keys are not in order at item 1`: one damaged byte in a value length shifts the parse of every item after it, so the walk still refuses — and names the wrong rule, which is the difference between a diagnosis and a lucky stop |
+| the walk's kind check removed | the kind-3 root is accepted as a node and the tree mounts with the counts of a healthy one: `tree root: 6 nodes, 6 items` |
+| the kind and the level not compared | `ofsfs: tree root: block 6: item 1 has a key with a non-zero pad` — a leaf pretending to be internal is parsed as internal, and the pad of a value's bytes is what objects |
+| the level not compared with the depth it was reached at | `ofsfs: tree root: 6 nodes, 6 items` and `mounted read-only`: the tree is cut one level short and nothing says so |
+| the item bound removed | **`PANIC: <non-static panic message>` and exit 63**: the walk reads past the 64 KiB buffer it allocated. This is the one check whose absence is not a wrong answer but a crash |
+| the value bound removed | the dirent with a length running off the block is accepted: `tree root: 6 nodes, 6 items (3 inode, 3 dirent)`, and the count is the count of a tree that does not exist |
+| the key order not checked | `ofsfs: tree root: 6 nodes, 6 items` and `mounted read-only` on a node whose keys are swapped: the tree is no longer searchable and the walk does not care |
+| the key pad not checked | the same counts and the same mount, with a key whose bytes are not the bytes that were written |
+| the range a parent gives a child not checked | the same counts and the same mount, with a key reachable two ways: every lookup could take the other branch |
+| the generation not checked | the same counts and the same mount, with a node written by generation 9 under a superblock of generation 1 — a tree from the future, believed |
+| the visited set not checked | `ofsfs: tree root: 3 nodes, 0 items ()`: one empty leaf reached twice is counted twice. (The cycle image does not reach this line — the level rule objects first — which is why the rule needed an image where only it can fire) |
+| type 3 not refused by name | `ofsfs: tree root: 6 nodes, 7 items (4 inode, 2 dirent, 1 xattr)` and `mounted read-only`: a tree this kernel cannot read, declared readable |
+| the tree's type mask not checked | `ofsfs: tree free space: 1 node, 1 item (1 inode)` and `mounted read-only`: an inode in the free-space tree, which the allocator would read as a run of free blocks |
+| the value's length not checked | the 60-byte inode is accepted and the tree mounts: a value a reader would read two fields past |
 
 One of those breaks is the reason the refusal test boots SeaBIOS: OVMF repairs a
 damaged primary header before the kernel runs (§8), so an earlier version of the

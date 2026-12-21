@@ -1320,19 +1320,68 @@ recomputed over a wrong magic is a foreign filesystem and the log says `not a
 superblock`. Swap the two checks and one damaged byte gets reported as the other
 thing — which the break table records, because it was done.
 
-**What a damaged disk proves.** `scripts/test-storage.sh` boots fifteen of them, one
-per refusal — bad header CRC, bad array CRC, missing signature, no primary header at
-all, an ordinary MBR, an entry past the end, a damaged superblock copy, both copies
-damaged, a wrong magic with a valid checksum, a wrong magic with a stale one, a
-version 2, a 4096-byte block size, a block count that is not the device's, and an
-unknown feature bit — and asserts both halves each time: the
-line that names the problem, and that the boot went on to finish. One case is not a
-refusal at all: the secondary copy is newer and the mount must *use* it, which is F2
-from the side where doing nothing looks like working. This is where the
-slice found that **EDK2 repairs a corrupt primary GPT before the kernel runs**, so an
-earlier version of that test was reading a disk the firmware had already fixed. The
-refusal test boots SeaBIOS, which does not touch the disk; the coverage of the damaged
-cases is a property of the firmware and had to be discovered, not designed.
+**The walk, and what makes "walked" a check.** A mount that verified one block could
+print `mounted` about a filesystem whose trees are rubble, so `ofsfs::walk` descends
+all four of them — the root tree, the subvolume tree, the free-space tree, the
+pending-free tree — before the word is printed (`specs/ofsfs.md` F10, §7.2). Every node
+is checked before any of its bytes is used: the checksum; that its kind and its level
+agree with each other; that its level is one less than the level it was reached at;
+that every item fits inside the block; that its keys are strictly increasing and their
+pads are zero; that every key lies in the range its parent routed to it; that its
+generation is not newer than the superblock that names the tree; and that no block is
+reached twice within one tree — the last of those being the difference between a walk
+and a hang, since a child that points back at its ancestor is a cycle. Then, per item,
+the type: a value shorter than its type's fixed part, or longer where the format fixes
+the length, is refused, as is a type this kernel does not implement and a type the tree
+does not hold.
+
+The walk is iterative on purpose. A node is 64 KiB and the kernel's stack is 16 KiB,
+so a recursive walk would spend one block of stack per level, and the level is exactly
+the number a damaged disk controls.
+
+Fourteen of those rules were then removed one at a time and the image that exists to
+break them booted against the hole. Twelve of the fourteen let the corrupt tree mount,
+which is what a missing check looks like; the checksum's absence did not — the parse
+shifted and a *different* rule refused, with the wrong diagnosis; and the item bound's
+absence **panicked**, which is the one check whose loss is not a wrong answer but a
+read past the buffer. Two of the rules turned out to cover for each other: the visited
+set's image, a child pointing back at its ancestor, is refused by the level rule first,
+so the visited rule needed a second image where the levels agree — one empty leaf
+reached by two children, inside any range, at the right level, and visible only as a
+block counted twice. `specs/ofsfs.md` §7.3 is that table.
+
+**What a walk costs.** The boot's disk used to be two blocks — the superblock's two
+copies — and is now ten: the eight nodes of its four trees are read through the same
+partition device, 16 requests of 4 KiB each, so the walk measures 48 065–51 552 µs
+over three runs against the mount's 9 772. The walk is inside the boot budget with it,
+which is the honest position: a product boot reads its filesystem's metadata, and the
+number should say so.
+
+**The image grew a tree so that the counts mean something.** `scripts/mkdisk.py` used
+to write four zero roots, which is a legal filesystem and proves only that a function
+was called. It now writes a root tree three levels deep — one root, two internal nodes,
+three leaves, four inodes and two dirents — so a walk that handled leaves only fails
+here, and a walk that assumed depth 1 fails on the first child. A host-side reader
+written from `specs/ofsfs.md` §7.1 alone printed the same counts before the kernel was
+asked, which is the same two-implementations-agree discipline the checksum got.
+
+**What a damaged disk proves.** `scripts/test-storage.sh` boots thirty-three of them: the
+fifteen this slice's earlier commits needed — bad header CRC, bad array CRC, missing
+signature, no primary header at all, an ordinary MBR, an entry past the end, a damaged
+superblock copy, both copies damaged, a wrong magic with a valid checksum, a wrong magic
+with a stale one, a version 2, a 4096-byte block size, a block count that is not the
+device's, an unknown feature bit, and a secondary copy that is newer — and eighteen
+images of the trees, one per check a walk makes. Each asserts the line that names the
+problem and that the boot went on to finish; each tree case is built wrong and then
+sealed, so its checksum verifies and the check named in the test is the one that fires.
+The tree cases also assert what must *not* be there: `mounted read-only`, because a
+refusal that still printed it would pass on its fault line alone.
+
+This is where the slice found that **EDK2 repairs a corrupt primary GPT before the
+kernel runs**, so an earlier version of that test was reading a disk the firmware had
+already fixed. The refusal test boots SeaBIOS, which does not touch the disk; the
+coverage of the damaged cases is a property of the firmware and had to be discovered,
+not designed.
 
 **The read sits inside the boot budget and the write does not, and the difference is
 what the number is for.** Through the first two commits every storage line came after
@@ -1360,8 +1409,8 @@ Waiting on the same clock the budget is measured with, and asserting the wait
 (30 000–45 000 µs), took 468 ms out of the boot and put in a number where a claim had
 been (`specs/tickless.md` §3.7.1, T21).
 
-The boot now measures 1 773 957–1 865 274 µs over six runs at host load 0.84–1.10,
-with the mount inside it and at least 135 ms of room. The margin is still printed as
+The boot now measures 1 807 401–1 857 474 µs over six runs at host load 1.12–1.48,
+with the mount and the walk inside it and 142–193 ms of room. The margin is still printed as
 a range with the load beside it on every run: the argument for measuring it was never
 that the number should be close.
 

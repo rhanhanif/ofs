@@ -5,7 +5,9 @@
 //! a rule about which of them to use (`specs/ofsfs.md` F1–F3, §5.1). Nothing above
 //! this file reads a block without one of these having said it may.
 //!
-//! Requirements: `specs/ofsfs.md` F1, F2, F3, F4, §5.1.
+//! Requirements: `specs/ofsfs.md` F1, F2, F3, F4, F10, §5.1, §7.2.
+
+pub mod walk;
 
 use crate::console;
 use crate::storage::blake3;
@@ -325,6 +327,35 @@ pub fn mount(device: &mut dyn BlockDevice) -> Result<Mounted, ()> {
         Err(_) => console::print(" does not verify"),
     }
     console::println(")");
+
+    // F10: all four trees, descended from the four roots the superblock names, with
+    // every node verified before its bytes are used. This is what makes the word
+    // "mounted" below a statement about the metadata and not about one readable block.
+    let mut totals = walk::Counts::default();
+    for (label, root, allowed) in [
+        ("root", superblock.root, walk::ROOT_TYPES),
+        ("subvolumes", superblock.subvolume_tree, walk::SUBVOLUME_TYPES),
+        ("free space", superblock.free_tree, walk::FREE_TYPES),
+        ("pending free", superblock.pending_free_tree, walk::FREE_TYPES),
+    ] {
+        match walk::tree(
+            device,
+            label,
+            root,
+            superblock.generation,
+            superblock.block_count,
+            allowed,
+        ) {
+            Ok(counts) => totals.merge(counts),
+            Err(()) => {
+                console::println(
+                    "[ofs-kernel] ofsfs: the trees did not walk, so there is nothing to mount",
+                );
+                return Err(());
+            }
+        }
+    }
+    walk::summary(totals);
 
     console::print("[ofs-kernel] ofsfs: mounted read-only, 64 KiB blocks, ");
     console::print_dec(superblock.block_count);

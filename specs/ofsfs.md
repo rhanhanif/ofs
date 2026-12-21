@@ -144,11 +144,17 @@ ofsfs: using the secondary, generation 6 (the primary does not verify)
 ofsfs: neither copy verifies, so there is nothing to mount
 ```
 
-and, when a copy was used:
+and, when a copy was used, the four trees are walked (§7.2) and only then:
 
 ```
 ofsfs: mounted read-only, 64 KiB blocks, 256 blocks, uuid 0f535953-0001-4000-8000-0f5359530001
 ```
+
+That order is the point of the word: "mounted" is printed after the trees have been
+walked and every node has been verified, so a log that says it is a filesystem whose
+metadata was checked and not one whose superblock happened to be readable. A walk that
+fails prints its reason and `the trees did not walk, so there is nothing to mount`,
+and the mount line never appears.
 
 Two rules the lines exist to keep visible:
 
@@ -226,7 +232,18 @@ the comparison a byte comparison of the first 24 bytes.
 | 1 | name hash (FNV-1a 64) | dirent, F9 | one per directory entry |
 | 2 | logical block index | extent, F7 | one per run of data |
 | 3 | attribute index | xattr | later |
-| 4 | run start | free-space run | the allocator's own tree |
+| 4 | run start | free-space run, §8 | the allocator's own tree |
+| 5 | name hash (FNV-1a 64) | subvolume record, F11 | one per subvolume or snapshot |
+
+The type is what decides how a value is read, and it is in every key, so no tree's
+values are ambiguous on their own. Which keys a tree holds is the tree's business:
+
+| Tree | `object` | Types |
+|---|---|---|
+| root (the root subvolume's tree) | inode number | 0, 1, 2, 3 |
+| subvolumes | 0 | 5 |
+| free space | 0 | 4 |
+| pending free | generation | 4 |
 
 Node header, in every tree node:
 
@@ -266,13 +283,143 @@ F9. A directory's entries are leaves of type 1 keyed by the 64-bit FNV-1a hash o
 
 F10. Every tree MUST be descended from a root named in the superblock: the root
     subvolume's tree, the subvolume tree, the free-space tree and the pending-free
-    tree. A mount MUST walk all four and verify every node it meets (F14), because a
-    tree that is not walked is a tree whose checksums are not checked.
+    tree. A mount MUST walk all four and verify every node it meets (F10a), because a
+    tree that is not walked is a tree whose checksums are not checked. A root of 0 is
+    an empty tree, and an empty tree is not a failure.
+
+### 7.1 What a walk verifies, and what it says
+
+F10 makes the walk a requirement, so the walk needs a contract of its own: "descend
+the tree" is not a check, and a traversal that believed every `child` and every
+`level` would count the nodes of a tree that no longer exists.
+
+F10a. A walk MUST verify, for every node it reaches, all of:
+
+    - the checksum (F5), before any byte of the node is used;
+    - `kind` against `level`: 2 is a leaf at level 0, 1 is internal at level > 0;
+    - `level` against the depth it was reached at: a child of a node at level `n` is
+      at level `n - 1`, so a node whose level disagrees is either a block reached
+      through the wrong pointer or a tree that has been cut;
+    - the item count: every item MUST be inside the block, so that no key, no
+      `child` and no value is read past byte 65536;
+    - the keys in a node are strictly increasing, and every key's `pad` is zero;
+    - the range: every key reachable through item `i` of an internal node MUST be
+      at least item `i`'s key and less than item `i+1`'s, which is what makes the
+      tree searchable and what a damaged `child` breaks;
+    - the node's `generation` is not newer than the generation of the superblock
+      that names the tree's root: a node cannot be written by a transaction that
+      has not committed yet;
+    - no block is reached twice **within one tree**. Two trees MAY share blocks —
+      that is what a snapshot is (F11, F12) — so the rule is per tree and not per
+      filesystem. A block reached twice in one tree is a cycle, and a walk without
+      this rule does not terminate.
+
+F10b. A walk MUST refuse a leaf item whose value is shorter than the fixed part of
+    its type, and an inode, extent or free-run item whose value is longer, because
+    a value of the wrong length is a value a reader would read past or short:
+
+    | Type | Fixed part | Rule |
+    |---|---|---|
+    | 0 inode | 64 bytes (F8: four `u32`, six `u64`) | exactly 64 |
+    | 1 dirent | 16 bytes plus the name (F9) | at least 16 |
+    | 2 extent | 16 bytes (F7) | exactly 16 |
+    | 4 free run | 4 bytes (F13) | exactly 4 |
+    | 5 subvolume | 36 bytes plus the name (F11) | at least 36 |
+
+    A type this kernel does not implement is refused by name, in the same spirit as
+    F3: type 3 (xattr) is reserved and a tree that holds one is a tree whose keys
+    this kernel would walk past while claiming to have counted every item.
+
+F10c. A walk MUST count, per tree: the nodes it reached and the items it found, by
+    type. The counts are what a boot prints (§7.2), and the only thing that makes
+    "the walk passed" more than "no panic happened".
+
+### 7.2 What a walk says
+
+One line per tree, in the superblock's order — root, subvolumes, free space,
+pending free — and then one line for the whole walk:
+
+```
+ofsfs: tree root: 3 nodes, 4 items (2 inode, 1 dirent, 1 extent)
+ofsfs: tree subvolumes: 1 node, 1 item (1 subvolume)
+ofsfs: tree free space: 1 node, 1 item (1 free run)
+ofsfs: tree pending free: empty
+ofsfs: 4 trees, 5 nodes, 6 items, every node's checksum verified
+```
+
+Only types with at least one item are named: a line that listed `0 extent` for every
+tree would be a line whose length depends on the type table and not on the disk.
+
+When a node fails a check, the walk stops and names the tree, the block and the
+check, and nothing below it is counted:
+
+```
+ofsfs: tree root: block 6: its checksum does not match, so it carries no field worth reading: 8575f17362dd35273cf2fb9d25bbd200 stored, 3cbb6e524e3229e14a15a49269f8ca77 computed
+ofsfs: tree root: block 5: kind 3, and a node is 1 (internal) or 2 (leaf)
+ofsfs: tree root: block 3: level 2, and it was reached at level 1
+ofsfs: tree root: block 5: keys are not in order at item 1
+ofsfs: tree root: block 5: item 1 does not fit in the block
+ofsfs: tree root: block 5: a key outside the range its parent gave it
+ofsfs: tree root: block 5: generation 9, and the superblock that names it is 1
+ofsfs: tree root: block 3: already reached in this tree, so it is not a tree
+ofsfs: tree root: block 5: an inode is 60 bytes, and the format says 64
+ofsfs: tree root: block 7: type 3, an attribute, which this kernel does not implement
+ofsfs: tree free space: block 9: an inode in the free space tree, which does not hold one
+ofsfs: tree root: block 5: beyond the last block, and the filesystem holds 128 blocks
+```
+
+The checksum line is the length it is because the two digests are the whole of what a
+reader can be told: a stored value that disagrees with a computed one is a damaged
+sector, and printing only "mismatch" would leave the reader unable to tell a bad byte
+from a bad function.
+
+### 7.3 Which image holds each check, and what removing it did
+
+A check that no disk can reach is a check that has not been written, so each of
+F10a's rules has an image built to break exactly it — damaged, then sealed, so the
+checksum verifies and the rule named in the image's name is the one that fires:
+
+| Rule (F10a) | Image | Without the check |
+|---|---|---|
+| the checksum (F5) | `tree-leaf-checksum` | the parse shifts and a *different* rule refuses: `keys are not in order at item 1`, which is the wrong diagnosis of a bad sector |
+| `kind` is 1 or 2 | `tree-kind` | mounts, `6 nodes, 6 items` |
+| `kind` agrees with `level` | `tree-kind-level` | `item 1 has a key with a non-zero pad` — a leaf read as internal |
+| `level` is the parent's minus one | `tree-level` | mounts, `6 nodes, 6 items` |
+| every item is inside the block | `tree-count-past-end` | **panics**: the walk reads past its own buffer |
+| a value is inside the block | `tree-item-past-end` | mounts, `6 nodes, 6 items (3 inode, 3 dirent)` |
+| keys strictly increase | `tree-key-order` | mounts |
+| a key's pad is zero | `tree-key-pad` | mounts |
+| a key is inside its parent's range | `tree-range` | mounts |
+| a node's generation is not newer | `tree-generation` | mounts, a tree from generation 9 under a superblock of 1 |
+| no block twice in one tree | `tree-cycle`, `tree-shared-block` | `3 nodes, 0 items ()` |
+| a type this kernel implements | `tree-xattr` | mounts, `1 xattr` |
+| a type the tree holds | `tree-wrong-tree` | mounts, `1 inode` in the free-space tree |
+| a value is long enough | `tree-value-length` | mounts a 60-byte inode |
+
+Two of those rows are the reason the images are built the way they are and not more
+conveniently. The cycle image — a child pointing back at its ancestor — does *not*
+reach the visited rule, because the level rule objects first, so the visited rule
+needed a second image where the levels agree: one empty leaf reached by two children,
+which is inside any range and at the right level, and is therefore only visible as a
+block counted twice. And `tree-count-past-end` was first written with 2047 items whose
+`object` field counted up, which made the keys *descend*: keys are compared as bytes
+(§7), so 256 sorts below 255. The image refused, for the wrong rule, and the counter
+had to move to the bytes that sort the way the test meant.
+
+
+
+```
+ofsfs: the trees did not walk, so there is nothing to mount
+```
 
 ## 8. Subvolumes, snapshots, and free space
 
-F11. The subvolume tree is keyed by name; its value is `root: u64`,
-    `generation: u64`, `flags: u32` (bit 0 read-only), `parent_uuid: 16 bytes`.
+F11. The subvolume tree's keys are type 5 with `object` 0 and `offset` the FNV-1a
+    64 hash of the name; the value is `root: u64`, `generation: u64`,
+    `flags: u32` (bit 0 read-only), `name_len: u32`, `parent_uuid: 16 bytes`,
+    `name[name_len]`. The name is in the value and not in the key for the same
+    reason a dirent's is: a 24-byte key cannot hold one, and F9's collision rule
+    applies here too.
     A **snapshot** MUST be one insert: a new name whose `root` is the current root of
     the source subvolume and whose `generation` is the source's generation at that
     moment. No data block MUST be copied, and the number of blocks written for a
@@ -329,10 +476,31 @@ contract needs:
    same byte with a recomputed checksum is a foreign filesystem and says that instead.
    One case is not a refusal: a secondary copy at a higher generation must be the one
    used, which is F2 from the side where doing nothing looks like working.
-2. **Walk.** Descend the four trees from the superblock, verify every node's
+2. **Walk.** Landed. Descend the four trees from the superblock, verify every node's
    checksum and generation, count nodes and items per type, and print the count. A
    deliberately corrupted copy of the block at a known level MUST fail the walk with
    a line naming the block.
+
+   One thing this commit had to add to the format: F10 says the trees are walked, and
+   "walked" is not a check. F10a–F10c are what the commit implements, and each check
+   they ask of a node has an image that only it can refuse — built wrong and then
+   sealed, so the checksum verifies and the check named in the test is the one that
+   fires. Without that discipline the interesting cases are unreachable and the walk's
+   refusals would be code no disk ever takes. Eighteen tree images: seventeen that
+   refuse, and one that must not — an empty tree, which F10 defines as legal and which
+   the walk still has to count around.
+
+   The image is no longer four zero roots. `scripts/mkdisk.py` writes a root tree three
+   levels deep — one root, two internal nodes, three leaves — holding four inodes (a
+   directory, two files, a subdirectory) and two dirents; a subvolume tree naming the
+   root subvolume; and a free-space tree with one run. A walk that handled leaves only,
+   or that assumed depth 1, fails on it, which is what makes the counts in §7.2 a
+   measurement and not a claim. The image also carries two data blocks and the two
+   extent blocks that name them, which this commit writes and does not descend: an
+   inode's data is its own tree (F8), and following one is commit 3's job. A host-side
+   reader written from §7.1 alone agreed with the writer before the kernel was asked,
+   and the kernel then printed the same counts — 6 nodes and 6 items in the root tree,
+   1 and 1 in each of the other two.
 3. **Read a file.** Descend to an inode, read its extents, and print the bytes of a
    small file the image contains. This is where F7's hole and F9's dirent order first
    mean something.

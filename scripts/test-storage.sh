@@ -26,6 +26,8 @@
 #                               behind it is not believed
 #   entry-past-end              P4: an entry that runs past the device is skipped and
 #                               reported, never clamped into a partition
+#   tree-*                      P2: every check F10a and F10b ask of a walk, one image
+#                               each, with a valid checksum so the check named fires
 
 set -euo pipefail
 
@@ -59,9 +61,13 @@ MKDISK_ARGS=()
 # boot_case NAME DAMAGE MUST_SAY
 #
 # One boot with one damaged image. Each remaining argument is a literal the serial
-# log has to contain; the boot has to reach `P1 slice complete` and exit cleanly,
-# because a kernel that refuses a disk and then dies is not what the contract asks
-# for.
+# log has to contain, or -- when it starts with `!` -- must not contain; the boot has
+# to reach `P1 slice complete` and exit cleanly, because a kernel that refuses a disk
+# and then dies is not what the contract asks for.
+#
+# The negative form exists for one reason: a refusal case that also printed `mounted
+# read-only` would pass on its fault line alone, and the whole point of a refusal is
+# that the thing was not mounted.
 boot_case() {
     local name="$1"
     local damage="$2"
@@ -92,7 +98,15 @@ boot_case() {
 
     local message
     for message in "${messages[@]}"; do
-        if grep -qF -- "$message" "$LOG"; then
+        if [[ "$message" == "!"* ]]; then
+            message="${message:1}"
+            if grep -qF -- "$message" "$LOG"; then
+                echo "  FAIL $name: \"$message\" is in the log, and it must not be"
+                fail=1
+            else
+                echo "  ok   $name: $message is not in the log"
+            fi
+        elif grep -qF -- "$message" "$LOG"; then
             echo "  ok   $name: $message"
         else
             echo "  FAIL $name: expected \"$message\""
@@ -204,6 +218,104 @@ MKDISK_ARGS=()
 boot_case "superblock-features" "superblock-features" \
     "ofsfs: primary superblock: it uses feature bit 1, which this kernel does not implement" \
     "ofsfs: neither copy verifies"
+
+# --- the trees (`specs/ofsfs.md` §7.1, §7.2) -----------------------------------
+#
+# A mount now walks four trees before it says "mounted", so every check a walk makes
+# needs an image that only that check can refuse. Each case below was built wrong and
+# then sealed, so its checksum verifies and the check named in the comment is the only
+# one that can fire; `tree-leaf-checksum` is the exception, and it is the case that
+# damages a block *after* its checksum was taken, because that is what a bad sector
+# looks like.
+boot_case "tree-leaf-checksum" "tree-leaf-checksum" \
+    "ofsfs: tree root: block 6: its checksum does not match" \
+    "ofsfs: the trees did not walk, so there is nothing to mount" \
+    "ofsfs: not mounted" \
+    "!ofsfs: mounted read-only"
+# F10b, a value of the wrong length: 60 bytes of an inode, with every checksum intact.
+boot_case "tree-value-length" "tree-value-length" \
+    "ofsfs: tree root: block 5: an inode is 60 bytes, and the format says 64" \
+    "ofsfs: not mounted"
+# F10a, the keys of a node must be strictly increasing: two items swapped.
+boot_case "tree-key-order" "tree-key-order" \
+    "ofsfs: tree root: block 5: keys are not in order at item 1" \
+    "ofsfs: not mounted"
+# F10a, the level a node was reached at: a child at the same level as its parent is
+# either a wrong pointer or a tree that has been cut.
+boot_case "tree-level" "tree-level" \
+    "ofsfs: tree root: block 3: level 2, and it was reached at level 1" \
+    "ofsfs: not mounted"
+# F10a, a node written by a transaction that has not committed.
+boot_case "tree-generation" "tree-generation" \
+    "ofsfs: tree root: block 5: generation 9, and the superblock that names it is 1" \
+    "ofsfs: not mounted"
+# F10a, the kind: 3 is not a node at all. The damage is on the root and not on a leaf,
+# because a wrong kind at level 0 is caught by the rule that says a leaf sits at level
+# 0 — a case refused by the wrong rule would prove the wrong thing.
+boot_case "tree-kind" "tree-kind" \
+    "ofsfs: tree root: block 2: kind 3, and a node is 1 (internal) or 2 (leaf)" \
+    "ofsfs: not mounted"
+# F10a, and the kind against the level: a block that calls itself internal and sits at
+# level 0. This is a different line from the one above because it is a different fault.
+boot_case "tree-kind-level" "tree-kind-level" \
+    "ofsfs: tree root: block 6: kind 1 at level 0, and an internal node is at level 1 or more" \
+    "ofsfs: not mounted"
+# F10a, the cycle rule. This image is a child pointing back at an ancestor, which the
+# level rule also objects to; the case below is the one only this rule can refuse.
+boot_case "tree-cycle" "tree-cycle" \
+    "ofsfs: tree root: block 3: already reached in this tree, so it is not a tree" \
+    "ofsfs: not mounted"
+# F10a again, and the reason the rule is not redundant: one empty leaf reached by two
+# children of the same parent. The levels agree, an empty node is inside any range, and
+# every checksum verifies — the block is simply counted twice, which is a tree that is a
+# lie about how many blocks it has.
+boot_case "tree-shared-block" "tree-shared-block" \
+    "ofsfs: tree root: block 6: already reached in this tree, so it is not a tree" \
+    "ofsfs: not mounted"
+# F10b, a type this format defines and this kernel does not implement.
+boot_case "tree-xattr" "tree-xattr" \
+    "ofsfs: tree root: block 7: type 3, an attribute, which this kernel does not implement" \
+    "ofsfs: not mounted"
+# F10b, and a type the tree it is in does not hold: an inode in the free-space tree.
+boot_case "tree-wrong-tree" "tree-wrong-tree" \
+    "ofsfs: tree free space: block 9: an inode in the free space tree, which does not hold one" \
+    "ofsfs: not mounted"
+# F10a, a value that claims to run past the end of the block. A dirent is the type whose
+# length is a minimum and not a fixed number, so the length rule has nothing to say about
+# one this long: the item bound is the only check that can refuse it.
+boot_case "tree-item-past-end" "tree-item-past-end" \
+    "ofsfs: tree root: block 7: item 1 does not fit in the block" \
+    "ofsfs: not mounted"
+# F10a, the count: an internal node that claims 2048 items with room for 2047. Without
+# the bound the walk reads past its own buffer — the break that removed this check did
+# not print a wrong count, it panicked.
+boot_case "tree-count-past-end" "tree-count-past-end" \
+    "ofsfs: tree root: block 2: item 2047 does not fit in the block" \
+    "ofsfs: not mounted"
+# F10a, the pad: the only bytes of a key that carry no meaning.
+boot_case "tree-key-pad" "tree-key-pad" \
+    "ofsfs: tree root: block 6: item 0 has a key with a non-zero pad" \
+    "ofsfs: not mounted"
+# F10a, the range a parent gives a child: a key below its own routing key.
+boot_case "tree-range" "tree-range" \
+    "ofsfs: tree root: block 6: a key outside the range its parent gave it" \
+    "ofsfs: not mounted"
+# F10a, a child pointer past the end of the filesystem: refused before the device is
+# asked, because the partition layer would happily read the next filesystem's blocks.
+boot_case "tree-past-end" "tree-past-end" \
+    "ofsfs: tree root: block 999: beyond the last block, and the filesystem holds 128 blocks" \
+    "ofsfs: not mounted"
+# F10a, an internal node that routes to nothing.
+boot_case "tree-empty-internal" "tree-empty-internal" \
+    "ofsfs: tree root: block 4: an internal node with no items" \
+    "ofsfs: not mounted"
+# F10 against itself: an empty tree is not a failure, and the walk says so. The other
+# three trees are still walked and still counted, so this case also proves the walk
+# did not stop at the first empty root.
+boot_case "tree-empty" "tree-empty" \
+    "ofsfs: tree free space: empty" \
+    "ofsfs: 4 trees, 7 nodes, 7 items, every node's checksum verified" \
+    "ofsfs: mounted read-only, 64 KiB blocks, 128 blocks"
 
 echo
 if [[ "$fail" -ne 0 ]]; then

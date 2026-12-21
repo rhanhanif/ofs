@@ -244,7 +244,8 @@ def header(my_lba: int, alternate: int, first_usable: int, last_usable: int,
 
 def superblock(partition_sectors: int, generation: int, *, version: int = 1,
                block_size: int = BLOCK, block_count: int | None = None,
-               features: int = 0) -> bytes:
+               features: int = 0,
+               roots: tuple[int, int, int, int] = (0, 0, 0, 0)) -> bytes:
     """A 64 KiB block: the superblock of `specs/ofsfs.md` §5.
 
     The checksum covers the whole block with its own field zeroed, exactly as the
@@ -263,14 +264,357 @@ def superblock(partition_sectors: int, generation: int, *, version: int = 1,
         block_count = partition_sectors * SECTOR // BLOCK
     block[32:40] = struct.pack("<Q", block_count)
     block[40:48] = struct.pack("<Q", generation)
-    # No trees yet: every root is 0, which the format defines as an empty tree.
-    for offset in (48, 56, 64, 72):
-        block[offset:offset + 8] = struct.pack("<Q", 0)
+    # The four roots, in the superblock's order: root tree, subvolume tree,
+    # free-space tree, pending-free tree (`specs/ofsfs.md` §5). Zero is an empty
+    # tree, which is why a filesystem with nothing in it is a legal filesystem.
+    for offset, root in zip((48, 56, 64, 72), roots):
+        block[offset:offset + 8] = struct.pack("<Q", root)
     block[80:96] = OFSFS_UUID.bytes_le
     block[96:104] = struct.pack("<Q", features)
     block[104:112] = struct.pack("<Q", generation)
     block[0:16] = blake3(bytes(block))[:16]
     return bytes(block)
+
+
+# --- the trees (`specs/ofsfs.md` §7) ------------------------------------------------
+#
+# The image carries real trees and not four zero roots, because a walk of four empty
+# trees proves only that a function was called. The root tree is three levels deep —
+# one root, two internal children, three leaves — so a walk that handles leaves and
+# nothing else fails here, and a walk that assumes depth 1 fails on the first child.
+#
+# Blocks are named rather than numbered at the point of use: an image whose layout is
+# spelled once is an image whose damage cases can point at "the leaf" and mean it.
+BLOCK_ROOT = 2
+BLOCK_INTERNAL_A = 3
+BLOCK_INTERNAL_B = 4
+BLOCK_LEAF_1 = 5
+BLOCK_LEAF_2 = 6
+BLOCK_LEAF_3 = 7
+BLOCK_SUBVOLUME = 8
+BLOCK_FREE = 9
+BLOCK_DATA_HELLO = 10
+BLOCK_DATA_README = 11
+BLOCK_EXTENT_HELLO = 12
+BLOCK_EXTENT_README = 13
+FIRST_FREE_BLOCK = 14
+
+INODE_ROOT_DIR = 1
+INODE_HELLO = 2
+INODE_README = 3
+INODE_DOCS = 4
+
+HELLO = b"Hello from OFSFS.\n"
+README = b"The trees are real, and the walk counts them.\n"
+
+
+def fnv1a64(data: bytes) -> int:
+    """The name hash of `specs/ofsfs.md` F9: 64-bit FNV-1a, offset basis 0xcbf29ce484222325."""
+    value = 0xCBF29CE484222325
+    for byte in data:
+        value ^= byte
+        value = (value * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return value
+
+
+def key(object_: int, type_: int, offset: int) -> bytes:
+    """A 24-byte key: object, type, pad, offset, little-endian (`specs/ofsfs.md` §7)."""
+    return struct.pack("<QIIQ", object_, type_, 0, offset)
+
+
+def key_with_pad(object_: int, type_: int, pad: int, offset: int) -> bytes:
+    """A key whose pad is not zero: `tree-key-pad` is the only caller."""
+    return struct.pack("<QIIQ", object_, type_, pad, offset)
+
+
+def _seal(block: bytearray) -> bytes:
+    """Fills in the checksum over the block with its own field zeroed (§6.1)."""
+    block[0:16] = bytes(16)
+    block[0:16] = blake3(bytes(block))[:16]
+    return bytes(block)
+
+
+def leaf(generation: int, items: list[tuple[bytes, bytes]]) -> bytes:
+    """A leaf node: kind 2, level 0, items of `key`, `value_len`, `pad`, `value`."""
+    block = bytearray(BLOCK)
+    block[16] = 2
+    block[17] = 0
+    block[18:20] = struct.pack("<H", len(items))
+    block[24:32] = struct.pack("<Q", generation)
+    at = 32
+    for item in items:
+        item_key, value = item[0], item[1]
+        # A third element lies about the length on purpose: `tree-item-past-end` is the
+        # case that needs a value whose bytes fit and whose declared length does not.
+        declared = item[2] if len(item) > 2 else len(value)
+        if at + 32 + len(value) > BLOCK:
+            raise SystemExit("mkdisk: a leaf does not fit in a block")
+        block[at:at + 24] = item_key
+        block[at + 24:at + 28] = struct.pack("<I", declared)
+        # at+28..32 stays zero: the pad.
+        block[at + 32:at + 32 + len(value)] = value
+        # The advance follows the declared length, so a lying item has to be the last
+        # one in its node -- which is the only shape `tree-item-past-end` needs.
+        at += 32 + declared
+    return _seal(block)
+
+
+def internal(generation: int, level: int, items: list[tuple[bytes, int]]) -> bytes:
+    """An internal node: kind 1, the level, and items of `key`, `child`."""
+    block = bytearray(BLOCK)
+    block[16] = 1
+    block[17] = level
+    block[18:20] = struct.pack("<H", len(items))
+    block[24:32] = struct.pack("<Q", generation)
+    at = 32
+    for item_key, child in items:
+        if at + 32 > BLOCK:
+            raise SystemExit("mkdisk: an internal node does not fit in a block")
+        block[at:at + 24] = item_key
+        block[at + 24:at + 32] = struct.pack("<Q", child)
+        at += 32
+    return _seal(block)
+
+
+def inode(mode: int, size: int, data_root: int, generation: int,
+          links: int = 1) -> bytes:
+    """F8's value: four `u32`, six `u64`, 64 bytes."""
+    return struct.pack("<IIIIQQQQQQ", mode, 0, 0, links, size,
+                       1_700_000_000, 1_700_000_000, 1_700_000_000,
+                       data_root, generation)
+
+
+def dirent(child: int, ftype: int, name: bytes) -> bytes:
+    """F9's value: `child`, `ftype`, `name_len`, `name`."""
+    return struct.pack("<QII", child, ftype, len(name)) + name
+
+
+def extent(phys: int, blocks: int, flags: int = 0) -> bytes:
+    """F7's value: `phys`, `blocks`, `flags`."""
+    return struct.pack("<QII", phys, blocks, flags)
+
+
+def subvolume(root: int, generation: int, name: bytes, flags: int = 0) -> bytes:
+    """F11's value: `root`, `generation`, `flags`, `name_len`, `parent_uuid`, `name`."""
+    return (struct.pack("<QQII", root, generation, flags, len(name))
+            + bytes(16) + name)
+
+
+def free_run(blocks: int) -> bytes:
+    """F13's value: `blocks`."""
+    return struct.pack("<I", blocks)
+
+
+def root_tree_items(generation: int) -> list[tuple[bytes, bytes]]:
+    """Every item of the root tree, in key order — which is byte order (§7)."""
+    items = [
+        (key(INODE_ROOT_DIR, 0, 0),
+         inode(0o040755, 0, 0, generation, links=3)),
+        (key(INODE_ROOT_DIR, 1, fnv1a64(b"hello.txt")),
+         dirent(INODE_HELLO, 1, b"hello.txt")),
+        (key(INODE_ROOT_DIR, 1, fnv1a64(b"readme.txt")),
+         dirent(INODE_README, 1, b"readme.txt")),
+        (key(INODE_HELLO, 0, 0),
+         inode(0o100644, len(HELLO), BLOCK_EXTENT_HELLO, generation)),
+        (key(INODE_README, 0, 0),
+         inode(0o100644, len(README), BLOCK_EXTENT_README, generation)),
+        (key(INODE_DOCS, 0, 0),
+         inode(0o040755, 0, 0, generation, links=2)),
+    ]
+    return sorted(items, key=lambda item: item[0])
+
+
+def write_trees(image: bytearray, first: int, generation: int, damage: str) -> dict:
+    """Writes the four trees, the data they name, and returns the superblock's roots."""
+    items = root_tree_items(generation)
+    # Two items per leaf, so the split is the tree's and not a special case.
+    leaves = [items[0:2], items[2:4], items[4:6]]
+
+    if damage == "tree-value-length":
+        # An inode whose value is four bytes short: the checksum still verifies,
+        # because the block was built this way, and F10b is the only check that can
+        # see it.
+        bad = bytearray(leaves[0][0][1])
+        leaves[0][0] = (leaves[0][0][0], bytes(bad[:60]))
+
+    blocks = {
+        BLOCK_LEAF_1: leaf(generation, leaves[0]),
+        BLOCK_LEAF_2: leaf(generation, leaves[1]),
+        BLOCK_LEAF_3: leaf(generation, leaves[2]),
+        BLOCK_SUBVOLUME: leaf(generation, [
+            (key(0, 5, fnv1a64(b"root")), subvolume(BLOCK_ROOT, generation, b"root")),
+        ]),
+        BLOCK_FREE: leaf(generation, [
+            (key(0, 4, FIRST_FREE_BLOCK),
+             free_run(128 - FIRST_FREE_BLOCK)),
+        ]),
+        BLOCK_EXTENT_HELLO: leaf(generation, [
+            (key(INODE_HELLO, 2, 0), extent(BLOCK_DATA_HELLO, 1)),
+        ]),
+        BLOCK_EXTENT_README: leaf(generation, [
+            (key(INODE_README, 2, 0), extent(BLOCK_DATA_README, 1)),
+        ]),
+    }
+    blocks[BLOCK_INTERNAL_A] = internal(generation, 1, [
+        (leaves[0][0][0], BLOCK_LEAF_1),
+        (leaves[1][0][0], BLOCK_LEAF_2),
+    ])
+    blocks[BLOCK_INTERNAL_B] = internal(generation, 1, [
+        (leaves[2][0][0], BLOCK_LEAF_3),
+    ])
+    blocks[BLOCK_ROOT] = internal(generation, 2, [
+        (leaves[0][0][0], BLOCK_INTERNAL_A),
+        (leaves[2][0][0], BLOCK_INTERNAL_B),
+    ])
+
+    # Data blocks: no header, and therefore no checksum (§6).
+    blocks[BLOCK_DATA_HELLO] = HELLO.ljust(BLOCK, b"\x00")
+    blocks[BLOCK_DATA_README] = README.ljust(BLOCK, b"\x00")
+
+    # The cases that a walk must refuse, each built with a valid checksum so that the
+    # check the case is named for is the one that fires. A case that left the checksum
+    # stale would be a checksum case wearing another case's name.
+    if damage == "tree-key-order":
+        swapped = [leaves[0][1], leaves[0][0]]
+        blocks[BLOCK_LEAF_1] = leaf(generation, swapped)
+    elif damage == "tree-level":
+        blocks[BLOCK_INTERNAL_A] = internal(generation, 2, [
+            (leaves[0][0][0], BLOCK_LEAF_1),
+            (leaves[1][0][0], BLOCK_LEAF_2),
+        ])
+    elif damage == "tree-generation":
+        blocks[BLOCK_LEAF_1] = leaf(generation + 8, leaves[0])
+    elif damage == "tree-kind":
+        # The root, not a leaf: a wrong kind at level 0 is caught by the rule that says a
+        # leaf sits at level 0, and a case caught by the wrong rule proves the wrong
+        # thing. At level 2 nothing else looks at the kind before this check does.
+        block = bytearray(blocks[BLOCK_ROOT])
+        block[16] = 3
+        block[0:16] = bytes(16)
+        block[0:16] = blake3(bytes(block))[:16]
+        blocks[BLOCK_ROOT] = bytes(block)
+    elif damage == "tree-shared-block":
+        # One empty leaf reached by two children of the same parent: the levels agree,
+        # the ranges agree (an empty node is inside any range) and every checksum
+        # verifies. Only "no block twice in one tree" can see it, and without that rule
+        # the block is counted twice and the tree is a lie.
+        blocks[BLOCK_LEAF_2] = leaf(generation, [])
+        blocks[BLOCK_ROOT] = internal(generation, 1, [
+            (key(INODE_ROOT_DIR, 0, 0), BLOCK_LEAF_2),
+            (key(INODE_HELLO, 0, 0), BLOCK_LEAF_2),
+        ])
+    elif damage == "tree-count-past-end":
+        # An internal node that claims 2048 items with 2047 of them in the block: the last
+        # item starts at byte 65536. The keys ascend so no other rule can object first,
+        # and the case exists because a count is a number the node chose.
+        block = bytearray(BLOCK)
+        block[16] = 1
+        block[17] = 2
+        block[18:20] = struct.pack("<H", 2048)
+        block[24:32] = struct.pack("<Q", generation)
+        at = 32
+        for index in range(2047):
+            # Keys are compared as bytes, not as numbers (§7): 256 sorts below 255
+            # because the low byte comes first. The counter therefore goes in the two
+            # most significant bytes of the key, where byte order and numeric order
+            # agree, and the items ascend for real.
+            item = bytearray(24)
+            item[0] = (index + 1) >> 8
+            item[1] = (index + 1) & 0xFF
+            block[at:at + 24] = item
+            block[at + 24:at + 32] = struct.pack("<Q", BLOCK_LEAF_1)
+            at += 32
+        blocks[BLOCK_ROOT] = _seal(block)
+    elif damage == "tree-xattr":
+        # Type 3 is a type this format defines and this kernel does not implement, so a
+        # walk must refuse it by name rather than step over it while counting the rest.
+        # The item goes in the last leaf, which is the one whose range is the parent's
+        # and therefore wide enough to hold a key of any type: the case has to fail on
+        # the type and not on the range, or it would be testing the wrong check.
+        blocks[BLOCK_LEAF_3] = leaf(generation, [
+            leaves[2][0],
+            (key(INODE_README, 3, 0), b"user.ofs.test\x00\x01"),
+            leaves[2][1],
+        ])
+    elif damage == "tree-item-past-end":
+        # A dirent whose declared length runs off the end of the block. A dirent is the
+        # type whose length is a minimum and not a fixed number, so the length rule has
+        # nothing to say about a value this long: the only check that can refuse it is
+        # the one that bounds the item, which is exactly the check being tested.
+        blocks[BLOCK_LEAF_3] = leaf(generation, [
+            leaves[2][0],
+            (key(INODE_README, 1, fnv1a64(b"past-end")),
+             dirent(INODE_README, 1, b"past-end"), 0xFFFF0000),
+        ])
+    elif damage == "tree-key-pad":
+        # The pad is the only part of a key that carries no meaning, so a key with one is
+        # a key whose bytes are not the bytes that were written.
+        blocks[BLOCK_LEAF_2] = leaf(generation, [
+            (key_with_pad(INODE_ROOT_DIR, 1, 1, fnv1a64(b"readme.txt")),
+             leaves[1][0][1]),
+            leaves[1][1],
+        ])
+    elif damage == "tree-range":
+        # A leaf whose first key is below the key its parent routed to it: the tree is
+        # then not searchable, because a lookup would have gone to the leaf before this
+        # one and stopped. Every checksum verifies and every key is in order, so only
+        # the range check can see it.
+        blocks[BLOCK_LEAF_2] = leaf(generation, [
+            (key(INODE_ROOT_DIR, 1, 0), leaves[1][0][1]),
+            leaves[1][1],
+        ])
+    elif damage == "tree-past-end":
+        # A child that names a block the filesystem does not have. The walk must refuse
+        # it before asking the device for it, because "read block 999" is a request the
+        # partition layer would answer by reading a neighbouring filesystem's data.
+        blocks[BLOCK_INTERNAL_B] = internal(generation, 1, [
+            (leaves[2][0][0], 999),
+        ])
+    elif damage == "tree-empty-internal":
+        # An internal node with no items: it routes to nothing, so a walk that trusted it
+        # would report a tree with fewer leaves than the file it was asked about.
+        blocks[BLOCK_INTERNAL_B] = internal(generation, 1, [])
+    elif damage == "tree-kind-level":
+        # A leaf block that declares itself internal while sitting at level 0. The kind
+        # and the level have to agree with each other before either is believed.
+        block = bytearray(blocks[BLOCK_LEAF_2])
+        block[16] = 1
+        block[0:16] = bytes(16)
+        block[0:16] = blake3(bytes(block))[:16]
+        blocks[BLOCK_LEAF_2] = bytes(block)
+    elif damage == "tree-cycle":
+        # The second internal node points back at the first, so the tree reaches
+        # `BLOCK_INTERNAL_A` twice. A walk without a visited set does not terminate,
+        # which is why this case exists rather than being argued about.
+        blocks[BLOCK_INTERNAL_B] = internal(generation, 1, [
+            (leaves[2][0][0], BLOCK_INTERNAL_A),
+        ])
+
+    for block_number, block in blocks.items():
+        at = first * SECTOR + block_number * BLOCK
+        image[at:at + BLOCK] = block
+
+    if damage == "tree-wrong-tree":
+        # An inode in the free-space tree: every checksum verifies, every key is in
+        # order, and the tree is still not one this kernel can read, because F10b's
+        # type rule is the only thing that says which values a tree may hold.
+        blocks[BLOCK_FREE] = leaf(generation, [
+            (key(0, 0, 0), inode(0o100644, 0, 0, generation)),
+        ])
+        at = first * SECTOR + BLOCK_FREE * BLOCK
+        image[at:at + BLOCK] = blocks[BLOCK_FREE]
+    if damage == "tree-leaf-checksum":
+        # One byte of a leaf changed after its checksum was taken: the medium, not the
+        # format. F5's whole subject, at a known level of the tree.
+        at = first * SECTOR + BLOCK_LEAF_2 * BLOCK
+        image[at + 32 + 24] ^= 0xFF
+
+    roots = (BLOCK_ROOT, BLOCK_SUBVOLUME, BLOCK_FREE, 0)
+    if damage == "tree-empty":
+        # A zero root is an empty tree and not a failure (F10): the free-space tree is
+        # the one a reader can afford to lose, so that is the one emptied.
+        roots = (BLOCK_ROOT, BLOCK_SUBVOLUME, 0, 0)
+    return {"roots": roots}
 
 
 DAMAGE = ("none", "header-crc", "entries-crc", "signature", "no-protective-mbr",
@@ -280,7 +624,16 @@ DAMAGE = ("none", "header-crc", "entries-crc", "signature", "no-protective-mbr",
           "superblock-primary-checksum", "superblock-both-checksums",
           "superblock-version", "superblock-block-size",
           "superblock-block-count", "superblock-features", "superblock-magic",
-          "superblock-magic-stale")
+          "superblock-magic-stale",
+          # The trees: one per check a walk has to make, plus the empty tree that has
+          # to succeed. `tree-leaf-checksum` is the only one written after the block's
+          # checksum was taken; the rest are built wrong and sealed, so that the check
+          # named in the case is the check that fires.
+          "tree-leaf-checksum", "tree-value-length", "tree-key-order", "tree-level",
+          "tree-generation", "tree-kind", "tree-cycle", "tree-empty",
+          "tree-xattr", "tree-wrong-tree", "tree-item-past-end", "tree-key-pad",
+          "tree-range", "tree-past-end", "tree-empty-internal", "tree-kind-level",
+          "tree-shared-block", "tree-count-past-end")
 
 
 def damage(image: bytearray, what: str, disk_sectors: int, first: int) -> None:
@@ -293,7 +646,7 @@ def damage(image: bytearray, what: str, disk_sectors: int, first: int) -> None:
     because a damaged superblock needs a *valid checksum* over the damaged field and
     poking bytes after the fact would break the checksum instead.
     """
-    if what == "none" or what.startswith("superblock-"):
+    if what == "none" or what.startswith("superblock-") or what.startswith("tree-"):
         # The filesystem's cases are already in the image by the time this is called:
         # `write_superblocks` builds them with a valid checksum over the damaged field.
         return
@@ -339,7 +692,8 @@ def damage(image: bytearray, what: str, disk_sectors: int, first: int) -> None:
 
 
 def write_superblocks(image: bytearray, partition_sectors: int, first: int, *,
-                      generation: int, secondary_generation: int, damage: str) -> None:
+                      generation: int, secondary_generation: int,
+                      roots: tuple[int, int, int, int], damage: str) -> None:
     """Writes both copies of the superblock (`specs/ofsfs.md` §4: blocks 0 and 1).
 
     Both, always — a filesystem with one copy is a filesystem F2 cannot be tested on.
@@ -376,7 +730,7 @@ def write_superblocks(image: bytearray, partition_sectors: int, first: int, *,
         field = {"features": 2}
 
     for block_index, copy_generation, extra in copies:
-        kwargs = {"generation": copy_generation}
+        kwargs = {"generation": copy_generation, "roots": roots}
         if field:
             kwargs.update(field)
         block = bytearray(superblock(partition_sectors, **kwargs))
@@ -443,9 +797,13 @@ def main() -> int:
     secondary_generation = (arguments.secondary_generation
                             if arguments.secondary_generation is not None
                             else arguments.generation)
+    # The trees first: the superblock names their roots, and a root that points at a
+    # block the writer had not decided on yet is the source of a whole class of bug.
+    trees = write_trees(image, first, arguments.generation, arguments.damage)
     write_superblocks(image, partition_sectors, first,
                       generation=arguments.generation,
                       secondary_generation=secondary_generation,
+                      roots=trees["roots"],
                       damage=arguments.damage)
 
     damage(image, arguments.damage, disk_sectors, first)
@@ -456,7 +814,7 @@ def main() -> int:
     print(f"mkdisk: {arguments.path}: {arguments.mib} MiB, GPT, "
           f"ofsfs {partition_sectors} sectors at lba {first}, "
           f"superblock generations {arguments.generation}/{secondary_generation}, "
-          f"checksummed, damage {arguments.damage}")
+          f"roots {trees['roots']}, checksummed, damage {arguments.damage}")
     return 0
 
 

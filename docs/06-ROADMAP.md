@@ -95,10 +95,10 @@ Each of those four is now a number rather than a claim (`specs/resilience.md` §
 
 | Clause | Evidence |
 |---|---|
-| the `fork`/`exec`/`wait`/`pipe` suite | 273 boot assertions on UEFI, 281 on BIOS, 543 from the hybrid ISO, plus fifteen disks mounted, refused or replaced by name in `scripts/test-storage.sh` |
+| the `fork`/`exec`/`wait`/`pipe` suite | 278 boot assertions on UEFI, 286 on BIOS, 553 from the hybrid ISO, plus thirty-three disks mounted, refused or replaced by name in `scripts/test-storage.sh` |
 | the shell | `ls`, `cat`, `echo`, `ps`, `help`, `exit`, and a session that echoes and exits cleanly |
 | one hour without a crash | `168 726 iterations, no failure` in 3 600 s, plus `69 754` in 1500 s and `70 680` on the committed pre-tickless tree; `frames 126475 -> 126475`, `heap 4/2096016 -> 4/2096016`, `slots 0/0`, `zombies 0/0` |
-| boot under 2 seconds | 1 773 957–1 865 274 µs under KVM over the six runs that closed the storage slice, **with the root filesystem's read inside it**; 1 930 208–1 949 992 before the mount moved in, and 1 590 164–1 955 589 over the P1 slice. Host load is printed with every number; TCG reports and does not assert. The range includes the idle test's deliberate sleep — 140 ms of a machine with nothing to run — and the mount's 27 ms, so the headroom is 6.7 % in the slowest run and 11 % in the fastest. The margin was not trimmed from a test: it came from one line, the masked-clock test's spin, which waited 279 ms for the thirty it was asked for, and is now a wait on the clock with the wait itself asserted (`specs/tickless.md` T21). One run this slice came out at 2 063 705 µs while the host load was 1.50 and three other QEMU suites were around it: that is contention and it was written down rather than averaged away |
+| boot under 2 seconds | 1 807 401–1 857 474 µs under KVM over the six runs that closed the storage slice, **with the root filesystem read and its four trees walked inside that number**; 1 930 208–1 949 992 before the mount moved in, and 1 590 164–1 955 589 over the P1 slice. Host load is printed with every number; TCG reports and does not assert. The range includes the idle test's deliberate sleep — 140 ms of a machine with nothing to run — and the mount's 27 ms and the walk's 48 ms, so the headroom is 7 % in the slowest run and 10 % in the fastest. The margin was not trimmed from a test: it came from one line, the masked-clock test's spin, which waited 279 ms for the thirty it was asked for, and is now a wait on the clock with the wait itself asserted (`specs/tickless.md` T21). One run this slice came out at 2 063 705 µs while the host load was 1.50 and three other QEMU suites were around it: that is contention and it was written down rather than averaged away |
 
 The one owed check from P0 is still owed here: the boot has been proven on QEMU on
 both firmwares and from both media paths, not yet on the physical laptop.
@@ -135,11 +135,19 @@ generation that verifies wins, an unknown feature bit is refused rather than rea
 and nothing is written — so a disk another kernel has touched can be mounted safely.
 F1's order is asserted by two images, not by prose: a damaged byte with a stale
 checksum is reported as a bad sector, and a recomputed checksum over a wrong magic as
-a foreign filesystem. The fifteen damaged disks are why those are cases a run has
-reached.
+a foreign filesystem.
 
-Still to come in P2: the tree walk, files, the commit path, snapshots, the VFS, the
-store, `ofs-init`.
+Above the mount, the walk is in: all four trees are descended before the word
+`mounted` is printed, and every node is checked before any of its bytes is used —
+checksum, kind against level, level against the depth it was reached at, item bounds,
+key order, key pad, key range, generation, and no block twice in one tree, which is
+the rule that separates a walk from a hang. The image stopped being four zero roots:
+it now carries a three-level root tree, so a walk that handles leaves only fails here.
+Eighteen tree images hold the walk to it, seventeen of them refusals. Thirty-three
+damaged disks in all are why those are cases a run has reached.
+
+Still to come in P2: files, the commit path, snapshots, the VFS, the store,
+`ofs-init`.
 
 ### P3 — System services and core Linux ABI (4–6 months)
 

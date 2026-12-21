@@ -1212,9 +1212,22 @@ check_kernel() {
     # F1: `block_count` is the device's own size, and the mount line names both the
     # block size and the count so that a mount of half a filesystem is visible.
     check_marker "$log" "[ofs-kernel] ofsfs: mounted read-only, 64 KiB blocks, 128 blocks, uuid 0f535953-0001-4000-8000-0f5359530001" || fail=1
-    # §5: the fields a mount kept but cannot yet use. All four roots are zero because
-    # no tree exists, which is what "an empty tree" means in the format.
-    check_marker "$log" "[ofs-kernel] ofsfs: a superblock from the primary, generation 1, oldest live 1, no trees yet: roots 0 0 0 0" || fail=1
+    # §7.2: the four trees, walked from the four roots the superblock names, with
+    # every node's checksum verified before its bytes were used. The root tree is
+    # three levels deep — one root, two internal nodes, three leaves — so these counts
+    # are only reachable by a walk that descends, not by one that reads the root and
+    # stops. The six items are four inodes — a directory, two files and a subdirectory —
+    # and the two dirents that name the files: `scripts/mkdisk.py` writes them.
+    check_marker "$log" "[ofs-kernel] ofsfs: tree root: 6 nodes, 6 items (4 inode, 2 dirent)" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: tree subvolumes: 1 node, 1 item (1 subvolume)" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: tree free space: 1 node, 1 item (1 free run)" || fail=1
+    # F10: a root of 0 is an empty tree and not a failure, which the boot has to say
+    # out loud — otherwise "the walk passed" could mean "the walk had nothing to do".
+    check_marker "$log" "[ofs-kernel] ofsfs: tree pending free: empty" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: 4 trees, 8 nodes, 8 items, every node's checksum verified" || fail=1
+    # §5: the roots as the superblock carries them, which is the image's layout and not
+    # something the walk inferred from what it found.
+    check_marker "$log" "[ofs-kernel] ofsfs: a superblock from the primary, generation 1, oldest live 1, roots 2 8 9 0" || fail=1
     check_marker "$log" "[ofs-kernel] storage self test passed" || fail=1
     # B5: a write is not a commit and a flush is, so the write path is exercised in
     # both steps and the bytes are read back instead of trusted. It runs after the

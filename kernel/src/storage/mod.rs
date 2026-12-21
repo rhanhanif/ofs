@@ -338,7 +338,7 @@ pub fn self_test() {
     console::print_dec(superblock.generation);
     console::print(", oldest live ");
     console::print_dec(superblock.oldest_live);
-    console::print(", no trees yet: roots ");
+    console::print(", roots ");
     console::print_dec(superblock.root);
     console::print(" ");
     console::print_dec(superblock.subvolume_tree);
