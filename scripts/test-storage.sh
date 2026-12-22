@@ -521,22 +521,22 @@ persist_check "persist-second-boot" "$OUT/persist-2.log" \
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
     "ofsfs: /written.txt: no entry named \"written.txt\" in inode 1"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
-    "ofsfs: using the primary, generation 10 (the secondary says 10)"
+    "ofsfs: using the primary, generation 11 (the secondary says 11)"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
     "ofsfs: tree subvolumes: 1 node, 3 items (3 subvolume)"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
-    "ofsfs: free space: 77 blocks in 1 run, the first at 51"
+    "ofsfs: free space: 69 blocks in 1 run, the first at 59"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
     "ofsfs: write: a subvolume named \"snap1\" is already in the tree, so nothing was written"
 # The second boot finds both names already in the trees, so the snapshot is refused and the
 # file is written again -- generation 7, then a rollback at 8. A test that asserted "already
 # there" and stopped would be asserting the state the rollback was supposed to leave.
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
-    "ofsfs: write: generation 11 committed, 3 block(s) written"
+    "ofsfs: write: generation 12 committed, 3 block(s) written"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
     "ofsfs: write: rolled back to \"snap1\", root 2, generation 1"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
-    "ofsfs: write: generation 12 committed, 9 block(s) written"
+    "ofsfs: write: generation 13 committed, 9 block(s) written"
 
 echo
 if [[ "$fail" -ne 0 ]]; then

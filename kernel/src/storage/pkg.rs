@@ -246,6 +246,23 @@ fn take_varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
 /// document lists them.
 pub fn profile_cbor(generation: u64, parent: u64, reason: &str, id: &str, version: &str,
                     digest: &[u8]) -> ::alloc::vec::Vec<u8> {
+    // One package, as an array of one map: `digest`, `id`, `version` -- sorted by key.
+    let mut packages = ::alloc::vec::Vec::new();
+    packages.push(0x81); // array of one
+    packages.push(0xA3); // map of three
+    cbor_text(&mut packages, "digest");
+    cbor_bytes(&mut packages, digest);
+    cbor_text(&mut packages, "id");
+    cbor_text(&mut packages, id);
+    cbor_text(&mut packages, "version");
+    cbor_text(&mut packages, version);
+    profile_cbor_with(generation, parent, reason, &packages)
+}
+
+/// A profile whose package set is given as its encoded bytes, which is what a rollback has:
+/// the previous generation's array, copied and not re-encoded (`specs/generations.md` §4.4).
+pub fn profile_cbor_with(generation: u64, parent: u64, reason: &str,
+                         packages: &[u8]) -> ::alloc::vec::Vec<u8> {
     let mut pairs: ::alloc::vec::Vec<(::alloc::vec::Vec<u8>, ::alloc::vec::Vec<u8>)> =
         ::alloc::vec::Vec::new();
 
@@ -267,18 +284,9 @@ pub fn profile_cbor(generation: u64, parent: u64, reason: &str, id: &str, versio
     cbor_text(&mut value, reason);
     pairs.push((key, value));
 
-    // One package, as an array of one map: `id`, `version`, `digest`.
     let mut key = ::alloc::vec::Vec::new();
-    let mut value = ::alloc::vec::Vec::new();
+    let value = packages.to_vec();
     cbor_text(&mut key, "packages");
-    value.push(0x81); // array of one
-    value.push(0xA3); // map of three
-    cbor_text(&mut value, "digest");
-    cbor_bytes(&mut value, digest);
-    cbor_text(&mut value, "id");
-    cbor_text(&mut value, id);
-    cbor_text(&mut value, "version");
-    cbor_text(&mut value, version);
     pairs.push((key, value));
 
     let mut key = ::alloc::vec::Vec::new();

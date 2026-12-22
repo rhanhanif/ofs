@@ -733,6 +733,7 @@ pub fn install_self_test() {
             }
             // The profile is the generation's manifest, so the boot reads it the same way a
             // package manager would: by name, through the read path, and prints its size.
+            let mut packages_copy: ::alloc::vec::Vec<u8> = ::alloc::vec::Vec::new();
             let profile = pkg::profile_name(after.generation);
             let profile_text = core::str::from_utf8(&profile).unwrap_or("");
             let profile_path = ::alloc::format!("/system/{}", profile_text);
@@ -751,12 +752,38 @@ pub fn install_self_test() {
                                 console::print("[ofs-kernel] pkg: its packages array is ");
                                 console::print_dec(packages.len() as u64);
                                 console::println(" bytes");
+                                packages_copy.extend_from_slice(packages);
                             }
                             None => console::println("[ofs-kernel] pkg: its packages array is missing"),
                         }
                     }
                 }
                 Err(refusal) => refusal.say(&profile_path),
+            }
+
+            // §4.4 at the package level: the new generation's package set is the previous
+            // one's, copied. Nothing is deleted and nothing is re-encoded -- the array's own
+            // bytes go into a profile whose `reason` says what happened.
+            if !packages_copy.is_empty() {
+                let next = after.generation + 1;
+                let rolled = pkg::profile_cbor_with(next, after.generation, "rollback", &packages_copy);
+                let name = pkg::profile_name(next);
+                match ofsfs::space::FreeSpace::read(&mut held, &after) {
+                    Ok(mut space) => {
+                        let one: [(&[u8], &[u8]); 1] = [(name.as_slice(), rolled.as_slice())];
+                        match ofsfs::commit::create_in(&mut held, &after, &mut space, store, &one) {
+                            Ok(done) => {
+                                console::print("[ofs-kernel] pkg: rolled back to generation ");
+                                console::print_dec(done.generation);
+                                console::print(", carrying ");
+                                console::print_dec(packages_copy.len() as u64);
+                                console::println(" bytes of package set");
+                            }
+                            Err(()) => console::println("[ofs-kernel] pkg: the rollback did not commit"),
+                        }
+                    }
+                    Err(_) => console::println("[ofs-kernel] pkg: the rollback had no free space"),
+                }
             }
         }
         Err(()) => console::println("[ofs-kernel] pkg: the install did not commit"),

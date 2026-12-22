@@ -1316,6 +1316,9 @@ check_kernel() {
     # to say "the same packages" is the array's bytes verbatim -- re-encoding could differ in
     # key order, and canonical form is the one thing the profile may not differ in.
     check_marker "$log" "[ofs-kernel] pkg: its packages array is 61 bytes" || fail=1
+    # §4.4 at the package level: the new generation's package set is the previous one's,
+    # copied byte for byte, and nothing is deleted.
+    check_marker "$log" "[ofs-kernel] pkg: rolled back to generation 9, carrying 61 bytes of package set" || fail=1
     # The store is a directory, and the objects live inside it — `specs/generations.md` §2's
     # `/system/store/` as far as a flat-namespace filesystem can get, with the path resolving
     # through the directory the writer created.
