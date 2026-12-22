@@ -9,6 +9,7 @@
 pub mod blake3;
 pub mod gpt;
 pub mod ofsfs;
+pub mod pkg;
 
 use crate::drivers::virtio_blk;
 

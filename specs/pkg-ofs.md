@@ -163,6 +163,31 @@ Verification rules:
 Any failure at steps 1–8 MUST leave the previous generation active and collect
 partially written store objects.
 
+
+### 8.2 What removing each check did
+
+The checks `Header::read` makes are the format's, in the format's order (`§2`, `§8` step 1).
+Each was removed once and the boot re-run against the same vector, damaged one field at a
+time — because a vector that is correct exercises no refusal at all:
+
+| Break | What the boot said |
+|---|---|
+| the magic not checked | `pkg: a magic that is wrong was accepted`, and the numbers printed after it are whatever those eight bytes happen to mean |
+| the version not checked | `pkg: a version that is wrong was accepted`: a 2.0 container read as 1.0 |
+| the header length trusted | `pkg: a header length that is wrong was accepted`: metadata read from wherever the field points instead of at 64 |
+| the total length trusted | `pkg: a total that is wrong was accepted`: a truncated package read as if its last region were there |
+| a region's bounds not checked | `pkg: a manifest offset that is wrong was accepted`: a region named past the end of the file |
+
+The last row is the interesting one. Its first run showed **no difference at all**, because
+the four mutations above are all caught by the checks that come before it — the bounds check
+never saw a file with every earlier field true and a region past the end. A check that no
+input reaches is not a check, so a fifth mutation was added that moves the manifest offset
+and nothing else, and the break then showed what the check is for.
+
+The lesson generalises and is recorded here rather than in a commit message: a break table
+proves the *pair* — the check and the input that reaches it — and a negative result means one
+of the two is missing, not that the check is decoration.
+
 ### 8.1 The vector the writer and the reader share
 
 A package's layout is only checked by two implementations agreeing on one file, the same

@@ -1529,6 +1529,15 @@ worst of them: `commit_self_test` never put its committed superblock back into t
 the test that ran after it rebuilt from generation 1 and silently replaced the three commits
 before it — visible only as generation numbers going backwards in the log.
 
+**A package is read by the kernel that has to install it.** `scripts/mkpkg.py` writes a
+`.ofs` container — fixed header, canonical CBOR metadata, TOML manifest, `ofsarc` payload,
+SBOM — and the kernel reads the same file through `storage::pkg::Header::read`, printing the
+four numbers the format publishes (`specs/pkg-ofs.md` §8.1): 652 bytes, metadata at 64,
+manifest at 320, payload at 527. Two implementations of one layout agreeing on one file is
+the same evidence the checksum vectors give, and the only kind available while the kernel is
+also the only thing that can install what it reads. A reader that disagreed would install
+somebody else's bytes under a valid name.
+
 **What a damaged disk proves.** `scripts/test-storage.sh` boots fifty-three of them: the
 fifteen this slice's earlier commits needed — bad header CRC, bad array CRC, missing
 signature, no primary header at all, an ordinary MBR, an entry past the end, a damaged

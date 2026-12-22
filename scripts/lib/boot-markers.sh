@@ -1290,6 +1290,17 @@ check_kernel() {
         echo "  ok   ofsfs: snap_activate rolled back to id N"
     fi
     check_marker "$log" "[ofs-kernel] ofsfs: snap_activate of an unknown id is refused with 2" || fail=1
+    # specs/pkg-ofs.md §8.1: the kernel reads the package the host wrote, and both sides
+    # have to print the same four numbers. A reader that disagreed with the writer would
+    # install somebody else's bytes under a valid name, and no test of either alone sees it.
+    check_marker "$log" "[ofs-kernel] pkg: the vector is 652 bytes, metadata at 64 (256), manifest at 320 (207), payload at 527 (53)" || fail=1
+    # §8.2: each field damaged once, and each refusal named. A vector that is always correct
+    # exercises none of the checks, which is why these five lines exist beside it.
+    check_marker "$log" "[ofs-kernel] pkg: magic: its magic is 584653504b470000, not a package" || fail=1
+    check_marker "$log" "[ofs-kernel] pkg: version: format 2.0, and this kernel reads 1.0" || fail=1
+    check_marker "$log" "[ofs-kernel] pkg: header length: a header of 65 bytes, and this kernel reads 64" || fail=1
+    check_marker "$log" "[ofs-kernel] pkg: total: it claims 767 bytes and has 652" || fail=1
+    check_marker "$log" "[ofs-kernel] pkg: manifest offset: the manifest is at 511 for 207 bytes, past the file's 652" || fail=1
     if ! grep -qE "^\[ofs-kernel\] ofsfs: the read path asked its questions in [0-9]+ us$" "$log"; then
         echo "  FAIL ofsfs: the read path asked its questions in N us"
         fail=1
