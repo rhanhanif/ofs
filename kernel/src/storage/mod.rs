@@ -610,17 +610,25 @@ pub fn install_self_test() {
         }
     };
     // Both files, in one transaction: a package installs as a set or not at all
-    // (`specs/generations.md` §4.1 step 4).
+    // (`specs/generations.md` §4.1 step 4). A file whose content is already on the medium is
+    // not written again — the object's name is its hash, so the check is one lookup
+    // (`specs/generations.md` §4.1.1).
     let mut files: ::alloc::vec::Vec<(::alloc::vec::Vec<u8>, ::alloc::vec::Vec<u8>)> =
         ::alloc::vec::Vec::new();
+    let mut reused = 0u64;
+    let mut reader = ofsfs::read::Reader::new(&mut held, superblock);
     for name in ["hello.txt", "readme.txt"] {
         match pkg::payload_file(carried.payload(), name) {
-            // Installed under names the image does not already hold: `create_files` refuses a
-            // name that is there, which is right, and the image ships a `hello.txt` of its own.
-            Ok(file) => files.push((
-                ::alloc::format!("installed-{}", name.trim_end_matches(".txt")).into_bytes(),
-                file.data.to_vec(),
-            )),
+            Ok(file) => {
+                let object = pkg::object_name(file.data);
+                let text = core::str::from_utf8(&object).unwrap_or("");
+                let path = ::alloc::format!("/{}", text);
+                if reader.resolve(&path).is_ok() {
+                    reused += 1;
+                    continue;
+                }
+                files.push((object, file.data.to_vec()));
+            }
             Err(fault) => {
                 fault.say(name);
                 return;
@@ -631,6 +639,15 @@ pub fn install_self_test() {
         .iter()
         .map(|(name, data)| (name.as_slice(), data.as_slice()))
         .collect();
+    // Nothing new to write is the whole point of a content-addressed name: the install says so
+    // and commits nothing, because a generation that names no new object is a generation a
+    // rollback would have to undo for no reason.
+    if borrowed.is_empty() {
+        console::print("[ofs-kernel] pkg: nothing to write, ");
+        console::print_dec(reused);
+        console::println(" object(s) were already there");
+        return;
+    }
     let Ok(mut space) = ofsfs::space::FreeSpace::read(&mut held, &superblock) else {
         return;
     };
@@ -645,14 +662,21 @@ pub fn install_self_test() {
             console::print(" files in one generation");
             console::print(", at generation ");
             console::print_dec(after.generation);
-            console::println("");
+            console::print(", ");
+            console::print_dec(reused);
+            console::println(" object(s) were already there");
             // Read it back through the path a program takes, so "installed" is a claim about
             // bytes on the medium and not about a return value.
             let mut reader = ofsfs::read::Reader::new(&mut held, after);
-            match reader.resolve("/installed-hello") {
-                Ok(inode) => match reader.read("/installed-hello", &inode) {
+            let hello = pkg::object_name(b"Hello from a package.");
+            let hello_text = core::str::from_utf8(&hello).unwrap_or("");
+            let hello_path = ::alloc::format!("/{}", hello_text);
+            match reader.resolve(&hello_path) {
+                Ok(inode) => match reader.read(&hello_path, &inode) {
                     Ok(contents) => {
-                        console::print("[ofs-kernel] pkg: /installed-hello reads \"");
+                        console::print("[ofs-kernel] pkg: ");
+                        console::print(&hello_path);
+                        console::print(" reads \"");
                         for byte in contents.bytes.iter() {
                             console::print(core::str::from_utf8(core::slice::from_ref(byte)).unwrap_or("?"));
                         }

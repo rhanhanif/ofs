@@ -58,6 +58,29 @@ of a fully written directory.
 Failure at any step leaves `current` untouched; unreferenced objects are
 collected later.
 
+### 4.1.1 What this slice's store does, and how far it is from §2
+
+`specs/generations.md` §2 needs directories, a `current` symlink and a mounted tree of
+`/system`; this filesystem has flat names and no symlinks yet. What the store can be today is
+the part that makes it a *content-addressed* store rather than a copy: an object's name is
+derived from its content, so an object that is already there is never written twice.
+
+An object is named `obj-<32 hex>` — the first sixteen bytes of BLAKE3 over the file's bytes,
+in lowercase hex — and install does this:
+
+1. hash the payload file;
+2. look the name up in the root directory;
+3. if it is there, **reuse** it: nothing is written, and the install says so;
+4. if it is not, write it in the same transaction as everything else, so the generation that
+   names it names it once.
+
+The reuse step is what makes the next install of the same content cost nothing, and it is the
+only part of §2 that does not need a directory tree. The profile (`g<N>`, `current`) is the
+next slice's, and the object *refcount* that §2's GC needs is what makes reuse safe to collect
+later — until then an object lives as long as nothing deletes it, which is exactly the leak
+this slice's fsck will report.
+
+
 ### 4.2 Update
 
 Same as install, with an additional rule: the previous object set MUST remain

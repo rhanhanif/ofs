@@ -744,6 +744,9 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     storage::snap_namespace_test();
     storage::pkg::boot_test();
     storage::install_self_test();
+    // The same package again, in the same boot: every object is already there, so the second
+    // install writes nothing and commits no generation (`specs/generations.md` §4.1.1).
+    storage::install_self_test();
     storage::write_self_test();
 
     // --- 12. the stress run ------------------------------------------------

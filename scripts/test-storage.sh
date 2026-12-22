@@ -518,9 +518,10 @@ persist_check "persist-first-boot" "$OUT/persist-1.log" \
 # listing and not a count, because a count can be right about the wrong name.
 # The rollback removed the file the boot wrote; the package install is a different file and
 # survives, because nothing rolls it back. Both facts in one listing: four names from the
-# image plus the one this install added.
+# image plus the two objects this install added, in the tree's order -- which is the hash's,
+# not the alphabet's, so the objects sort where their names sort.
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
-    "ofsfs: /: inode 1, a directory of 6 names, in key order: \"readme.txt\", \"hello.txt\", \"installed-readme\", \"docs\", \"installed-hello\", \"sparse.bin\""
+    "ofsfs: /: inode 1, a directory of 6 names, in key order: \"obj-5ffd566cdd59dee9062696cdb7cd294b\", \"readme.txt\", \"hello.txt\", \"docs\", \"sparse.bin\", \"obj-efb4b67d6da198caee12da63663df078\""
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
     "ofsfs: /written.txt: no entry named \"written.txt\" in inode 1"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \

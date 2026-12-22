@@ -239,6 +239,23 @@ fn take_varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
 /// One file and not all of them, because that is what this slice installs
 /// (`specs/pkg-ofs.md` §8.3): a package with two payload files is refused by name rather
 /// than half-installed, and the fault says so.
+/// The name a piece of content is stored under: `obj-` and the first sixteen bytes of its
+/// BLAKE3, in lowercase hex (`specs/generations.md` §4.1.1).
+///
+/// The name is the whole of content addressing: two packages carrying the same bytes name the
+/// same object, so the second one costs a lookup and no write.
+pub fn object_name(data: &[u8]) -> ::alloc::vec::Vec<u8> {
+    let digest = crate::storage::blake3::truncated(data);
+    let mut name = ::alloc::vec::Vec::with_capacity(36);
+    name.extend_from_slice(b"obj-");
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for byte in digest.iter() {
+        name.push(HEX[(byte >> 4) as usize]);
+        name.push(HEX[(byte & 0xF) as usize]);
+    }
+    name
+}
+
 pub fn payload_file<'a>(payload: &'a [u8], want: &str) -> Result<PayloadFile<'a>, PayloadFault> {
     let mut at = 0usize;
     let head = payload.get(0..8).ok_or(PayloadFault::Short { at: 0 })?;

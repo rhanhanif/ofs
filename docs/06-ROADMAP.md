@@ -95,7 +95,7 @@ Each of those four is now a number rather than a claim (`specs/resilience.md` §
 
 | Clause | Evidence |
 |---|---|
-| the `fork`/`exec`/`wait`/`pipe` suite | 329 boot assertions on UEFI, 337 on BIOS, 655 from the hybrid ISO, plus fifty-three damaged disks mounted, refused or replaced by name, and eleven persistence checks over one disk booted twice, in `scripts/test-storage.sh` |
+| the `fork`/`exec`/`wait`/`pipe` suite | 330 boot assertions on UEFI, 338 on BIOS, 657 from the hybrid ISO, plus fifty-three damaged disks mounted, refused or replaced by name, and eleven persistence checks over one disk booted twice, in `scripts/test-storage.sh` |
 | the shell | `ls`, `cat`, `echo`, `ps`, `help`, `exit`, and a session that echoes and exits cleanly |
 | one hour without a crash | `168 726 iterations, no failure` in 3 600 s, plus `69 754` in 1500 s and `70 680` on the committed pre-tickless tree; `frames 126475 -> 126475`, `heap 4/2096016 -> 4/2096016`, `slots 0/0`, `zombies 0/0` |
 | boot under 2 seconds | 1 812 068–1 956 927 µs under KVM over the six runs that closed the pending set, **with the root filesystem read and its four trees walked inside that number**; 1 797 943–1 846 844 over the six that closed the rollback, 1 801 758–1 819 556 over the six that closed the file writer, 1 760 579–1 780 289 over the six that closed the allocator, 1 825 357–1 875 162 over the nine that closed the read path, 1 807 401–1 857 474 before its questions were measured separately, 1 930 208–1 949 992 before the mount moved in, and 1 590 164–1 955 589 over the P1 slice. Host load is printed with every number; TCG reports and does not assert. The range includes the idle test's deliberate sleep — 140 ms of a machine with nothing to run — and the mount's 27 ms and the walk's 48 ms, so the headroom is 2 % in the slowest run and 9 % in the fastest. The margin was not trimmed from a test: it came from one line, the masked-clock test's spin, which waited 279 ms for the thirty it was asked for, and is now a wait on the clock with the wait itself asserted (`specs/tickless.md` T21). Runs that came out over the clause did so when other work was on the machine (2 302 583–2 460 992 µs at host load 1.66–3.90, and four of those runs were the read path's ten probes before they moved out of the number; 2 426 393 µs at host load 5.17, when a stress guest had outlived its harness and was still holding three cores; and 2 215 625–2 345 624 µs at host load 1.41–1.84 while a browser's renderer held one core for the whole run, which is the same lesson on a quieter machine: that is contention and it was written down rather than averaged away, and the stress suite now kills a guest that outlives it and says so |
@@ -237,10 +237,13 @@ signed over nothing; both are said in the spec instead of implied.
 
 An install exists, as far as one file goes: the carried package's payload is written into
 the filesystem through the commit path and read back, and the two-boot case shows the second
-boot's listing with `"installed.txt"` in it — the acceptance line's "install, reboot, still
-present" at this slice's size. A package with more than one payload file is refused by name
-rather than half-installed, and the store proper (content addressing, `/apps/<id>/root`, the
-sandbox definition, the launcher entry) is the next slice, named in `specs/pkg-ofs.md` §8.3.
+boot's listing with the file in it — the acceptance line's "install, reboot, still present" at
+this slice's size. A package with more than one payload file installs as a set in one
+generation, and an object whose content is already on the medium is never written twice: its
+name is `obj-<hash>`, so the second install of the same package commits nothing at all
+(`nothing to write, 2 object(s) were already there`). The store proper (a directory tree, the
+profile `g<N>` with `current`, refcounts, `/apps/<id>/root`, the sandbox definition) is the
+next slice, named in `specs/generations.md` §4.1.1.
 
 Still to come in P2: the VFS syscalls on top of the handle, the content-addressed store, the
 sandbox, and a generation per package transaction,
