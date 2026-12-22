@@ -95,7 +95,7 @@ Each of those four is now a number rather than a claim (`specs/resilience.md` §
 
 | Clause | Evidence |
 |---|---|
-| the `fork`/`exec`/`wait`/`pipe` suite | 296 boot assertions on UEFI, 304 on BIOS, 589 from the hybrid ISO, plus fifty-two disks mounted, refused or replaced by name in `scripts/test-storage.sh` |
+| the `fork`/`exec`/`wait`/`pipe` suite | 297 boot assertions on UEFI, 305 on BIOS, 591 from the hybrid ISO, plus fifty-two disks mounted, refused or replaced by name in `scripts/test-storage.sh` |
 | the shell | `ls`, `cat`, `echo`, `ps`, `help`, `exit`, and a session that echoes and exits cleanly |
 | one hour without a crash | `168 726 iterations, no failure` in 3 600 s, plus `69 754` in 1500 s and `70 680` on the committed pre-tickless tree; `frames 126475 -> 126475`, `heap 4/2096016 -> 4/2096016`, `slots 0/0`, `zombies 0/0` |
 | boot under 2 seconds | 1 760 579–1 780 289 µs under KVM over the six runs that closed the allocator, **with the root filesystem read and its four trees walked inside that number**; 1 825 357–1 875 162 over the nine runs that closed the read path, 1 807 401–1 857 474 before its questions were measured separately, 1 930 208–1 949 992 before the mount moved in, and 1 590 164–1 955 589 over the P1 slice. Host load is printed with every number; TCG reports and does not assert. The range includes the idle test's deliberate sleep — 140 ms of a machine with nothing to run — and the mount's 27 ms and the walk's 48 ms, so the headroom is 11 % in the slowest run and 12 % in the fastest. The margin was not trimmed from a test: it came from one line, the masked-clock test's spin, which waited 279 ms for the thirty it was asked for, and is now a wait on the clock with the wait itself asserted (`specs/tickless.md` T21). Runs that came out over the clause did so when other work was on the machine (2 302 583–2 460 992 µs at host load 1.66–3.90, and four of those runs were the read path's ten probes before they moved out of the number; 2 426 393 µs at host load 5.17, when a stress guest had outlived its harness and was still holding three cores): that is contention and it was written down rather than averaged away, and the stress suite now kills a guest that outlives it and says so |
@@ -156,6 +156,12 @@ each one per rule, and seventeen breaks to prove each rule is load-bearing — o
 which reads `48656c` where `4f4653` belongs, one of which turns an 18-byte file into
 an empty one, and one of which panics. Forty-seven damaged disks in all are why those
 are cases a run has reached.
+
+The writer has started, from the block up: a leaf is built in memory, sealed with the
+checksum the walk will check, and the encoder is held to the format by a vector that the
+host's own writer also computes (a two-extent leaf of 128 bytes, checksum
+`16875adba41edd5e`). That is one node; the commit that puts it on the end of a
+copy-on-write path is next.
 
 Above that, the allocator is in: the free-space and pending-free trees are read as runs,
 each run is checked for its bounds and for overlapping the one before it, and the pending

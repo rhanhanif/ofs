@@ -457,6 +457,10 @@ pub fn alloc_self_test() {
 pub fn write_self_test() {
     use crate::console;
 
+    // The encoder, first: a node the host's writer also builds, so the two
+    // implementations of §7 are compared where nothing else can compare them.
+    crate::storage::ofsfs::write::boot_test();
+
     // SAFETY: as in `self_test`: bring-up is over and the device is used under the
     // kernel lock by one CPU at a time.
     let Some(device) = (unsafe { virtio_blk::device() }) else {

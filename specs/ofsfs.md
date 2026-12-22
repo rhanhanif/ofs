@@ -257,6 +257,11 @@ Node header, in every tree node:
 | 24 | 8 | generation that wrote this node |
 | 32 | — | items |
 
+The vector that holds the writer to this, in both directions: a leaf of two extents
+(`(1,2,0)` → `phys 10, 1 block` and `(1,2,1)` → a hole with flags bit 2), generation 7, is
+128 bytes with checksum `16875adba41edd5e` — and `scripts/mkdisk.py` computes that number
+from its own code, so a kernel whose encoder drifted prints a different one.
+
 A leaf item is `key[24]`, `value_len: u32`, `pad: u32`, `value[value_len]`. An
 internal item is `key[24]`, `child: u64`, where `child`'s subtree holds every key
 greater than or equal to this key and less than the next item's key.
@@ -728,8 +733,13 @@ contract needs:
    deferred frees; the acceptance line's "install, reboot, still present" and
    "instant snapshot and rollback" are this commit and the store on top of it.
 
-   Started, and the first part is the one everything else would have to trust: the
-   allocator (§8.1). It reads the free-space and pending-free trees as runs, checks what
+   Started in two parts. The block encoder is first: `ofsfs::write` builds a leaf in a
+   64 KiB buffer, refuses a pad that is not zero, keys that are not increasing, and items
+   that do not fit, and seals it with F5's checksum. The vector in §7 — 128 bytes,
+   `16875adba41edd5e` — is computed by `scripts/mkdisk.py` as well, so the two
+   implementations of the layout are compared and not just each one against itself.
+
+   Then the part everything else has to trust: the allocator (§8.1). It reads the free-space and pending-free trees as runs, checks what
    the numbers in them claim (F13a, F13b), and answers four allocation questions whose
    answers have to agree with each other. Five images hold the refusals to it, and the
    breaks that removed each check are recorded in §8.1: the boundary rule's absence hands

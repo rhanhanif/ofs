@@ -10,6 +10,7 @@
 pub mod read;
 pub mod space;
 pub mod walk;
+pub mod write;
 
 use crate::console;
 use crate::storage::blake3;

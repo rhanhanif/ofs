@@ -1281,6 +1281,11 @@ check_kernel() {
     else
         echo "  ok   ofsfs: the allocator asked its questions in N us"
     fi
+    # §7, the other direction: the writer's first block. A leaf of two extents in the
+    # free format is 128 bytes with one checksum, and `scripts/mkdisk.py` computes the
+    # same sixteen bytes from its own code. While the kernel is the only thing that can
+    # read what it writes, two implementations agreeing is the only evidence available.
+    check_marker "$log" "[ofs-kernel] ofsfs: write leaf of 2 items is 128 bytes, checksum 16875adba41edd5e" || fail=1
     check_marker "$log" "[ofs-kernel] storage self test passed" || fail=1
     # B5: a write is not a commit and a flush is, so the write path is exercised in
     # both steps and the bytes are read back instead of trusted. It runs after the

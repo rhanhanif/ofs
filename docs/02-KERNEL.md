@@ -1441,6 +1441,15 @@ the same disk chooses, and the reader sized its buffer from it before an extent 
 anything, so a terabyte inode was a terabyte allocation. That is F23, and the image that
 proves it is a terabyte on a filesystem of eight megabytes.
 
+**The writer's first block is checked against the host's writer.** A commit is only as
+good as the bytes it writes, so the encoder came before the commit: `ofsfs::write` builds a
+leaf in a 64 KiB buffer, refuses a pad that is not zero, a key that is not after the one
+before it, and items that do not fit, and seals the block with the checksum the walk will
+check when the file is read back. The evidence that it builds what the format says is not
+its own reader: a leaf of two extents at generation 7 is 128 bytes with checksum
+`16875adba41edd5e`, and `scripts/mkdisk.py` computes that number from its own code — the
+same agreement the BLAKE3 vectors get, applied to the block layout.
+
 **The allocator reads the free space before anything writes to it.** A tree of runs is a
 tree of intervals, and an interval can be wrong in ways a checksum cannot see: empty,
 starting inside the superblock's own two blocks, ending past the last block, or overlapping

@@ -234,8 +234,18 @@ fn article(kind: u32) -> &'static str {
     }
 }
 
-pub(crate) fn le32(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+/// A 24-byte key: `object`, `type`, zero pad, `offset`, little-endian, which is the order
+/// the bytes are compared in (`specs/ofsfs.md` §7).
+pub(crate) fn key(object: u64, kind: u32, offset: u64) -> [u8; KEY] {
+    let mut out = [0u8; KEY];
+    out[0..8].copy_from_slice(&object.to_le_bytes());
+    out[8..12].copy_from_slice(&kind.to_le_bytes());
+    out[12..16].fill(0);
+    out[16..24].copy_from_slice(&offset.to_le_bytes());
+    out
+}
+
+pub(crate) fn le32(bytes: &[u8], at: usize) -> u32 {    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
 pub(crate) fn le64(bytes: &[u8], at: usize) -> u64 {
