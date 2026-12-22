@@ -1308,10 +1308,11 @@ check_kernel() {
     check_marker "$log" "[ofs-kernel] pkg: the payload's hello.txt is 21 bytes: \"Hello from a package.\"" || fail=1
     # specs/pkg-ofs.md §8.3 and the acceptance line's "install, reboot, still present": the
     # payload is written through the commit path, and then read back through the read path.
-    check_marker "$log" "[ofs-kernel] pkg: installed 2 files in one generation, at generation 7, 0 object(s) were already there" || fail=1
-    # The object's name is its hash, so a second install of the same package finds both and
-    # writes nothing: content addressing, observed in one boot instead of argued.
-    check_marker "$log" "[ofs-kernel] pkg: /obj-efb4b67d6da198caee12da63663df078 reads \"Hello from a package.\" after the install" || fail=1
+    check_marker "$log" "[ofs-kernel] pkg: installed 2 files in one generation, at generation 8, 0 object(s) were already there" || fail=1
+    # The store is a directory, and the objects live inside it — `specs/generations.md` §2's
+    # `/system/store/` as far as a flat-namespace filesystem can get, with the path resolving
+    # through the directory the writer created.
+    check_marker "$log" "[ofs-kernel] pkg: /system/obj-efb4b67d6da198caee12da63663df078 reads \"Hello from a package.\" after the install" || fail=1
     check_marker "$log" "[ofs-kernel] pkg: nothing to write, 2 object(s) were already there" || fail=1
     check_marker "$log" "[ofs-kernel] pkg: signed: flags 1, and this kernel does not verify signatures yet" || fail=1
     if ! grep -qE "^\[ofs-kernel\] ofsfs: the read path asked its questions in [0-9]+ us$" "$log"; then

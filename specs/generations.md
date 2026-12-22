@@ -68,17 +68,18 @@ derived from its content, so an object that is already there is never written tw
 An object is named `obj-<32 hex>` — the first sixteen bytes of BLAKE3 over the file's bytes,
 in lowercase hex — and install does this:
 
-1. hash the payload file;
-2. look the name up in the root directory;
-3. if it is there, **reuse** it: nothing is written, and the install says so;
-4. if it is not, write it in the same transaction as everything else, so the generation that
+1. resolve `/system`, making it with one directory commit if it is not there;
+2. hash the payload file;
+3. look `obj-<hash>` up inside `/system`;
+4. if it is there, **reuse** it: nothing is written, and the install says so;
+5. if it is not, write it in the same transaction as everything else, so the generation that
    names it names it once.
 
-The reuse step is what makes the next install of the same content cost nothing, and it is the
-only part of §2 that does not need a directory tree. The profile (`g<N>`, `current`) is the
-next slice's, and the object *refcount* that §2's GC needs is what makes reuse safe to collect
-later — until then an object lives as long as nothing deletes it, which is exactly the leak
-this slice's fsck will report.
+The directory is the part of §2 that this filesystem could not reach before: a store needs
+somewhere to hang, and `/system` is a directory inode with a dirent of type 2 in the root,
+which `commit::create_dir` writes. What is still missing is the two-level fan-out of §2
+(`<hh>/<blake3>`), the profile (`g<N>`, `current`) and the refcount the GC will need — a flat
+`/system` holds the objects of a handful of packages and would not hold thousands.
 
 
 ### 4.2 Update

@@ -480,6 +480,85 @@ pub fn create_files(
     space: &mut FreeSpace,
     files: &[(&[u8], &[u8])],
 ) -> Result<Superblock, ()> {
+    create_in(device, superblock, space, 1, files)
+}
+
+/// Creates a directory inside `parent` and returns the new superblock and the directory's
+/// inode number, so a caller can put files in it.
+///
+/// A directory is an inode with no data tree and a dirent of type 2 in its parent — the
+/// smallest thing the format allows, which is all a store needs for `/system/store`.
+pub fn create_dir(
+    device: &mut dyn BlockDevice,
+    superblock: &Superblock,
+    space: &mut FreeSpace,
+    parent: u64,
+    name: &[u8],
+) -> Result<(Superblock, u64), ()> {
+    let mut tx = Tx::new(superblock);
+    let mut root_items = items_of(device, "root", superblock.root, superblock, walk::ROOT_TYPES)?;
+    let mut next_inode = 1u64;
+    for (key, _) in root_items.iter() {
+        if walk::le32(key, 8) == 0 {
+            next_inode = next_inode.max(walk::le64(key, 0) + 1);
+        }
+    }
+    if root_items
+        .iter()
+        .any(|(key, _)| *key == walk::key(parent, 1, fnv1a64(name)))
+    {
+        console::print("[ofs-kernel] ofsfs: write: ");
+        console::print(core::str::from_utf8(name).unwrap_or("?"));
+        console::println(" is already in that directory");
+        return Err(());
+    }
+    let inode = next_inode;
+    root_items.push((
+        walk::key(inode, 0, 0),
+        inode_value(0o040755, 0, 0, tx.generation),
+    ));
+    root_items.push((walk::key(parent, 1, fnv1a64(name)), dirent_value(inode, 2, name)));
+    root_items.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let mut buffer = ::alloc::vec![0u8; BLOCK_BYTES];
+    drain_pending(&mut tx, device, superblock, space, &mut buffer)?;
+    let old_root = superblock.root;
+    let root = rebuild(&mut tx, space, &root_items)?;
+    tx.set_root(root);
+    free_old(&mut tx, device, superblock, space, &[(old_root, walk::ROOT_TYPES)], &mut buffer)?;
+    let Some(free_block) = tx.take(space) else {
+        return Err(());
+    };
+    let runs = space.runs().to_vec();
+    let mut free_items: ::alloc::vec::Vec<write::Item<'_>> = ::alloc::vec::Vec::new();
+    let mut values: ::alloc::vec::Vec<[u8; 4]> = ::alloc::vec::Vec::new();
+    for run in runs.iter() {
+        values.push((run.blocks as u32).to_le_bytes());
+    }
+    for (run, value) in runs.iter().zip(values.iter()) {
+        free_items.push(write::Item::leaf(walk::key(0, 4, run.start), value));
+    }
+    if let Err(full) = write::leaf(tx.generation, &free_items, &mut buffer) {
+        full.say();
+        return Err(());
+    }
+    tx.put(free_block, &buffer);
+    tx.set_free_tree(free_block);
+    Ok((tx.finish(device, superblock)?, inode))
+}
+
+/// Writes files into a directory whose inode number the caller names.
+///
+/// The root directory is inode 1 and every tree this kernel writes so far was flat, so the
+/// parent was a constant in the code; naming it is what makes a directory tree possible —
+/// `/system/store/` is a directory in the same root tree, keyed by its own inode.
+pub fn create_in(
+    device: &mut dyn BlockDevice,
+    superblock: &Superblock,
+    space: &mut FreeSpace,
+    parent: u64,
+    files: &[(&[u8], &[u8])],
+) -> Result<Superblock, ()> {
     let mut tx = Tx::new(superblock);
     let mut root_items = items_of(
         device,
@@ -501,7 +580,7 @@ pub fn create_files(
     for (name, _) in files.iter() {
         if root_items
             .iter()
-            .any(|(key, _)| *key == walk::key(1, 1, fnv1a64(name)))
+            .any(|(key, _)| *key == walk::key(parent, 1, fnv1a64(name)))
         {
             console::print("[ofs-kernel] ofsfs: write: ");
             console::print(core::str::from_utf8(name).unwrap_or("?"));
@@ -538,7 +617,7 @@ pub fn create_files(
             inode_value(0o100644, data.len() as u64, extent_block, tx.generation),
         ));
         root_items.push((
-            walk::key(1, 1, fnv1a64(name)),
+            walk::key(parent, 1, fnv1a64(name)),
             dirent_value(inode, 1, name),
         ));
         inode += 1;

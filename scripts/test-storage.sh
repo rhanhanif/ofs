@@ -516,31 +516,27 @@ persist_check "persist-first-boot" "$OUT/persist-1.log" \
 # The rollback survived the reboot: the second boot's listing has four names, and the
 # file the first boot wrote and then undid is still not there. "Still present" is a
 # listing and not a count, because a count can be right about the wrong name.
-# The rollback removed the file the boot wrote; the package install is a different file and
-# survives, because nothing rolls it back. Both facts in one listing: four names from the
-# image plus the two objects this install added, in the tree's order -- which is the hash's,
-# not the alphabet's, so the objects sort where their names sort.
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
-    "ofsfs: /: inode 1, a directory of 6 names, in key order: \"obj-5ffd566cdd59dee9062696cdb7cd294b\", \"readme.txt\", \"hello.txt\", \"docs\", \"sparse.bin\", \"obj-efb4b67d6da198caee12da63663df078\""
+    "ofsfs: /: inode 1, a directory of 5 names, in key order: \"readme.txt\", \"hello.txt\", \"docs\", \"sparse.bin\", \"system\""
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
     "ofsfs: /written.txt: no entry named \"written.txt\" in inode 1"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
-    "ofsfs: using the primary, generation 9 (the secondary says 9)"
+    "ofsfs: using the primary, generation 10 (the secondary says 10)"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
     "ofsfs: tree subvolumes: 1 node, 3 items (3 subvolume)"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
-    "ofsfs: free space: 90 blocks in 1 run, the first at 38"
+    "ofsfs: free space: 79 blocks in 1 run, the first at 49"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
     "ofsfs: write: a subvolume named \"snap1\" is already in the tree, so nothing was written"
 # The second boot finds both names already in the trees, so the snapshot is refused and the
 # file is written again -- generation 7, then a rollback at 8. A test that asserted "already
 # there" and stopped would be asserting the state the rollback was supposed to leave.
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
-    "ofsfs: write: generation 8 committed, 5 block(s) written"
+    "ofsfs: write: generation 11 committed, 3 block(s) written"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
     "ofsfs: write: rolled back to \"snap1\", root 2, generation 1"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
-    "ofsfs: write: generation 9 committed, 3 block(s) written"
+    "ofsfs: write: generation 12 committed, 7 block(s) written"
 
 echo
 if [[ "$fail" -ne 0 ]]; then

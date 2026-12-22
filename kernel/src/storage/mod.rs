@@ -602,6 +602,13 @@ pub fn install_self_test() {
     };
     let mut held = PartitionDevice::new(device, partition);
 
+    // The free space is read once, before the store directory is made, and the same list is
+    // carried through the install: two reads would let the first one's allocations be
+    // invisible to the second.
+    let Ok(mut space) = ofsfs::space::FreeSpace::read(&mut held, &superblock) else {
+        return;
+    };
+
     let carried = match pkg::carried() {
         Ok(carried) => carried,
         Err(refusal) => {
@@ -616,13 +623,35 @@ pub fn install_self_test() {
     let mut files: ::alloc::vec::Vec<(::alloc::vec::Vec<u8>, ::alloc::vec::Vec<u8>)> =
         ::alloc::vec::Vec::new();
     let mut reused = 0u64;
+    // The store is a directory (`specs/generations.md` §2), made once and reused: a second
+    // boot finds it instead of failing on a name that is already there.
     let mut reader = ofsfs::read::Reader::new(&mut held, superblock);
+    let (superblock, store) = match reader.resolve("/system") {
+        Ok(inode) => (superblock, inode.number),
+        Err(_) => {
+            let Ok((after, inode)) =
+                ofsfs::commit::create_dir(&mut held, &superblock, &mut space, 1, b"system")
+            else {
+                console::println("[ofs-kernel] pkg: the store directory did not commit");
+                return;
+            };
+            // SAFETY: one writer, under the kernel lock, on the boot CPU's thread of control.
+            unsafe {
+                MOUNTED = Some((partition, after));
+            }
+            (after, inode)
+        }
+    };
+    let mut reader = ofsfs::read::Reader::new(&mut held, superblock);
+    console::print("[ofs-kernel] pkg: the store is inode ");
+    console::print_dec(store);
+    console::println("");
     for name in ["hello.txt", "readme.txt"] {
         match pkg::payload_file(carried.payload(), name) {
             Ok(file) => {
                 let object = pkg::object_name(file.data);
                 let text = core::str::from_utf8(&object).unwrap_or("");
-                let path = ::alloc::format!("/{}", text);
+                let path = ::alloc::format!("/system/{}", text);
                 if reader.resolve(&path).is_ok() {
                     reused += 1;
                     continue;
@@ -651,7 +680,7 @@ pub fn install_self_test() {
     let Ok(mut space) = ofsfs::space::FreeSpace::read(&mut held, &superblock) else {
         return;
     };
-    match ofsfs::commit::create_files(&mut held, &superblock, &mut space, &borrowed) {
+    match ofsfs::commit::create_in(&mut held, &superblock, &mut space, store, &borrowed) {
         Ok(after) => {
             // SAFETY: one writer, under the kernel lock, on the boot CPU's thread of control.
             unsafe {
@@ -670,7 +699,7 @@ pub fn install_self_test() {
             let mut reader = ofsfs::read::Reader::new(&mut held, after);
             let hello = pkg::object_name(b"Hello from a package.");
             let hello_text = core::str::from_utf8(&hello).unwrap_or("");
-            let hello_path = ::alloc::format!("/{}", hello_text);
+            let hello_path = ::alloc::format!("/system/{}", hello_text);
             match reader.resolve(&hello_path) {
                 Ok(inode) => match reader.read(&hello_path, &inode) {
                     Ok(contents) => {

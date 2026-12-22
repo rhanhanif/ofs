@@ -1539,15 +1539,18 @@ also the only thing that can install what it reads. A reader that disagreed woul
 somebody else's bytes under a valid name.
 
 **An install is a file on the medium, and the next boot's listing says so.**
-`storage::install_self_test` takes the package the kernel carries, walks its payload, and
-writes the files through `create_files` — the same commit path a test uses — then reads one
-back through the read path, because "installed" must be a claim about bytes and not about a
-return value. Each file is stored under `obj-<hash of its content>`, so an object that is
-already on the medium is reused and never written twice: the boot installs the package, then
-installs it again and says `nothing to write, 2 object(s) were already there`. The two-boot
-case is where the acceptance line lands: the second boot's listing contains the objects the
-first boot wrote, in the tree's order — which is the hash's and not the alphabet's, so they
-sort where their names sort.
+`storage::install_self_test` takes the package the kernel carries, makes `/system` if it is
+not there, walks the payload, and writes the objects with `create_in` — the same commit path a
+test uses — then reads one back through the read path, because "installed" must be a claim
+about bytes and not about a return value. Each file is stored as `obj-<hash of its content>`
+inside that directory, so an object already on the medium is reused and never written twice:
+the boot installs the package, then installs it again and says `nothing to write, 2 object(s)
+were already there`.
+
+Making a directory is a writer feature that only existed as a reader's expectation until now:
+`commit::create_dir` allocates an inode with mode `0o040755` and a dirent of type 2, and the
+read path resolves `/system/obj-…` through it without any change — a node the writer never
+made was a case the reader could never be asked about.
 
 The payload walk found a real disagreement: the reader took `file_count` as a varint where the
 format says `u32`, and answered `the payload ends inside a record` for a payload that was
