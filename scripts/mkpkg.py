@@ -113,6 +113,43 @@ def ofsarc(files: list[tuple[str, bytes]]) -> bytes:
     return bytes(out)
 
 
+def profile(ident: str, version: str, digest: bytes, generation: int = 0,
+            parent: int = 0) -> bytes:
+    """The profile a generation carries (`specs/generations.md` §3.1), as the kernel writes it.
+
+    Written here so the two implementations of the manifest can be compared: the kernel builds
+    this map for `install`, and a boot that prints a different size for the same package set is
+    a boot whose CBOR and this one disagree.
+    """
+    packages = bytearray()
+    packages.append(0x81)                 # array of one
+    packages.append(0xA3)                 # map of three
+    packages += cbor_text("digest") + cbor_bytes(digest[:32])
+    packages += cbor_text("id") + cbor_text(ident)
+    packages += cbor_text("version") + cbor_text(version)
+
+    pairs = {
+        "generation": cbor_uint(generation),
+        "parent": cbor_uint(parent),
+        "reason": cbor_text("install"),
+        "packages": bytes(packages),
+        "ofs_api": cbor_text("1.0"),
+    }
+    out = bytearray([0xA0 + len(pairs)])
+    for key in sorted((cbor_text(name) for name in pairs), key=lambda encoded: encoded):
+        out += key
+        name = _text_value(key)
+        out += pairs[name]
+    return bytes(out)
+
+
+def _text_value(encoded: bytes) -> str:
+    """The text a canonical CBOR text head holds, for the profile's own keys."""
+    length = encoded[0] & 0x1F
+    start = 1 if length < 24 else 2
+    return encoded[start:start + length].decode()
+
+
 def sbom(files: list[tuple[str, bytes]]) -> bytes:
     """The SBOM (`specs/pkg-ofs.md` §6): a CBOR array of records sorted by path bytes.
 

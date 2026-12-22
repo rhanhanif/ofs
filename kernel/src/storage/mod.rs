@@ -676,7 +676,7 @@ pub fn install_self_test() {
             "install",
             "com.example.hello",
             "1.0.0",
-            &crate::storage::blake3::truncated(carried.payload()),
+            &crate::storage::blake3::hash(carried.payload()),
         );
         files.push((pkg::profile_name(next), profile));
     }
@@ -744,6 +744,17 @@ pub fn install_self_test() {
                     console::print(" is ");
                     console::print_dec(inode.size);
                     console::println(" bytes of manifest");
+                    // The bytes, by hash: the host's `mkpkg.py` builds the same map for the
+                    // same inputs, and two implementations of one format are compared by what
+                    // they produce and not by what they believe.
+                    if let Ok(contents) = reader.read(&profile_path, &inode) {
+                        let digest = crate::storage::blake3::hash(&contents.bytes);
+                        console::print("[ofs-kernel] pkg: its bytes hash to ");
+                        for byte in digest[..8].iter() {
+                            console::print_hex_byte(*byte);
+                        }
+                        console::println("");
+                    }
                     // Read it back the way a rollback would: the profile's `packages` array,
                     // found by key and copied verbatim rather than decoded and re-encoded.
                     if let Ok(contents) = reader.read(&profile_path, &inode) {

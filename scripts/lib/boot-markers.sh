@@ -1311,14 +1311,17 @@ check_kernel() {
     check_marker "$log" "[ofs-kernel] pkg: installed 3 files in one generation, at generation 8, 0 object(s) were already there" || fail=1
     # §3.1: the profile is the generation's manifest, written in the same transaction as the
     # objects it names, and read back by name through the read path.
-    check_marker "$log" "[ofs-kernel] pkg: /system/profile-8 is 118 bytes of manifest" || fail=1
+    check_marker "$log" "[ofs-kernel] pkg: /system/profile-8 is 135 bytes of manifest" || fail=1
     # §4.4: a rollback needs the previous generation's package set, and the cheapest honest way
     # to say "the same packages" is the array's bytes verbatim -- re-encoding could differ in
     # key order, and canonical form is the one thing the profile may not differ in.
-    check_marker "$log" "[ofs-kernel] pkg: its packages array is 61 bytes" || fail=1
+    check_marker "$log" "[ofs-kernel] pkg: its packages array is 78 bytes" || fail=1
+    # The cross-implementation check this format owed: the host's `mkpkg.py` builds the same
+    # canonical map for the same inputs, and the two hash to the same eight bytes.
+    check_marker "$log" "[ofs-kernel] pkg: its bytes hash to 1d02b569d4f4dc77" || fail=1
     # §4.4 at the package level: the new generation's package set is the previous one's,
     # copied byte for byte, and nothing is deleted.
-    check_marker "$log" "[ofs-kernel] pkg: rolled back to generation 9, carrying 61 bytes of package set" || fail=1
+    check_marker "$log" "[ofs-kernel] pkg: rolled back to generation 9, carrying 78 bytes of package set" || fail=1
     # The store is a directory, and the objects live inside it — `specs/generations.md` §2's
     # `/system/store/` as far as a flat-namespace filesystem can get, with the path resolving
     # through the directory the writer created.
