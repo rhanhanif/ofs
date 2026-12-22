@@ -743,6 +743,18 @@ pub fn install_self_test() {
                     console::print(" is ");
                     console::print_dec(inode.size);
                     console::println(" bytes of manifest");
+                    // Read it back the way a rollback would: the profile's `packages` array,
+                    // found by key and copied verbatim rather than decoded and re-encoded.
+                    if let Ok(contents) = reader.read(&profile_path, &inode) {
+                        match pkg::profile_packages(&contents.bytes) {
+                            Some(packages) => {
+                                console::print("[ofs-kernel] pkg: its packages array is ");
+                                console::print_dec(packages.len() as u64);
+                                console::println(" bytes");
+                            }
+                            None => console::println("[ofs-kernel] pkg: its packages array is missing"),
+                        }
+                    }
                 }
                 Err(refusal) => refusal.say(&profile_path),
             }

@@ -297,8 +297,91 @@ pub fn profile_cbor(generation: u64, parent: u64, reason: &str, id: &str, versio
     out
 }
 
-/// The name of a profile: `profile-<generation>` (`specs/generations.md` §3.1).
+fn cbor_head(bytes: &[u8], at: usize) -> Option<(u8, u64, usize)> {
+    let first = *bytes.get(at)?;
+    let major = first >> 5;
+    let info = first & 0x1F;
+    let (value, used) = match info {
+        0..=23 => (info as u64, 1),
+        24 => (*bytes.get(at + 1)? as u64, 2),
+        25 => {
+            let hi = *bytes.get(at + 1)? as u64;
+            let lo = *bytes.get(at + 2)? as u64;
+            ((hi << 8) | lo, 3)
+        }
+        26 => {
+            let mut value = 0u64;
+            for index in 1..5 {
+                value = (value << 8) | *bytes.get(at + index)? as u64;
+            }
+            (value, 5)
+        }
+        27 => {
+            let mut value = 0u64;
+            for index in 1..9 {
+                value = (value << 8) | *bytes.get(at + index)? as u64;
+            }
+            (value, 9)
+        }
+        _ => return None,
+    };
+    Some((major, value, at + used))
+}
+
+fn cbor_skip(bytes: &[u8], at: usize) -> Option<usize> {
+    let (major, value, mut next) = cbor_head(bytes, at)?;
+    match major {
+        0 | 1 => Some(next),
+        2 | 3 => {
+            next += value as usize;
+            (next <= bytes.len()).then_some(next)
+        }
+        4 => {
+            for _ in 0..value {
+                next = cbor_skip(bytes, next)?;
+            }
+            Some(next)
+        }
+        5 => {
+            for _ in 0..value * 2 {
+                next = cbor_skip(bytes, next)?;
+            }
+            Some(next)
+        }
+        7 => Some(next),
+        _ => None,
+    }
+}
+
+/// The raw `packages` value of a profile (`specs/generations.md` §3.1), as a slice of the
+/// manifest's bytes.
 ///
+/// A rollback is "the previous generation's package set", and the cheapest honest way to say
+/// that is to copy the array verbatim rather than decode and re-encode it: re-encoding could
+/// differ in key order, and canonical form is the one thing the profile is not allowed to
+/// differ in.
+pub fn profile_packages(profile: &[u8]) -> Option<&[u8]> {
+    let (major, count, mut at) = cbor_head(profile, 0)?;
+    if major != 5 {
+        return None;
+    }
+    for _ in 0..count {
+        let (key_major, key_len, key_at) = cbor_head(profile, at)?;
+        if key_major != 3 {
+            return None;
+        }
+        let key_end = key_at + key_len as usize;
+        let key = profile.get(key_at..key_end)?;
+        let value_end = cbor_skip(profile, key_end)?;
+        if key == b"packages" {
+            return profile.get(key_end..value_end);
+        }
+        at = value_end;
+    }
+    None
+}
+
+/// The name of a profile: `profile-<generation>` (`specs/generations.md` §3.1).///
 /// The generation in the name is the filesystem generation the profile was committed in, so
 /// "which profile is current" is "the highest one in the directory": this filesystem has
 /// neither a rename nor a symlink to point at one.

@@ -1312,6 +1312,10 @@ check_kernel() {
     # §3.1: the profile is the generation's manifest, written in the same transaction as the
     # objects it names, and read back by name through the read path.
     check_marker "$log" "[ofs-kernel] pkg: /system/profile-8 is 118 bytes of manifest" || fail=1
+    # §4.4: a rollback needs the previous generation's package set, and the cheapest honest way
+    # to say "the same packages" is the array's bytes verbatim -- re-encoding could differ in
+    # key order, and canonical form is the one thing the profile may not differ in.
+    check_marker "$log" "[ofs-kernel] pkg: its packages array is 61 bytes" || fail=1
     # The store is a directory, and the objects live inside it — `specs/generations.md` §2's
     # `/system/store/` as far as a flat-namespace filesystem can get, with the path resolving
     # through the directory the writer created.
