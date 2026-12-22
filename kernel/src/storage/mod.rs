@@ -664,6 +664,22 @@ pub fn install_self_test() {
             }
         }
     }
+    // The profile is written in the same transaction as the objects it names, so the
+    // generation that has the profile has the files it lists (`specs/generations.md` §3.1).
+    // A reinstall that writes no object gets no profile either: a generation that names
+    // nothing new is a generation a rollback would have to undo for no reason.
+    if !files.is_empty() {
+        let next = superblock.generation + 1;
+        let profile = pkg::profile_cbor(
+            next,
+            superblock.generation,
+            "install",
+            "com.example.hello",
+            "1.0.0",
+            &crate::storage::blake3::truncated(carried.payload()),
+        );
+        files.push((pkg::profile_name(next), profile));
+    }
     let borrowed: ::alloc::vec::Vec<(&[u8], &[u8])> = files
         .iter()
         .map(|(name, data)| (name.as_slice(), data.as_slice()))
@@ -711,9 +727,24 @@ pub fn install_self_test() {
                         }
                         console::println("\" after the install");
                     }
-                    Err(refusal) => refusal.say("/installed-hello"),
+                    Err(refusal) => refusal.say(&hello_path),
                 },
-                Err(refusal) => refusal.say("/installed-hello"),
+                Err(refusal) => refusal.say(&hello_path),
+            }
+            // The profile is the generation's manifest, so the boot reads it the same way a
+            // package manager would: by name, through the read path, and prints its size.
+            let profile = pkg::profile_name(after.generation);
+            let profile_text = core::str::from_utf8(&profile).unwrap_or("");
+            let profile_path = ::alloc::format!("/system/{}", profile_text);
+            match reader.resolve(&profile_path) {
+                Ok(inode) => {
+                    console::print("[ofs-kernel] pkg: ");
+                    console::print(&profile_path);
+                    console::print(" is ");
+                    console::print_dec(inode.size);
+                    console::println(" bytes of manifest");
+                }
+                Err(refusal) => refusal.say(&profile_path),
             }
         }
         Err(()) => console::println("[ofs-kernel] pkg: the install did not commit"),

@@ -44,6 +44,25 @@ Canonical CBOR:
 A profile is immutable once written. Creating a generation is an atomic rename
 of a fully written directory.
 
+### 3.1 The profile as this slice writes it
+
+There is no directory rename and no symlink in this filesystem yet, so "atomic rename of a
+fully written directory" becomes the atomicity the superblock already has: the profile is a
+**file**, `profile-<N>` in `/system`, where `N` is the filesystem generation it was committed
+in — and "which profile is current" is "the highest `N` in that directory", because a commit
+either landed (and the superblock names it) or did not.
+
+The manifest carries what the format requires of it and nothing more: `generation`, `parent`,
+`reason`, `packages` (an array of one map per package: `digest`, `id`, `version`) and
+`ofs_api`. The bytes are canonical CBOR — pairs emitted in the order their *encoded* keys sort
+in, which is why the builder sorts them instead of writing them in the order this document
+lists them.
+
+The profile is written in the **same transaction** as the objects it names, so a generation
+that has a profile has the files it lists; and a reinstall that writes no new object writes no
+profile either, because a generation that names nothing new is a generation a rollback would
+have to undo for no reason.
+
 ## 4. Operations
 
 ### 4.1 Install

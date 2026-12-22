@@ -1308,7 +1308,10 @@ check_kernel() {
     check_marker "$log" "[ofs-kernel] pkg: the payload's hello.txt is 21 bytes: \"Hello from a package.\"" || fail=1
     # specs/pkg-ofs.md §8.3 and the acceptance line's "install, reboot, still present": the
     # payload is written through the commit path, and then read back through the read path.
-    check_marker "$log" "[ofs-kernel] pkg: installed 2 files in one generation, at generation 8, 0 object(s) were already there" || fail=1
+    check_marker "$log" "[ofs-kernel] pkg: installed 3 files in one generation, at generation 8, 0 object(s) were already there" || fail=1
+    # §3.1: the profile is the generation's manifest, written in the same transaction as the
+    # objects it names, and read back by name through the read path.
+    check_marker "$log" "[ofs-kernel] pkg: /system/profile-8 is 118 bytes of manifest" || fail=1
     # The store is a directory, and the objects live inside it — `specs/generations.md` §2's
     # `/system/store/` as far as a flat-namespace filesystem can get, with the path resolving
     # through the directory the writer created.

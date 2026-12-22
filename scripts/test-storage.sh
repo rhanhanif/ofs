@@ -525,7 +525,7 @@ persist_check "persist-second-boot" "$OUT/persist-2.log" \
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
     "ofsfs: tree subvolumes: 1 node, 3 items (3 subvolume)"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
-    "ofsfs: free space: 79 blocks in 1 run, the first at 49"
+    "ofsfs: free space: 77 blocks in 1 run, the first at 51"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
     "ofsfs: write: a subvolume named \"snap1\" is already in the tree, so nothing was written"
 # The second boot finds both names already in the trees, so the snapshot is refused and the
@@ -536,7 +536,7 @@ persist_check "persist-second-boot" "$OUT/persist-2.log" \
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
     "ofsfs: write: rolled back to \"snap1\", root 2, generation 1"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
-    "ofsfs: write: generation 12 committed, 7 block(s) written"
+    "ofsfs: write: generation 12 committed, 9 block(s) written"
 
 echo
 if [[ "$fail" -ne 0 ]]; then

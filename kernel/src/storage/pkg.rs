@@ -239,9 +239,117 @@ fn take_varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
 /// One file and not all of them, because that is what this slice installs
 /// (`specs/pkg-ofs.md` §8.3): a package with two payload files is refused by name rather
 /// than half-installed, and the fault says so.
-/// The name a piece of content is stored under: `obj-` and the first sixteen bytes of its
-/// BLAKE3, in lowercase hex (`specs/generations.md` §4.1.1).
+/// A profile manifest (`specs/generations.md` §3.1), the smallest one this slice needs.
 ///
+/// Canonical CBOR: the pairs are emitted in the order their encoded keys sort in, which is
+/// why they are built first and sorted by key bytes instead of written in the order the
+/// document lists them.
+pub fn profile_cbor(generation: u64, parent: u64, reason: &str, id: &str, version: &str,
+                    digest: &[u8]) -> ::alloc::vec::Vec<u8> {
+    let mut pairs: ::alloc::vec::Vec<(::alloc::vec::Vec<u8>, ::alloc::vec::Vec<u8>)> =
+        ::alloc::vec::Vec::new();
+
+    let mut key = ::alloc::vec::Vec::new();
+    let mut value = ::alloc::vec::Vec::new();
+    cbor_text(&mut key, "generation");
+    cbor_uint(&mut value, generation);
+    pairs.push((key, value));
+
+    let mut key = ::alloc::vec::Vec::new();
+    let mut value = ::alloc::vec::Vec::new();
+    cbor_text(&mut key, "parent");
+    cbor_uint(&mut value, parent);
+    pairs.push((key, value));
+
+    let mut key = ::alloc::vec::Vec::new();
+    let mut value = ::alloc::vec::Vec::new();
+    cbor_text(&mut key, "reason");
+    cbor_text(&mut value, reason);
+    pairs.push((key, value));
+
+    // One package, as an array of one map: `id`, `version`, `digest`.
+    let mut key = ::alloc::vec::Vec::new();
+    let mut value = ::alloc::vec::Vec::new();
+    cbor_text(&mut key, "packages");
+    value.push(0x81); // array of one
+    value.push(0xA3); // map of three
+    cbor_text(&mut value, "digest");
+    cbor_bytes(&mut value, digest);
+    cbor_text(&mut value, "id");
+    cbor_text(&mut value, id);
+    cbor_text(&mut value, "version");
+    cbor_text(&mut value, version);
+    pairs.push((key, value));
+
+    let mut key = ::alloc::vec::Vec::new();
+    let mut value = ::alloc::vec::Vec::new();
+    cbor_text(&mut key, "ofs_api");
+    cbor_text(&mut value, "1.0");
+    pairs.push((key, value));
+
+    pairs.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut out = ::alloc::vec::Vec::new();
+    out.push(0xA0 + pairs.len() as u8);
+    for (key, value) in pairs {
+        out.extend_from_slice(&key);
+        out.extend_from_slice(&value);
+    }
+    out
+}
+
+/// The name of a profile: `profile-<generation>` (`specs/generations.md` §3.1).
+///
+/// The generation in the name is the filesystem generation the profile was committed in, so
+/// "which profile is current" is "the highest one in the directory": this filesystem has
+/// neither a rename nor a symlink to point at one.
+pub fn profile_name(generation: u64) -> ::alloc::vec::Vec<u8> {
+    ::alloc::format!("profile-{}", generation).into_bytes()
+}
+
+fn cbor_uint(out: &mut ::alloc::vec::Vec<u8>, value: u64) {
+    if value < 24 {
+        out.push(value as u8);
+    } else if value < 1 << 8 {
+        out.push(0x18);
+        out.push(value as u8);
+    } else if value < 1 << 16 {
+        out.push(0x19);
+        out.extend_from_slice(&(value as u16).to_be_bytes());
+    } else {
+        out.push(0x1A);
+        out.extend_from_slice(&(value as u32).to_be_bytes());
+    }
+}
+
+fn cbor_text(out: &mut ::alloc::vec::Vec<u8>, text: &str) {
+    let bytes = text.as_bytes();
+    if bytes.len() < 24 {
+        out.push(0x60 + bytes.len() as u8);
+    } else if bytes.len() < 256 {
+        out.push(0x78);
+        out.push(bytes.len() as u8);
+    } else {
+        out.push(0x79);
+        out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    }
+    out.extend_from_slice(bytes);
+}
+
+fn cbor_bytes(out: &mut ::alloc::vec::Vec<u8>, bytes: &[u8]) {
+    if bytes.len() < 24 {
+        out.push(0x40 + bytes.len() as u8);
+    } else if bytes.len() < 256 {
+        out.push(0x58);
+        out.push(bytes.len() as u8);
+    } else {
+        out.push(0x59);
+        out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    }
+    out.extend_from_slice(bytes);
+}
+
+/// The name a piece of content is stored under: `obj-` and the first sixteen bytes of its
+/// BLAKE3, in lowercase hex (`specs/generations.md` §4.1.1).///
 /// The name is the whole of content addressing: two packages carrying the same bytes name the
 /// same object, so the second one costs a lookup and no write.
 pub fn object_name(data: &[u8]) -> ::alloc::vec::Vec<u8> {
