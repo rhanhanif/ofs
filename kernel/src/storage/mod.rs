@@ -448,6 +448,40 @@ pub fn alloc_self_test() {
     console::println(" us");
 }
 
+/// The commit path, measured on its own: one snapshot, committed, and then a second mount
+/// that has to find it. It writes, so it runs after the budget with the other probes.
+pub fn commit_self_test() {
+    use crate::console;
+
+    // SAFETY: as in `read_self_test`: the mount was kept by `self_test` on the boot CPU.
+    let mounted = unsafe { MOUNTED };
+    let Some((partition, superblock)) = mounted else {
+        return;
+    };
+    // SAFETY: bring-up is over and the device is used under the kernel lock by one CPU.
+    let Some(device) = (unsafe { virtio_blk::device() }) else {
+        return;
+    };
+
+    let mut held = PartitionDevice::new(device, partition);
+    let before = crate::time::boot_micros();
+    let Ok(mut space) = ofsfs::space::FreeSpace::read(&mut held, &superblock) else {
+        return;
+    };
+    if ofsfs::commit::snapshot(&mut held, &superblock, &mut space, b"snap1").is_err() {
+        console::println("[ofs-kernel] ofsfs: the snapshot did not commit");
+        return;
+    }
+    let asked = crate::time::boot_micros().saturating_sub(before);
+    console::print("[ofs-kernel] ofsfs: the snapshot took ");
+    console::print_dec(asked);
+    console::println(" us");
+    console::println("[ofs-kernel] ofsfs: mounting again, to see what the medium says");
+    if ofsfs::mount(&mut held).is_err() {
+        console::println("[ofs-kernel] ofsfs: the second mount failed");
+    }
+}
+
 /// The write half: a scratch sector written, flushed and read back.
 ///
 /// Runs after the boot budget, through the `BlockDevice` trait the filesystem will

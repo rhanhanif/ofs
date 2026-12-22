@@ -466,3 +466,51 @@ if [[ "$fail" -ne 0 ]]; then
 fi
 
 echo "PASS: storage refusal test ($cases images, each refusal named)"
+
+# The acceptance line's "install, reboot, still present", which no single boot can show:
+# one disk, booted twice, and the second boot must mount what the first committed. The
+# free-space count is the evidence that survives: 112 blocks before the snapshot, 110
+# after it, and the two blocks the commit used are the two that are missing.
+echo
+echo "[persistence] one disk, booted twice"
+PERSIST="$OUT/persist.img"
+"$ROOT/scripts/mkdisk.py" --path "$PERSIST" --damage none >/dev/null
+persist_boot() {
+    local log="$1"
+    rm -f "$log"
+    set +e
+    timeout 90 qemu-system-x86_64 \
+        -machine q35 -smp 4 -m 512 -cpu qemu64 \
+        -drive format=raw,file="$IMG",if=ide \
+        -drive format=raw,file="$PERSIST",if=none,id=disk0 \
+        -device virtio-blk-pci,drive=disk0,disable-legacy=on \
+        -device isa-debug-exit,iobase=0x501,iosize=0x04 \
+        -net none -display none -serial "file:$log" -no-reboot \
+        >/dev/null 2>&1
+    set -e
+}
+persist_boot "$OUT/persist-1.log"
+persist_boot "$OUT/persist-2.log"
+persist_check() {
+    local name="$1" log="$2" message="$3"
+    cases=$((cases + 1))
+    if grep -qF -- "$message" "$log"; then
+        echo "  ok   $name: $message"
+    else
+        echo "  FAIL $name: expected \"$message\""
+        fail=1
+    fi
+}
+persist_check "persist-first-boot" "$OUT/persist-1.log" \
+    "ofsfs: write: generation 2 committed, 2 block(s) written"
+persist_check "persist-second-boot" "$OUT/persist-2.log" \
+    "ofsfs: using the primary, generation 2 (the secondary says 2)"
+persist_check "persist-second-boot" "$OUT/persist-2.log" \
+    "ofsfs: tree subvolumes: 1 node, 2 items (2 subvolume)"
+persist_check "persist-second-boot" "$OUT/persist-2.log" \
+    "ofsfs: free space: 110 blocks in 1 run, the first at 18"
+persist_check "persist-second-boot" "$OUT/persist-2.log" \
+    "ofsfs: write: a subvolume named \"snap1\" is already in the tree, so nothing was written"
+
+echo
+echo "PASS: storage refusal test ($cases images, each refusal named)"

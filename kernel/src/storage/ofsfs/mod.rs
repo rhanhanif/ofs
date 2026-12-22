@@ -7,6 +7,7 @@
 //!
 //! Requirements: `specs/ofsfs.md` F1, F2, F3, F4, F10, §5.1, §7.2.
 
+pub mod commit;
 pub mod read;
 pub mod space;
 pub mod walk;
@@ -147,8 +148,35 @@ pub struct Superblock {
     pub uuid: [u8; 16],
 }
 
-fn le32(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+/// Encodes a superblock into `block`, sealed with its own checksum (`specs/ofsfs.md` §5).
+///
+/// The rest of the block is zero, which is what F1's "the rest of the block MUST be zero"
+/// asks of a writer and what a mount therefore finds. Every field is written from the
+/// struct and not from the block that was read, so a copy this kernel writes carries only
+/// values it decided.
+pub fn encode(superblock: &Superblock, block: &mut [u8]) -> Result<(), ()> {
+    if block.len() != BLOCK_BYTES {
+        return Err(());
+    }
+    block.fill(0);
+    block[16..24].copy_from_slice(&MAGIC);
+    block[24..28].copy_from_slice(&VERSION.to_le_bytes());
+    block[28..32].copy_from_slice(&BLOCK_SIZE.to_le_bytes());
+    block[32..40].copy_from_slice(&superblock.block_count.to_le_bytes());
+    block[40..48].copy_from_slice(&superblock.generation.to_le_bytes());
+    block[48..56].copy_from_slice(&superblock.root.to_le_bytes());
+    block[56..64].copy_from_slice(&superblock.subvolume_tree.to_le_bytes());
+    block[64..72].copy_from_slice(&superblock.free_tree.to_le_bytes());
+    block[72..80].copy_from_slice(&superblock.pending_free_tree.to_le_bytes());
+    block[80..96].copy_from_slice(&superblock.uuid);
+    block[96..104].copy_from_slice(&KNOWN_FEATURES.to_le_bytes());
+    block[104..112].copy_from_slice(&superblock.oldest_live.to_le_bytes());
+    let checksum = blake3::truncated(block);
+    block[..16].copy_from_slice(&checksum);
+    Ok(())
+}
+
+fn le32(bytes: &[u8], at: usize) -> u32 {    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
 fn le64(bytes: &[u8], at: usize) -> u64 {

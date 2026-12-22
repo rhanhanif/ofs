@@ -17,7 +17,7 @@ help:
 	@echo "make iso         write build/ofs.iso (optical media: UEFI and BIOS)"
 	@echo "make test        build everything and run all three smoke tests"
 	@echo "make test-iso    boot build/ofs.iso under both firmwares and check the logs"
-	@echo "make test-storage boot fifty-two damaged disks and check every refusal"
+	@echo "make test-storage boot fifty-seven damaged disks and check every refusal"
 	@echo "make test-uefi   boot the UEFI path headless and check the serial log"
 	@echo "make test-bios   boot the BIOS disk image headless and check the serial log"
 	@echo "make test-stress boot the stress loop for OFS_STRESS_SECONDS and check the counters"

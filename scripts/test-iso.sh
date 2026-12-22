@@ -46,11 +46,20 @@ echo "[2/4] building the ISO" >&2
 # machine that boots from it still needs somewhere for the block layer to write, and
 # the self test exercises exactly that (`specs/block.md` §7).
 mkdir -p "$OUT"
-"$ROOT/scripts/mkdisk.py" --path "$DISK" >/dev/null
+
+# One fresh disk per boot, not one per run. The kernel now commits on the disk it is
+# given (a snapshot: `specs/ofsfs.md` F11), so a second boot of the same image sees a
+# filesystem the first one left at generation 2 -- and the two firmware paths would be
+# compared on different disks while claiming to be compared on one kernel.
+fresh_disk() {
+    "$ROOT/scripts/mkdisk.py" --path "$DISK" >/dev/null
+}
+fresh_disk
 
 fail=0
 
 boot_bios() {
+    fresh_disk
     echo "[3/4] booting the ISO (SeaBIOS, headless)" >&2
     rm -f "$LOG_BIOS"
     set +e
@@ -74,6 +83,7 @@ boot_bios() {
 }
 
 boot_uefi() {
+    fresh_disk
     echo "[4/4] booting the ISO (UEFI, headless)" >&2
     [[ -f "$OVMF_CODE" ]] || { echo "missing OVMF firmware: $OVMF_CODE"; exit 1; }
     [[ -f "$OVMF_VARS" ]] || { echo "missing OVMF variables: $OVMF_VARS"; exit 1; }

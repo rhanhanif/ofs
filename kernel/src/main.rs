@@ -739,6 +739,7 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     // (`specs/block.md` §8, `specs/ofsfs.md` §7.4, §8.1).
     storage::read_self_test();
     storage::alloc_self_test();
+    storage::commit_self_test();
     storage::write_self_test();
 
     // --- 12. the stress run ------------------------------------------------

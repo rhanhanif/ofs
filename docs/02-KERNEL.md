@@ -1469,14 +1469,14 @@ with the free space unchanged), and then the rest, after which the list is empty
 questions run after the budget line with the read path's, for the same reason: a boot reads
 its filesystem, and a boot does not ask an allocator what it would hand out.
 
-**What a damaged disk proves.** `scripts/test-storage.sh` boots fifty-two of them: the
+**What a damaged disk proves.** `scripts/test-storage.sh` boots fifty-seven of them: the
 fifteen this slice's earlier commits needed — bad header CRC, bad array CRC, missing
 signature, no primary header at all, an ordinary MBR, an entry past the end, a damaged
 superblock copy, both copies damaged, a wrong magic with a valid checksum, a wrong magic
 with a stale one, a version 2, a 4096-byte block size, a block count that is not the
 device's, an unknown feature bit, and a secondary copy that is newer — eighteen images
 of the trees, one per check a walk makes, fourteen of the read path, one per rule a
-lookup or a read keeps, and five of the allocator, one per way a free run can lie. Each
+lookup or a read keeps, and five of the allocator, one per way a free run can lie, and two boots of one disk. Each
 asserts the line that names the problem and that the boot went on to finish; each tree
 case is built wrong and then
 sealed, so its checksum verifies and the check named in the test is the one that fires.

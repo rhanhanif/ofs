@@ -739,6 +739,22 @@ contract needs:
    `16875adba41edd5e` — is computed by `scripts/mkdisk.py` as well, so the two
    implementations of the layout are compared and not just each one against itself.
 
+   Then the commit path, with a snapshot as its first transaction (F11, F15): the new
+   subvolume leaf and the new free-space leaf are built in memory, both blocks are taken
+   from the allocator, written, and only then does the superblock name them — primary,
+   flush, secondary, flush. The snapshot costs two blocks here because the free-space tree
+   changes in the same transaction; a filesystem that recorded an allocation in the
+   subvolume tree and not in the free space would offer the same block to the next writer,
+   which is what the allocator refuses one layer down.
+
+   The two-boot test is the acceptance line's "still present": one disk, booted twice, and
+   the second boot must mount generation 2 and read `subvolumes: 1 node, 2 items`. That
+   test found the commit's first bug, and it was a good one: the free-space leaf was built
+   from the runs read *before* its own block was taken, so the leaf recorded block 17 as
+   free while living in block 17. A single boot cannot see that — the in-memory free space
+   was right — and the second boot printed `111 blocks in 1 run, the first at 17` where the
+   honest answer is `110 blocks ... at 18`.
+
    Then the part everything else has to trust: the allocator (§8.1). It reads the free-space and pending-free trees as runs, checks what
    the numbers in them claim (F13a, F13b), and answers four allocation questions whose
    answers have to agree with each other. Five images hold the refusals to it, and the

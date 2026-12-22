@@ -1286,6 +1286,21 @@ check_kernel() {
     # same sixteen bytes from its own code. While the kernel is the only thing that can
     # read what it writes, two implementations agreeing is the only evidence available.
     check_marker "$log" "[ofs-kernel] ofsfs: write leaf of 2 items is 128 bytes, checksum 16875adba41edd5e" || fail=1
+    # F15 and F11: one snapshot, one commit. Two blocks are written -- the subvolume leaf
+    # and the free-space leaf -- and then both superblock copies say generation 2. The
+    # second mount is the proof: a commit that only touched a cache would leave the medium
+    # at generation 1, and a mount reads the medium.
+    check_marker "$log" "[ofs-kernel] ofsfs: write: generation 2 committed, 2 block(s) written" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: mounting again, to see what the medium says" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: using the primary, generation 2 (the secondary says 2)" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: tree subvolumes: 1 node, 2 items (2 subvolume)" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: 4 trees, 8 nodes, 12 items, every node's checksum verified" || fail=1
+    if ! grep -qE "^\[ofs-kernel\] ofsfs: the snapshot took [0-9]+ us$" "$log"; then
+        echo "  FAIL ofsfs: the snapshot took N us"
+        fail=1
+    else
+        echo "  ok   ofsfs: the snapshot took N us"
+    fi
     check_marker "$log" "[ofs-kernel] storage self test passed" || fail=1
     # B5: a write is not a commit and a flush is, so the write path is exercised in
     # both steps and the bytes are read back instead of trusted. It runs after the
