@@ -520,7 +520,7 @@ persist_check "persist-first-boot" "$OUT/persist-1.log" \
 # survives, because nothing rolls it back. Both facts in one listing: four names from the
 # image plus the one this install added.
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
-    "ofsfs: /: inode 1, a directory of 5 names, in key order: \"readme.txt\", \"hello.txt\", \"docs\", \"installed.txt\", \"sparse.bin\""
+    "ofsfs: /: inode 1, a directory of 6 names, in key order: \"readme.txt\", \"hello.txt\", \"installed-readme\", \"docs\", \"installed-hello\", \"sparse.bin\""
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
     "ofsfs: /written.txt: no entry named \"written.txt\" in inode 1"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
@@ -528,7 +528,7 @@ persist_check "persist-second-boot" "$OUT/persist-2.log" \
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
     "ofsfs: tree subvolumes: 1 node, 3 items (3 subvolume)"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
-    "ofsfs: free space: 92 blocks in 1 run, the first at 36"
+    "ofsfs: free space: 90 blocks in 1 run, the first at 38"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
     "ofsfs: write: a subvolume named \"snap1\" is already in the tree, so nothing was written"
 # The second boot finds both names already in the trees, so the snapshot is refused and the

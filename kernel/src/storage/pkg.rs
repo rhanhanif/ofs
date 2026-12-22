@@ -10,7 +10,6 @@
 //! both have to say the same numbers.
 
 use crate::console;
-use crate::storage::blake3;
 
 /// The magic every package starts with (`specs/pkg-ofs.md` §2).
 pub const MAGIC: [u8; 8] = *b"OFSPKG\0\0";
@@ -76,6 +75,12 @@ impl Header {
             payload_len: le64(bytes, 0x24),
             flags,
         };
+        // §8 step 1 and §7: a signed container is refused rather than read, because this
+        // kernel has no trust set to verify a signature against and reading one anyway would
+        // be treating "signed" as a decoration.
+        if header.flags & 1 != 0 {
+            return Err(Refusal::Unsigned { flags: header.flags });
+        }
         for (which, at, length) in [
             ("metadata", header.cbor_at, header.cbor_len),
             ("manifest", header.manifest_at, header.manifest_len),
@@ -98,7 +103,6 @@ pub enum Refusal {
     Total { claims: u64, have: usize },
     Beyond { which: &'static str, at: u64, length: u64, total: u64 },
     Unsigned { flags: u32 },
-    Region { which: &'static str, stored: [u8; 32], computed: [u8; 32] },
 }
 
 fn le16(bytes: &[u8], at: usize) -> u16 {
@@ -167,19 +171,6 @@ impl Refusal {
                 console::print(": flags ");
                 console::print_dec(*flags as u64);
                 console::println(", and this kernel does not verify signatures yet");
-            }
-            Refusal::Region { which, stored, computed } => {
-                console::print(": the ");
-                console::print(which);
-                console::print(" hash is ");
-                for byte in stored.iter() {
-                    console::print_hex_byte(*byte);
-                }
-                console::print(" and its bytes hash to ");
-                for byte in computed.iter() {
-                    console::print_hex_byte(*byte);
-                }
-                console::println(", so it is not the package's own");
             }
         }
     }
@@ -354,7 +345,7 @@ pub fn boot_test() -> bool {
                 // A region moved past the end while every field above stays true: this is
                 // the only mutation the bounds check can answer, and the four above cannot
                 // -- which is why it was the one break that showed no difference at first.
-                ("manifest offset", 0x2C, 0xFF),
+                ("manifest offset", 0x2D, 0xFF),
             ];
             let mut all = true;
             for (what, at, byte) in cases {
@@ -372,8 +363,28 @@ pub fn boot_test() -> bool {
             }
             // The payload, walked the way an install walks it: one file, named, with the
             // bytes the SBOM claims.
-            let payload = &VECTOR[211..];
-            match payload_file(&VECTOR[527..], "hello.txt") {
+
+            let carried = match carried() {
+                Ok(carried) => carried,
+                Err(refusal) => {
+                    refusal.say("vector");
+                    return false;
+                }
+            };
+            // A signed container, on the same bytes: refused, because this kernel has no
+            // trust set to check a signature against and reading one anyway would treat
+            // "signed" as a decoration.
+            let mut signed = ::alloc::vec![0u8; VECTOR.len()];
+            signed.copy_from_slice(VECTOR);
+            signed[0x10] |= 1;
+            match Header::read(&signed) {
+                Ok(_) => {
+                    console::println("[ofs-kernel] pkg: signed: a signed container was read");
+                    all = false;
+                }
+                Err(refusal) => refusal.say("signed"),
+            }
+            match payload_file(carried.payload(), "hello.txt") {
                 Ok(file) => {
                     console::print("[ofs-kernel] pkg: the payload's ");
                     console::print(file.path);
@@ -390,7 +401,6 @@ pub fn boot_test() -> bool {
                     all = false;
                 }
             }
-            let _ = payload;
             all
         }
         Err(refusal) => {

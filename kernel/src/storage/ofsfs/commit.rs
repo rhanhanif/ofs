@@ -465,6 +465,21 @@ pub fn create_file(
     name: &[u8],
     data: &[u8],
 ) -> Result<Superblock, ()> {
+    create_files(device, superblock, space, &[(name, data)])
+}
+
+/// Writes several files in one transaction, which is what a package install is: one
+/// generation for the whole set, or none of it (`specs/generations.md` §4.1 step 4).
+///
+/// Every file gets its own data blocks and its own extent leaf, and the root tree is rebuilt
+/// once at the end — so the commit that names them names all of them, and a refusal anywhere
+/// leaves the filesystem exactly as it was.
+pub fn create_files(
+    device: &mut dyn BlockDevice,
+    superblock: &Superblock,
+    space: &mut FreeSpace,
+    files: &[(&[u8], &[u8])],
+) -> Result<Superblock, ()> {
     let mut tx = Tx::new(superblock);
     let mut root_items = items_of(
         device,
@@ -481,47 +496,53 @@ pub fn create_file(
             next_inode = next_inode.max(walk::le64(key, 0) + 1);
         }
     }
-    let inode = next_inode;
-    if root_items
-        .iter()
-        .any(|(key, _)| *key == walk::key(1, 1, fnv1a64(name)))
-    {
-        console::print("[ofs-kernel] ofsfs: write: ");
-        console::print(core::str::from_utf8(name).unwrap_or("?"));
-        console::println(" is already in the root directory");
-        return Err(());
+    // Every name is checked before a block is taken, so a set with one duplicate leaves the
+    // free space untouched instead of half-spent on names that will never be written.
+    for (name, _) in files.iter() {
+        if root_items
+            .iter()
+            .any(|(key, _)| *key == walk::key(1, 1, fnv1a64(name)))
+        {
+            console::print("[ofs-kernel] ofsfs: write: ");
+            console::print(core::str::from_utf8(name).unwrap_or("?"));
+            console::println(" is already in the root directory");
+            return Err(());
+        }
     }
 
-    // The file's own tree, one leaf, in a block of its own.
-    let blocks = (data.len() as u64).div_ceil(BLOCK_BYTES as u64).max(1);
-    let Some(data_block) = tx.take(space) else {
-        console::println("[ofs-kernel] ofsfs: write: no free block for the data");
-        return Err(());
-    };
-    let Some(extent_block) = tx.take(space) else {
-        console::println("[ofs-kernel] ofsfs: write: no free block for the extent tree");
-        return Err(());
-    };
-    let mut payload = ::alloc::vec![0u8; (blocks as usize) * BLOCK_BYTES];
-    payload[..data.len()].copy_from_slice(data);
-    tx.put(data_block, &payload);
     let mut buffer = ::alloc::vec![0u8; BLOCK_BYTES];
-    let extent = extent_value(data_block, blocks as u32, 0);
-    let extent_items = [write::Item::leaf(walk::key(inode, 2, 0), &extent)];
-    if let Err(full) = write::leaf(tx.generation, &extent_items, &mut buffer) {
-        full.say();
-        return Err(());
+    let mut inode = next_inode;
+    for (name, data) in files.iter() {
+        // The file's own tree, one leaf, in a block of its own.
+        let blocks = (data.len() as u64).div_ceil(BLOCK_BYTES as u64).max(1);
+        let Some(data_block) = tx.take(space) else {
+            console::println("[ofs-kernel] ofsfs: write: no free block for the data");
+            return Err(());
+        };
+        let Some(extent_block) = tx.take(space) else {
+            console::println("[ofs-kernel] ofsfs: write: no free block for the extent tree");
+            return Err(());
+        };
+        let mut payload = ::alloc::vec![0u8; (blocks as usize) * BLOCK_BYTES];
+        payload[..data.len()].copy_from_slice(data);
+        tx.put(data_block, &payload);
+        let extent = extent_value(data_block, blocks as u32, 0);
+        let extent_items = [write::Item::leaf(walk::key(inode, 2, 0), &extent)];
+        if let Err(full) = write::leaf(tx.generation, &extent_items, &mut buffer) {
+            full.say();
+            return Err(());
+        }
+        tx.put(extent_block, &buffer);
+        root_items.push((
+            walk::key(inode, 0, 0),
+            inode_value(0o100644, data.len() as u64, extent_block, tx.generation),
+        ));
+        root_items.push((
+            walk::key(1, 1, fnv1a64(name)),
+            dirent_value(inode, 1, name),
+        ));
+        inode += 1;
     }
-    tx.put(extent_block, &buffer);
-
-    root_items.push((
-        walk::key(inode, 0, 0),
-        inode_value(0o100644, data.len() as u64, extent_block, tx.generation),
-    ));
-    root_items.push((
-        walk::key(1, 1, fnv1a64(name)),
-        dirent_value(inode, 1, name),
-    ));
     root_items.sort_by(|left, right| left.0.cmp(&right.0));
 
     // F13's drain runs first, so the transaction that needs space can use what the last one

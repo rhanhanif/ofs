@@ -589,7 +589,7 @@ pub fn read(handles: &mut [OpenFile], handle: u64, dst: &mut [u8]) -> Result<u64
     }
     // A handle on the disk filesystem reads a window from its own offset, through the
     // same reader every other read in this kernel goes through (`specs/ramfs.md` F23).
-    if let Object::Disk { inode, size } = open.object {
+    if let Object::Disk { inode, .. } = open.object {
         let offset = open.offset;
         let handle = crate::storage::disk_read(inode, offset, dst);
         return match handle {

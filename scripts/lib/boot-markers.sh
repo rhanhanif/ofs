@@ -1293,14 +1293,14 @@ check_kernel() {
     # specs/pkg-ofs.md §8.1: the kernel reads the package the host wrote, and both sides
     # have to print the same four numbers. A reader that disagreed with the writer would
     # install somebody else's bytes under a valid name, and no test of either alone sees it.
-    check_marker "$log" "[ofs-kernel] pkg: the vector is 652 bytes, metadata at 64 (256), manifest at 320 (207), payload at 527 (53)" || fail=1
+    check_marker "$log" "[ofs-kernel] pkg: the vector is 770 bytes, metadata at 64 (256), manifest at 320 (207), payload at 527 (98)" || fail=1
     # §8.2: each field damaged once, and each refusal named. A vector that is always correct
     # exercises none of the checks, which is why these five lines exist beside it.
     check_marker "$log" "[ofs-kernel] pkg: magic: its magic is 584653504b470000, not a package" || fail=1
     check_marker "$log" "[ofs-kernel] pkg: version: format 2.0, and this kernel reads 1.0" || fail=1
     check_marker "$log" "[ofs-kernel] pkg: header length: a header of 65 bytes, and this kernel reads 64" || fail=1
-    check_marker "$log" "[ofs-kernel] pkg: total: it claims 767 bytes and has 652" || fail=1
-    check_marker "$log" "[ofs-kernel] pkg: manifest offset: the manifest is at 511 for 207 bytes, past the file's 652" || fail=1
+    check_marker "$log" "[ofs-kernel] pkg: total: it claims 1023 bytes and has 770" || fail=1
+    check_marker "$log" "[ofs-kernel] pkg: manifest offset: the manifest is at 65344 for 207 bytes, past the file's 770" || fail=1
     # §5: the payload walked the way an install walks it. The first reader took a varint for
     # `file_count` where the format says `u32`, and the boot said `the payload ends inside a
     # record` -- the writer was right, which is the direction a cross-implementation vector
@@ -1308,8 +1308,9 @@ check_kernel() {
     check_marker "$log" "[ofs-kernel] pkg: the payload's hello.txt is 21 bytes: \"Hello from a package.\"" || fail=1
     # specs/pkg-ofs.md §8.3 and the acceptance line's "install, reboot, still present": the
     # payload is written through the commit path, and then read back through the read path.
-    check_marker "$log" "[ofs-kernel] pkg: installed installed.txt, 21 bytes, at generation 7" || fail=1
-    check_marker "$log" "[ofs-kernel] pkg: /installed.txt reads \"Hello from a package.\" after the install" || fail=1
+    check_marker "$log" "[ofs-kernel] pkg: installed 2 files in one generation, at generation 7" || fail=1
+    check_marker "$log" "[ofs-kernel] pkg: /installed-hello reads \"Hello from a package.\" after the install" || fail=1
+    check_marker "$log" "[ofs-kernel] pkg: signed: flags 1, and this kernel does not verify signatures yet" || fail=1
     if ! grep -qE "^\[ofs-kernel\] ofsfs: the read path asked its questions in [0-9]+ us$" "$log"; then
         echo "  FAIL ofsfs: the read path asked its questions in N us"
         fail=1

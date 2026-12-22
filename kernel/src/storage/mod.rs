@@ -609,42 +609,58 @@ pub fn install_self_test() {
             return;
         }
     };
-    let file = match pkg::payload_file(carried.payload(), "hello.txt") {
-        Ok(file) => file,
-        Err(fault) => {
-            fault.say("hello.txt");
-            return;
+    // Both files, in one transaction: a package installs as a set or not at all
+    // (`specs/generations.md` §4.1 step 4).
+    let mut files: ::alloc::vec::Vec<(::alloc::vec::Vec<u8>, ::alloc::vec::Vec<u8>)> =
+        ::alloc::vec::Vec::new();
+    for name in ["hello.txt", "readme.txt"] {
+        match pkg::payload_file(carried.payload(), name) {
+            // Installed under names the image does not already hold: `create_files` refuses a
+            // name that is there, which is right, and the image ships a `hello.txt` of its own.
+            Ok(file) => files.push((
+                ::alloc::format!("installed-{}", name.trim_end_matches(".txt")).into_bytes(),
+                file.data.to_vec(),
+            )),
+            Err(fault) => {
+                fault.say(name);
+                return;
+            }
         }
-    };
+    }
+    let borrowed: ::alloc::vec::Vec<(&[u8], &[u8])> = files
+        .iter()
+        .map(|(name, data)| (name.as_slice(), data.as_slice()))
+        .collect();
     let Ok(mut space) = ofsfs::space::FreeSpace::read(&mut held, &superblock) else {
         return;
     };
-    match ofsfs::commit::create_file(&mut held, &superblock, &mut space, b"installed.txt", file.data) {
+    match ofsfs::commit::create_files(&mut held, &superblock, &mut space, &borrowed) {
         Ok(after) => {
             // SAFETY: one writer, under the kernel lock, on the boot CPU's thread of control.
             unsafe {
                 MOUNTED = Some((partition, after));
             }
-            console::print("[ofs-kernel] pkg: installed installed.txt, ");
-            console::print_dec(file.data.len() as u64);
-            console::print(" bytes, at generation ");
+            console::print("[ofs-kernel] pkg: installed ");
+            console::print_dec(files.len() as u64);
+            console::print(" files in one generation");
+            console::print(", at generation ");
             console::print_dec(after.generation);
             console::println("");
             // Read it back through the path a program takes, so "installed" is a claim about
             // bytes on the medium and not about a return value.
             let mut reader = ofsfs::read::Reader::new(&mut held, after);
-            match reader.resolve("/installed.txt") {
-                Ok(inode) => match reader.read("/installed.txt", &inode) {
+            match reader.resolve("/installed-hello") {
+                Ok(inode) => match reader.read("/installed-hello", &inode) {
                     Ok(contents) => {
-                        console::print("[ofs-kernel] pkg: /installed.txt reads \"");
+                        console::print("[ofs-kernel] pkg: /installed-hello reads \"");
                         for byte in contents.bytes.iter() {
                             console::print(core::str::from_utf8(core::slice::from_ref(byte)).unwrap_or("?"));
                         }
                         console::println("\" after the install");
                     }
-                    Err(refusal) => refusal.say("/installed.txt"),
+                    Err(refusal) => refusal.say("/installed-hello"),
                 },
-                Err(refusal) => refusal.say("/installed.txt"),
+                Err(refusal) => refusal.say("/installed-hello"),
             }
         }
         Err(()) => console::println("[ofs-kernel] pkg: the install did not commit"),

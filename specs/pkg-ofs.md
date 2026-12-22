@@ -177,12 +177,20 @@ time — because a vector that is correct exercises no refusal at all:
 | the header length trusted | `pkg: a header length that is wrong was accepted`: metadata read from wherever the field points instead of at 64 |
 | the total length trusted | `pkg: a total that is wrong was accepted`: a truncated package read as if its last region were there |
 | a region's bounds not checked | `pkg: a manifest offset that is wrong was accepted`: a region named past the end of the file |
+| a signed container read anyway | not yet broken: the check refuses a `flags.signed` container by name (`flags 1, and this kernel does not verify signatures yet`), and its absence has not been run |
 
-The last row is the interesting one. Its first run showed **no difference at all**, because
+The signed row is written as owed rather than as measured, because the break has not been
+run: a table that mixes the two would be worse than one with a gap in it.
+
+The bounds row is the interesting one. Its first run showed **no difference at all**, because
 the four mutations above are all caught by the checks that come before it — the bounds check
 never saw a file with every earlier field true and a region past the end. A check that no
 input reaches is not a check, so a fifth mutation was added that moves the manifest offset
-and nothing else, and the break then showed what the check is for.
+and nothing else, and the break then showed what the check is for. That mutation then had to
+move *further* when the vector grew from 652 to 770 bytes: an offset of 511 for 207 bytes is
+inside a 770-byte file, so the damaged copy was legitimate and the check correctly accepted
+it. The test was wrong and the reader was right — the second time in this slice that a
+failure was the test's fault, which is why the mutation names the number it expects.
 
 The lesson generalises and is recorded here rather than in a commit message: a break table
 proves the *pair* — the check and the input that reaches it — and a negative result means one
@@ -197,11 +205,15 @@ id `com.example.hello`, version `1.0.0`):
 
 | Field | Value |
 |---|---|
-| total | 652 bytes |
+| total | 770 bytes |
 | metadata (CBOR) | at 64, 256 bytes |
 | manifest (TOML) | at 320, 207 bytes |
-| payload (`ofsarc`) | at 527, 53 bytes |
+| payload (`ofsarc`) | at 527, 98 bytes |
 | flags | 0 (unsigned) |
+
+The vector holds **two** payload files (`hello.txt` = `Hello from a package.` and
+`readme.txt` = `Second file, one generation.`) because an install is a set: one generation
+for the whole package or none of it, and a one-file vector cannot tell those apart.
 
 A kernel reader that prints different numbers for the same file is a reader that disagrees
 with the format, and no test of either side alone can see it. The signature block is absent
