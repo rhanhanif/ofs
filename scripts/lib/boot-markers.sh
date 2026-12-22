@@ -1272,9 +1272,23 @@ check_kernel() {
     # "instant snapshot and rollback". They are asked through the same functions the syscalls
     # call, and the id is read back from the record rather than computed -- the first version
     # answered 2 for a record that says 1, which is an id nothing can find again.
-    check_marker "$log" "[ofs-kernel] ofsfs: snap_create made a snapshot, id 1" || fail=1
+    # The two id lines are matched by shape and not by value: an id is the generation the
+    # snapshot's record carries, and that number moves with however many commits the boot
+    # made before the call -- pinning it here asserted the sequence rather than the rule,
+    # and the sequence changed the moment the mount learned to carry its own generation.
+    if ! grep -qE "^\[ofs-kernel\] ofsfs: snap_create made a snapshot, id [0-9]+$" "$log"; then
+        echo "  FAIL ofsfs: snap_create made a snapshot, id N"
+        fail=1
+    else
+        echo "  ok   ofsfs: snap_create made a snapshot, id N"
+    fi
     check_marker "$log" "[ofs-kernel] ofsfs: snap_create of the same name is refused with 17" || fail=1
-    check_marker "$log" "[ofs-kernel] ofsfs: snap_activate rolled back to id 1" || fail=1
+    if ! grep -qE "^\[ofs-kernel\] ofsfs: snap_activate rolled back to id [0-9]+$" "$log"; then
+        echo "  FAIL ofsfs: snap_activate rolled back to id N"
+        fail=1
+    else
+        echo "  ok   ofsfs: snap_activate rolled back to id N"
+    fi
     check_marker "$log" "[ofs-kernel] ofsfs: snap_activate of an unknown id is refused with 2" || fail=1
     if ! grep -qE "^\[ofs-kernel\] ofsfs: the read path asked its questions in [0-9]+ us$" "$log"; then
         echo "  FAIL ofsfs: the read path asked its questions in N us"
