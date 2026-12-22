@@ -1323,6 +1323,9 @@ check_kernel() {
     # list is readable -- a list nobody can find is a list that will not be enforced.
     check_marker "$log" "[ofs-kernel] pkg: the app view for com.example.hello is in inode 11, 155 bytes of capabilities" || fail=1
     check_marker "$log" "[ofs-kernel] pkg: /apps/com.example.hello/caps reads 155 bytes" || fail=1
+    # specs/sandbox.md §2: the matcher that will enforce those capabilities, asked the two
+    # questions a text prefix match gets wrong.
+    check_marker "$log" "[ofs-kernel] sandbox: 6 capability questions answered as specified" || fail=1
     # §4.4 at the package level: the new generation's package set is the previous one's,
     # copied byte for byte, and nothing is deleted.
     check_marker "$log" "[ofs-kernel] pkg: rolled back to generation 9, carrying 78 bytes of package set" || fail=1

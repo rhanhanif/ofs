@@ -743,6 +743,7 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     storage::disk_namespace_test();
     storage::snap_namespace_test();
     storage::pkg::boot_test();
+    storage::sandbox_test::boot_test();
     storage::install_self_test();
     // The same package again, in the same boot: every object is already there, so the second
     // install writes nothing and commits no generation (`specs/generations.md` §4.1.1).
