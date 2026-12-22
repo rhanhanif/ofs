@@ -1301,6 +1301,15 @@ check_kernel() {
     check_marker "$log" "[ofs-kernel] pkg: header length: a header of 65 bytes, and this kernel reads 64" || fail=1
     check_marker "$log" "[ofs-kernel] pkg: total: it claims 767 bytes and has 652" || fail=1
     check_marker "$log" "[ofs-kernel] pkg: manifest offset: the manifest is at 511 for 207 bytes, past the file's 652" || fail=1
+    # §5: the payload walked the way an install walks it. The first reader took a varint for
+    # `file_count` where the format says `u32`, and the boot said `the payload ends inside a
+    # record` -- the writer was right, which is the direction a cross-implementation vector
+    # is for.
+    check_marker "$log" "[ofs-kernel] pkg: the payload's hello.txt is 21 bytes: \"Hello from a package.\"" || fail=1
+    # specs/pkg-ofs.md §8.3 and the acceptance line's "install, reboot, still present": the
+    # payload is written through the commit path, and then read back through the read path.
+    check_marker "$log" "[ofs-kernel] pkg: installed installed.txt, 21 bytes, at generation 7" || fail=1
+    check_marker "$log" "[ofs-kernel] pkg: /installed.txt reads \"Hello from a package.\" after the install" || fail=1
     if ! grep -qE "^\[ofs-kernel\] ofsfs: the read path asked its questions in [0-9]+ us$" "$log"; then
         echo "  FAIL ofsfs: the read path asked its questions in N us"
         fail=1

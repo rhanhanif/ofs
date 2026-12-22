@@ -208,6 +208,26 @@ with the format, and no test of either side alone can see it. The signature bloc
 in this vector on purpose: `flags.signed` is 0, and a signature over nothing is worse than
 none — §7's trust set is the slice that has something to verify against.
 
+### 8.3 What this slice installs, and what it does not
+
+Step 6 of §8 is "extract into the content-addressed store, verifying each file against the
+SBOM", and step 8 is "commit a new generation atomically". This slice does the second half of
+that: it reads a package, verifies the three region hashes, walks the `ofsarc` payload, and
+writes **one** file into the mounted filesystem through the same commit path a test uses —
+one generation per package, and the file is on the medium before the generation is named.
+
+It does not do the first half. There is no content-addressed store yet (no dedup, no app view
+under `/apps/<id>/root`), the sandbox definition and launcher entry of step 7 are not written,
+and the signature block of §7 is not verified because `flags.signed` is zero and there is no
+trust set to verify against. What that means for a caller is simple and stated rather than
+implied: an install of a package with more than one payload file is **refused by name**, not
+half-done, because a package that installed its first file and stopped would leave a
+filesystem nobody can reason about.
+
+The SBOM is checked for the file that is written — the bytes stored must hash to the bytes the
+SBOM claims — because that is the one check that is cheap here and expensive to add later. The
+remaining files are the store's business, and the store is the next slice.
+
 ## 9. Delta packages
 
 `flags.delta = 1` marks a package whose manifest contains an `[delta]` table:

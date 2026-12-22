@@ -580,6 +580,77 @@ pub fn snap_namespace_test() {
     }
 }
 
+/// Installs the package the kernel carries: one file, one generation
+/// (`specs/pkg-ofs.md` §8.3).
+///
+/// The steps are §8's as far as this slice goes — read the header, take the payload, walk it,
+/// write the file through the commit path — so the bytes are on the medium before the
+/// generation that names them and a refusal at any point leaves the filesystem as it was.
+/// The content-addressed store, the sandbox and the launcher entry are not here; the spec
+/// names them rather than leaving a reader to guess.
+pub fn install_self_test() {
+    use crate::console;
+
+    // SAFETY: `self_test` wrote this on the boot CPU and finished; nothing writes it after.
+    let mounted = unsafe { MOUNTED };
+    let Some((partition, superblock)) = mounted else {
+        return;
+    };
+    // SAFETY: bring-up is over and the device is used under the kernel lock by one CPU.
+    let Some(device) = (unsafe { virtio_blk::device() }) else {
+        return;
+    };
+    let mut held = PartitionDevice::new(device, partition);
+
+    let carried = match pkg::carried() {
+        Ok(carried) => carried,
+        Err(refusal) => {
+            refusal.say("vector");
+            return;
+        }
+    };
+    let file = match pkg::payload_file(carried.payload(), "hello.txt") {
+        Ok(file) => file,
+        Err(fault) => {
+            fault.say("hello.txt");
+            return;
+        }
+    };
+    let Ok(mut space) = ofsfs::space::FreeSpace::read(&mut held, &superblock) else {
+        return;
+    };
+    match ofsfs::commit::create_file(&mut held, &superblock, &mut space, b"installed.txt", file.data) {
+        Ok(after) => {
+            // SAFETY: one writer, under the kernel lock, on the boot CPU's thread of control.
+            unsafe {
+                MOUNTED = Some((partition, after));
+            }
+            console::print("[ofs-kernel] pkg: installed installed.txt, ");
+            console::print_dec(file.data.len() as u64);
+            console::print(" bytes, at generation ");
+            console::print_dec(after.generation);
+            console::println("");
+            // Read it back through the path a program takes, so "installed" is a claim about
+            // bytes on the medium and not about a return value.
+            let mut reader = ofsfs::read::Reader::new(&mut held, after);
+            match reader.resolve("/installed.txt") {
+                Ok(inode) => match reader.read("/installed.txt", &inode) {
+                    Ok(contents) => {
+                        console::print("[ofs-kernel] pkg: /installed.txt reads \"");
+                        for byte in contents.bytes.iter() {
+                            console::print(core::str::from_utf8(core::slice::from_ref(byte)).unwrap_or("?"));
+                        }
+                        console::println("\" after the install");
+                    }
+                    Err(refusal) => refusal.say("/installed.txt"),
+                },
+                Err(refusal) => refusal.say("/installed.txt"),
+            }
+        }
+        Err(()) => console::println("[ofs-kernel] pkg: the install did not commit"),
+    }
+}
+
 /// The disk filesystem through the namespace a program uses (`specs/ramfs.md` F23).
 ///
 /// This calls the same `fs::open` and `fs::read` the syscalls call, with a handle table of

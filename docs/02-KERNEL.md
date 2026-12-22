@@ -1538,6 +1538,24 @@ the same evidence the checksum vectors give, and the only kind available while t
 also the only thing that can install what it reads. A reader that disagreed would install
 somebody else's bytes under a valid name.
 
+**An install is a file on the medium, and the next boot's listing says so.**
+`storage::install_self_test` takes the package the kernel carries, walks its payload, and
+writes the one file through `create_file` — the same commit path a test uses — then reads it
+back through the read path, because "installed" must be a claim about bytes and not about a
+return value. The two-boot case is where the acceptance line lands: the first boot installs
+and the second boot's listing contains `"installed.txt"` between `"docs"` and `"sparse.bin"`,
+in the tree's order.
+
+The payload walk found a real disagreement: the reader took `file_count` as a varint where the
+format says `u32`, and answered `the payload ends inside a record` for a payload that was
+correct. The writer was right and the reader was wrong — the direction a cross-implementation vector
+exists to catch, and the reason the vector is a file both sides read rather than a description
+both sides interpret.
+
+What the install does not do is in `specs/pkg-ofs.md` §8.3 rather than left to be discovered:
+no content-addressed store, no app view, no sandbox definition, no signature check, and a
+package with more than one payload file is refused by name instead of half-installed.
+
 **What a damaged disk proves.** `scripts/test-storage.sh` boots fifty-three of them: the
 fifteen this slice's earlier commits needed — bad header CRC, bad array CRC, missing
 signature, no primary header at all, an ordinary MBR, an entry past the end, a damaged

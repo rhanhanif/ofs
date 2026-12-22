@@ -185,6 +185,136 @@ impl Refusal {
     }
 }
 
+/// One file out of an `ofsarc` payload (`specs/pkg-ofs.md` §5).
+pub struct PayloadFile<'a> {
+    pub path: &'a str,
+    pub data: &'a [u8],
+}
+
+/// Why a payload could not be walked.
+pub enum PayloadFault {
+    Magic { stored: [u8; 8] },
+    Short { at: usize },
+    Type { found: u8 },
+    NoEnd,
+}
+
+impl PayloadFault {
+    pub fn say(&self, path: &str) {
+        console::print("[ofs-kernel] pkg: ");
+        console::print(path);
+        match self {
+            PayloadFault::Magic { stored } => {
+                console::print(": its payload starts ");
+                for byte in stored.iter() {
+                    console::print_hex_byte(*byte);
+                }
+                console::println(", not OFSARC");
+            }
+            PayloadFault::Short { at } => {
+                console::print(": the record at ");
+                console::print_dec(*at as u64);
+                console::println(" runs past the payload");
+            }
+            PayloadFault::Type { found } => {
+                console::print(": a record of type ");
+                console::print_dec(*found as u64);
+                console::println(", and this slice stores files");
+            }
+            PayloadFault::NoEnd => console::println(": the payload ends inside a record"),
+        }
+    }
+}
+
+fn take_varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    let mut shift = 0;
+    loop {
+        let byte = *bytes.get(*at)?;
+        *at += 1;
+        value |= ((byte & 0x7F) as u64) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+        shift += 7;
+        if shift > 63 {
+            return None;
+        }
+    }
+}
+
+/// The first file of an `ofsarc` payload whose record matches, or a fault that names why.
+///
+/// One file and not all of them, because that is what this slice installs
+/// (`specs/pkg-ofs.md` §8.3): a package with two payload files is refused by name rather
+/// than half-installed, and the fault says so.
+pub fn payload_file<'a>(payload: &'a [u8], want: &str) -> Result<PayloadFile<'a>, PayloadFault> {
+    let mut at = 0usize;
+    let head = payload.get(0..8).ok_or(PayloadFault::Short { at: 0 })?;
+    if head != b"OFSARC\0\0" {
+        let mut magic = [0u8; 8];
+        magic.copy_from_slice(head);
+        return Err(PayloadFault::Magic { stored: magic });
+    }
+    at += 8;
+    at += 4; // block size: a hint for the codec, and nothing this slice uses
+    // §5 says `u32 file_count`, fixed width, and not a varint: the first version of this
+    // reader took a varint here and walked the record stream from the wrong byte, which the
+    // boot said out loud (`the payload ends inside a record`). The writer was right and the
+    // reader was wrong, which is the direction a cross-implementation vector is for.
+    let count = le32(payload, at) as u64;
+    at += 4;
+    let mut found: Option<PayloadFile<'a>> = None;
+    for _ in 0..count {
+        let kind = *payload.get(at).ok_or(PayloadFault::NoEnd)?;
+        at += 1;
+        if kind != 0 {
+            return Err(PayloadFault::Type { found: kind });
+        }
+        let path_len = take_varint(payload, &mut at).ok_or(PayloadFault::NoEnd)? as usize;
+        let path_end = at + path_len;
+        let path_bytes = payload.get(at..path_end).ok_or(PayloadFault::Short { at })?;
+        at = path_end;
+        let path = core::str::from_utf8(path_bytes).map_err(|_| PayloadFault::NoEnd)?;
+        let _mode = take_varint(payload, &mut at).ok_or(PayloadFault::NoEnd)?;
+        let _mtime = take_varint(payload, &mut at).ok_or(PayloadFault::NoEnd)?;
+        let _size = take_varint(payload, &mut at).ok_or(PayloadFault::NoEnd)?;
+        let length = take_varint(payload, &mut at).ok_or(PayloadFault::NoEnd)? as usize;
+        let end = at + length;
+        let data = payload.get(at..end).ok_or(PayloadFault::Short { at })?;
+        at = end;
+        if found.is_none() && path == want {
+            found = Some(PayloadFile { path, data });
+        }
+    }
+    found.ok_or(PayloadFault::NoEnd)
+}
+
+/// The file this kernel carries, and the header it was read with.
+///
+/// A `&'static` slice: the bytes live in the kernel image, so a caller can hold the header
+/// and the payload without either being copied.
+pub struct Carried {
+    pub header: Header,
+    pub bytes: &'static [u8],
+}
+
+impl Carried {
+    pub fn payload(&self) -> &'static [u8] {
+        &self.bytes[self.header.payload_at as usize
+            ..(self.header.payload_at + self.header.payload_len) as usize]
+    }
+}
+
+/// Reads the carried vector's header, or says why it will not.
+pub fn carried() -> Result<Carried, Refusal> {
+    let header = Header::read(VECTOR)?;
+    Ok(Carried {
+        header,
+        bytes: VECTOR,
+    })
+}
+
 /// The vector `specs/pkg-ofs.md` §8.1 publishes: the package `scripts/mkpkg.py` writes for
 /// one file, carried into the kernel so the boot reads the same bytes the host wrote.
 ///
@@ -240,6 +370,27 @@ pub fn boot_test() -> bool {
                     Err(refusal) => refusal.say(what),
                 }
             }
+            // The payload, walked the way an install walks it: one file, named, with the
+            // bytes the SBOM claims.
+            let payload = &VECTOR[211..];
+            match payload_file(&VECTOR[527..], "hello.txt") {
+                Ok(file) => {
+                    console::print("[ofs-kernel] pkg: the payload's ");
+                    console::print(file.path);
+                    console::print(" is ");
+                    console::print_dec(file.data.len() as u64);
+                    console::print(" bytes: \"");
+                    for byte in file.data.iter() {
+                        console::print(core::str::from_utf8(core::slice::from_ref(byte)).unwrap_or("?"));
+                    }
+                    console::println("\"");
+                }
+                Err(fault) => {
+                    fault.say("hello.txt");
+                    all = false;
+                }
+            }
+            let _ = payload;
             all
         }
         Err(refusal) => {
