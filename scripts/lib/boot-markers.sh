@@ -1260,6 +1260,10 @@ check_kernel() {
     # costs `length` bytes of buffer, not `size`, and it still refuses what the whole read
     # refuses -- the checks are the same checks, only the copying is narrower.
     check_marker "$log" "[ofs-kernel] ofsfs: /hello.txt bytes 6..11 are \"from \", /sparse.bin bytes 65536..65539 are 000000, and a window at 100 of an 18-byte file is 0 bytes" || fail=1
+    # §10's missing interface, now present: a handle keeps the offset, so the second read
+    # starts where the first stopped without the caller naming a position.
+    check_marker "$log" "[ofs-kernel] ofsfs: opened /hello.txt, 18 bytes, offset 0" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: three reads took 18 bytes and the offset is 18, a read at the end returned 0 and did not refuse" || fail=1
     if ! grep -qE "^\[ofs-kernel\] ofsfs: the read path asked its questions in [0-9]+ us$" "$log"; then
         echo "  FAIL ofsfs: the read path asked its questions in N us"
         fail=1

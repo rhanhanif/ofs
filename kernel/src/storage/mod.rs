@@ -515,6 +515,8 @@ pub fn commit_self_test() {
     // Read the file back through the same path the image's files go through. A commit
     // that wrote blocks a reader cannot find would pass every count above and still be
     // useless, so the last line of this test is the file's own bytes.
+    // The file interface, last: an open file, and the offset it keeps between calls.
+    ofsfs::vfs::boot_test(&mut held, again.superblock());
     let mut reader = ofsfs::read::Reader::new(&mut held, *again.superblock());
     match reader.resolve("/written.txt") {
         Ok(inode) => match reader.read("/written.txt", &inode) {

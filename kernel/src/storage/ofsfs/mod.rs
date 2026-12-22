@@ -10,6 +10,7 @@
 pub mod commit;
 pub mod read;
 pub mod space;
+pub mod vfs;
 pub mod walk;
 pub mod write;
 

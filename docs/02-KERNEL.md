@@ -1508,6 +1508,15 @@ says so: `6 pending blocks came back at generation 4, and 0 still wait for a sna
 bug this guards against is the one that only shows up later — a floor that never rises turns
 a filesystem that commits into one whose free space only shrinks.
 
+**A handle keeps the offset, and that is the whole of a file interface.** `open` resolves a
+path once and returns the inode, the size and offset 0; `read` reads from that offset and
+moves it; a read at the end returns zero rather than refusing. The boot asks it in the shape
+that makes the offset observable — three reads of eight bytes from an 18-byte file come back
+8, 8 and 2, and the third is the case a reader that insisted on filling its buffer would have
+refused — then a fourth read that returns 0. The handle deliberately keeps no extent root:
+it carries the inode number and the reader resolves it on every call, because a root kept
+across a commit is a read of somebody else's blocks, and this slice commits.
+
 **What a damaged disk proves.** `scripts/test-storage.sh` boots fifty-three of them: the
 fifteen this slice's earlier commits needed — bad header CRC, bad array CRC, missing
 signature, no primary header at all, an ordinary MBR, an entry past the end, a damaged
