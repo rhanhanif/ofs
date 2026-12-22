@@ -92,9 +92,22 @@ timeout "$HARNESS_TIMEOUT" qemu-system-x86_64 \
     -display none \
     -serial "file:$LOG" \
     -no-reboot \
-    >/dev/null 2>&1
+    >/dev/null 2>&1 &
+GUEST=$!
+wait "$GUEST"
 QEMU_STATUS=$?
 set -e
+
+# A guest that outlives the loop is not a passing guest. It keeps three cores busy, and
+# the next suite then measures this machine's queue instead of the kernel: a budget run
+# taken after one such leak reported 2 426 393 us for a boot that takes 1 825 357 on an
+# idle host. So the pid this script started is checked and killed, and the line says so
+# rather than leaving a stray emulator for the next run to trip over.
+if kill -0 "$GUEST" 2>/dev/null; then
+    kill -TERM "$GUEST" 2>/dev/null || true
+    wait "$GUEST" 2>/dev/null || true
+    echo "  note  the guest outlived the harness (pid $GUEST) and was killed"
+fi
 
 fail=0
 

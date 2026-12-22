@@ -3,13 +3,14 @@
 **Version:** 0.1 · **Status:** draft · **Applies to:** `ofs-kernel`
 (`drivers::virtio_blk`, `fs::gpt`, `fs::block`), `scripts/mkdisk.py`
 
-**Implementation state:** the first two commits of the contract have landed —
-discovery, bring-up, the reads and writes, the table, and a partition as a device.
-`scripts/mkdisk.py` writes the image the tests boot with, including the filesystem's
-first block and its BLAKE3 checksum; `scripts/test-boot.sh` asserts §7's lines and
-`scripts/test-storage.sh` boots nine deliberately damaged images, so every refusal
-below is a case some run has reached. The mount and everything above it are still to
-come; §7 says which commit each is in.
+**Implementation state:** every commit of this contract has landed — discovery,
+bring-up, the reads and writes, the table, and a partition as a device — and the
+filesystem above it mounts, walks its four trees and answers questions
+(`specs/ofsfs.md` §9). `scripts/mkdisk.py` writes the image the tests boot with,
+including the filesystem's first block and its BLAKE3 checksum;
+`scripts/test-boot.sh` asserts §7's lines and `scripts/test-storage.sh` boots
+forty-seven deliberately damaged images, so every refusal below is a case some run
+has reached.
 
 ## 1. Scope
 
@@ -228,11 +229,11 @@ before it proves it can write one.
    ofsfs: primary superblock verifies, generation 1
    ofsfs: secondary superblock verifies, generation 1
    ofsfs: using the primary, generation 1 (the secondary says 1)
-   ofsfs: tree root: 6 nodes, 6 items (4 inode, 2 dirent)
+   ofsfs: tree root: 6 nodes, 9 items (5 inode, 4 dirent)
    ofsfs: tree subvolumes: 1 node, 1 item (1 subvolume)
    ofsfs: tree free space: 1 node, 1 item (1 free run)
    ofsfs: tree pending free: empty
-   ofsfs: 4 trees, 8 nodes, 8 items, every node's checksum verified
+   ofsfs: 4 trees, 8 nodes, 11 items, every node's checksum verified
    ofsfs: mounted read-only, 64 KiB blocks, 128 blocks, uuid 0f535953-0001-4000-8000-0f5359530001
    ofsfs: a superblock from the primary, generation 1, oldest live 1, roots 2 8 9 0
    ofsfs: 128 blocks is this device written out exactly
@@ -294,15 +295,28 @@ before it proves it can write one.
    wait had lasted the time it claimed (`specs/tickless.md` T21). Waiting on the TSC
    instead, and asserting the wait, took 468 ms out of the boot.
 
-   The number is now **1 807 401–1 857 474 µs** over six runs at host load 1.12–1.48
-   with the walk inside it, against the 2 000 000 µs clause: 142–193 ms of room, 7–10 %.
-   Before the walk it was 1 773 957–1 865 274 µs, and the difference is the eight node
-   reads the walk adds — 48–52 ms, measured by timing it, not by subtracting two ranges
-   taken at different machine loads. The margin that made room for it was real work
-   removed rather than a test shortened (`specs/tickless.md` T21), and the range is
-   still printed with the load beside it and never as a single number, because an
-   assertion that passes by three milliseconds is an assertion that will one day fail
-   for a reason that has nothing to do with the change that broke it.
+   The read path's *questions* then moved out, and the boundary moved with them for the
+   same reason the write test's did. A boot reads its root filesystem: the table, both
+   superblock copies, the mount and the walk stay inside the number. A boot does not ask
+   whether a hole reads as zeroes, and asking costs **129 533–139 927 µs** across the
+   runs measured for it — twenty to thirty node reads for ten questions. An earlier set
+   of runs reached 335 478 µs, nearly three times as much, because this repository lives
+   on an external HDD: the first probe of a cold image pays for the whole track. That is
+   up to 17 % of the clause spent on a test, and it was what pushed four runs over before
+   the boundary moved. The probes are now called from `storage::read_self_test`, next to
+   the writer, and the line they print — `ofsfs: the read path asked its questions in N
+   us` — is the measurement, so moving the boundary did not hide the cost.
+
+   The number is now **1 825 357–1 875 162 µs** over nine runs at host load 0.44–0.99,
+   with the mount and the walk still inside it, against the 2 000 000 µs clause:
+   125–175 ms of room, 6–9 %. Before the walk it was 1 773 957–1 865 274 µs, and the
+   difference is the eight node reads the walk adds — 48–52 ms, measured by timing it,
+   not by subtracting two ranges taken at different machine loads. The margin that made
+   room for it was real work removed rather than a test shortened
+   (`specs/tickless.md` T21), and the range is still printed with the load beside it and
+   never as a single number, because an assertion that passes by three milliseconds is an
+   assertion that will one day fail for a reason that has nothing to do with the change
+   that broke it.
 
    Three things the implementation had to get right that the contract only implies,
    each of them found by a boot that failed:
@@ -421,6 +435,22 @@ built, booted, reverted; what the run said is quoted.
 | type 3 not refused by name | `ofsfs: tree root: 6 nodes, 7 items (4 inode, 2 dirent, 1 xattr)` and `mounted read-only`: a tree this kernel cannot read, declared readable |
 | the tree's type mask not checked | `ofsfs: tree free space: 1 node, 1 item (1 inode)` and `mounted read-only`: an inode in the free-space tree, which the allocator would read as a run of free blocks |
 | the value's length not checked | the 60-byte inode is accepted and the tree mounts: a value a reader would read two fields past |
+| the read path verifying the blocks it reads | `ofsfs: /hello.txt: block 12: type 253, which no version of this format defines`: the damaged block is parsed and an *unrelated* rule refuses it, so a bad sector is reported as a foreign node type, with no mention of the checksum that would have named the truth |
+| the extents tiling the file | `read-out-of-order`: the file **reads successfully and wrongly** — `bytes 0..3 are 48656c` (`Hel`, from the hello block) and `bytes 65536..65539 are 546865`. An extent at index 1 is used as if it covered the file from block 0, and the hole is whatever the wrong extent left there |
+| an extent's flags | the compressed extent is read as plain and the boot prints `Hello from OFSFS.\n`: a file this kernel cannot decode, called readable |
+| a hole having no block | the bytes are identical — the check is a statement about the disk and not about the read, and without it a disk that says a hole sits at block 10 is never mentioned |
+| an extent covering a block | `no extent covers block 0`: the tiling rule objects first, one lie reported as another |
+| an inode's `size` fitting in the read path | `read-oversize`: the boot **panics** — `PANIC: <non-static panic message>` at `library/alloc/src/alloc.rs:699`, the allocator refusing a terabyte — so a disk's byte becomes a crash rather than a sentence, and the sentence it loses is the only one that could have named the number |
+| an extent covering more blocks than the file has left | `read-overrun`: the file **reads normally** — `reads "Hello from OFSFS.\n"` — while its single extent claims five blocks of data for 18 bytes. (The image is five blocks and not four billion because the filesystem-bound check adds `count` to `phys`, so an absurd count never reaches this rule) |
+| a fault naming the tree it was found in | `ofsfs: /hello.txt: block 12: an inode in the **root** tree, which does not hold one` — the sentence names the tree a path starts from instead of the tree that holds the block, which is the one thing the line exists to say |
+| an extent being inside the filesystem | `extent 0 could not read its block 1000`: the partition layer refuses the read, and the file reports a device error rather than the filesystem's size |
+| a key being a claim about its name | `no entry named "hello.txt" in inode 1`: the entry at the name's hash is named `hello.txT`, and the lookup walks past it and reports absence |
+| a listed entry being one a lookup can find | the listing prints `"sparse.bin"` and the next question about it answers `no entry named "sparse.bin" in inode 1`. The directory says a name exists that no lookup can reach |
+| `ftype` agreeing with the inode | nothing: the file reads normally while its entry calls it a directory |
+| a name being inside its value | **`PANIC: <non-static panic message>`**: a 25-byte dirent claiming a 64-byte name reads past its value, the second check whose absence is a crash and not a sentence |
+| a path going through directories | `/hello.txt/x: no entry named "x" in inode 2`: a regular file searched as if it were a directory |
+| `..` not guessed | `/..: no entry named ".." in inode 1` — and a directory that happened to hold such an entry would return it, which is the wrong file the rule exists to prevent |
+| only a file having bytes | `/docs: read 0 bytes out of a directory`: a directory handed over as an empty file |
 
 One of those breaks is the reason the refusal test boots SeaBIOS: OVMF repairs a
 damaged primary header before the kernel runs (§8), so an earlier version of the

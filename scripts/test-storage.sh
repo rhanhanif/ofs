@@ -52,6 +52,14 @@ rm -rf "$OUT"
 mkdir -p "$OUT"
 "$ROOT/scripts/build-bios-image.sh"   # writes build/bios/ofs-bios.img
 
+# The host's own queue, printed before the first boot. These cases are emulated, not
+# accelerated, so a machine with other work on it can make the kernel's own timer test
+# fail -- which is a fact about the host and not about the disk. It is printed rather than
+# asserted, because a suite that refuses to run is a suite nobody runs on a busy laptop;
+# what it must not do is let such a failure look like a defect without the number beside
+# it.
+echo "host load $(cut -d' ' -f1 /proc/loadavg) on $(nproc) cpus, before the first boot"
+
 fail=0
 cases=0
 # Extra `mkdisk.py` arguments for the next `boot_case`: the generation cases need to
@@ -73,6 +81,10 @@ boot_case() {
     local damage="$2"
     shift 2
     local messages=("$@")
+    # A case that fails keeps its own serial log. The suite boots one image at a time and
+    # reuses the same file, so a failure in the middle used to leave the *next* case's log
+    # as its only evidence -- and a flake with no evidence is a flake someone guesses about.
+    local case_fail=0
 
     cases=$((cases + 1))
     "$ROOT/scripts/mkdisk.py" --path "$DISK" --damage "$damage" \
@@ -103,6 +115,7 @@ boot_case() {
             if grep -qF -- "$message" "$LOG"; then
                 echo "  FAIL $name: \"$message\" is in the log, and it must not be"
                 fail=1
+                case_fail=1
             else
                 echo "  ok   $name: $message is not in the log"
             fi
@@ -111,19 +124,27 @@ boot_case() {
         else
             echo "  FAIL $name: expected \"$message\""
             fail=1
+            case_fail=1
         fi
     done
     if grep -qF -- "[ofs-kernel] PANIC" "$LOG"; then
         echo "  FAIL $name: the kernel panicked on a disk it should have refused"
         fail=1
+        case_fail=1
     fi
     if ! grep -qF -- "[ofs-kernel] P1 slice complete" "$LOG"; then
         echo "  FAIL $name: the boot did not finish"
         fail=1
+        case_fail=1
     fi
     if [[ "$status" -ne 33 ]]; then
         echo "  FAIL $name: QEMU exit status $status (expected 33)"
         fail=1
+        case_fail=1
+    fi
+    if [[ "$case_fail" -ne 0 ]]; then
+        cp "$LOG" "$OUT/fail-$name.log"
+        echo "  kept  build/storage/fail-$name.log"
     fi
 }
 
@@ -284,7 +305,7 @@ boot_case "tree-wrong-tree" "tree-wrong-tree" \
 # length is a minimum and not a fixed number, so the length rule has nothing to say about
 # one this long: the item bound is the only check that can refuse it.
 boot_case "tree-item-past-end" "tree-item-past-end" \
-    "ofsfs: tree root: block 7: item 1 does not fit in the block" \
+    "ofsfs: tree root: block 7: item 3 does not fit in the block" \
     "ofsfs: not mounted"
 # F10a, the count: an internal node that claims 2048 items with room for 2047. Without
 # the bound the walk reads past its own buffer — the break that removed this check did
@@ -309,18 +330,114 @@ boot_case "tree-past-end" "tree-past-end" \
 boot_case "tree-empty-internal" "tree-empty-internal" \
     "ofsfs: tree root: block 4: an internal node with no items" \
     "ofsfs: not mounted"
+# F19, the tiling rule: a file whose extents stop covering it. "There is no entry here"
+# and "this block is zeroes" are different facts, and only one of them is written down,
+# so the read refuses instead of handing back a short file.
+boot_case "read-gap" "read-gap" \
+    "ofsfs: /hello.txt: no extent covers block 0, and a file may not be sparse by omission" \
+    "ofsfs: the read path stopped, so nothing above it is asked" \
+    "!ofsfs: /hello.txt reads"
+# F19, the index rule: each extent's logical block must be the one the previous extents
+# brought the reader to. The extent sits at block 1 with nothing before it, so a reader
+# that skipped the rule would start the file at block 1 -- somebody else's bytes.
+boot_case "read-out-of-order" "read-out-of-order" \
+    "ofsfs: /sparse.bin: no extent covers block 0, and a file may not be sparse by omission" \
+    "ofsfs: the read path stopped, so nothing above it is asked" \
+    "!ofsfs: /sparse.bin: bytes 0..3 are"
+# F7/F19, an extent whose flags say it is compressed: this kernel decompresses nothing,
+# so the refusal names the flag rather than handing back compressed bytes as text.
+boot_case "read-flag" "read-flag" \
+    "ofsfs: /hello.txt: extent 0 has flag 1, which this kernel does not implement" \
+    "ofsfs: the read path stopped, so nothing above it is asked" \
+    "!ofsfs: /hello.txt reads"
+# F7/F19, a hole that names a block: a hole has none, and a reader that followed it
+# would print a neighbour's bytes where the file's zeroes are.
+boot_case "read-hole-phys" "read-hole-phys" \
+    "ofsfs: /sparse.bin: extent 1 is a hole with physical block 10, and a hole has no block to read (F7)" \
+    "ofsfs: the read path stopped, so nothing above it is asked" \
+    "!ofsfs: /sparse.bin: bytes 0..3 are"
+# F19, an extent that covers no blocks: it neither tiles nor is a hole, and a reader
+# that accepted it would advance by nothing.
+boot_case "read-empty-extent" "read-empty-extent" \
+    "ofsfs: /hello.txt: extent 0 covers no blocks, so it is not an extent" \
+    "ofsfs: the read path stopped, so nothing above it is asked" \
+    "!ofsfs: /hello.txt reads"
+# F19, an extent naming a block the filesystem does not have: refused before the device
+# is asked, because the partition layer would answer with somebody else's block.
+boot_case "read-beyond" "read-beyond" \
+    "ofsfs: /hello.txt: extent 0 names block 1000, and the filesystem holds 128 blocks" \
+    "ofsfs: the read path stopped, so nothing above it is asked" \
+    "!ofsfs: /hello.txt reads"
+# F19, an extent claiming more blocks than the file has left: the count is a number the
+# disk chooses, so a reader without this bound asks the allocator for 256 TiB before it
+# ever looks at the medium.
+boot_case "read-overrun" "read-overrun" \
+    "ofsfs: /hello.txt: extent 0 covers 5 blocks, and the file has 1" \
+    "ofsfs: the read path stopped, so nothing above it is asked" \
+    "!ofsfs: /hello.txt reads"
+# F23: a size is a claim about the medium. A terabyte on a filesystem of 128 blocks
+# cannot be read, and the refusal has to come before the buffer: without it the reader
+# sizes a `Vec` from the inode and the allocator panics on a number the disk chose.
+boot_case "read-oversize" "read-oversize" \
+    "ofsfs: /hello.txt: inode 2 says 1099511627776 bytes, and this read path holds 8388608" \
+    "ofsfs: the read path stopped, so nothing above it is asked" \
+    "!ofsfs: /hello.txt reads"
+# F17's other half, the label: a fault inside a file's extent tree names the tree the
+# block belongs to (`data`), not the tree a path starts from. An inode in there is
+# refused by name, as the walk refuses one in the free-space tree.
+boot_case "read-wrong-type" "read-wrong-type" \
+    "ofsfs: /hello.txt: block 12: an inode in the data tree, which does not hold one" \
+    "ofsfs: the read path stopped, so nothing above it is asked" \
+    "!ofsfs: /hello.txt reads"
+# F9, a key is a claim about the name. The entry sits at `hello.txt`'s hash and is named
+# `hello.txT`, so a lookup that answered with it would return a file nobody asked for.
+boot_case "read-name-hash" "read-name-hash" \
+    "ofsfs: /hello.txt: the entry at offset 43578554354706477 is named something whose hash is 43613738726809229, so the key and the name disagree" \
+    "ofsfs: the read path stopped, so nothing above it is asked"
+# F9 again, and the other half of it: an entry keyed *below* its own name's hash, which
+# no lookup could ever find. The listing must refuse it rather than print an entry the
+# filesystem can never return.
+boot_case "read-scan-hash" "read-scan-hash" \
+    "ofsfs: /: the entry at offset 4089045055110282185 is named something whose hash is 4089045055110282186, so the key and the name disagree" \
+    "ofsfs: the read path stopped, so nothing above it is asked" \
+    "!ofsfs: /docs: inode 4"
+# F9, `ftype` against the inode's mode: the entry says directory and the inode says
+# regular file, and one of the two is a lie.
+boot_case "read-ftype" "read-ftype" \
+    "ofsfs: /hello.txt: the entry \"hello.txt\" says file type 2, and inode 2 is a regular file" \
+    "ofsfs: the read path stopped, so nothing above it is asked" \
+    "!ofsfs: /hello.txt: inode 2, a regular file"
+# F9, a name whose length runs past its own value: reading it would read the following
+# item's key bytes as part of a name.
+boot_case "read-name-length" "read-name-length" \
+    "ofsfs: /hello.txt: a dirent of 25 bytes says its name is 64 of them" \
+    "ofsfs: the read path stopped, so nothing above it is asked"
+# F17, the rule that a read verifies what a walk verifies: a bad sector under the file's
+# extent tree, damaged after the block was sealed. The line names the file that needed
+# the block, which is what makes it a read path's line and not a walk's.
+boot_case "read-node-checksum" "read-node-checksum" \
+    "ofsfs: /hello.txt: block 12: its checksum does not match" \
+    "ofsfs: the read path stopped, so nothing above it is asked" \
+    "!ofsfs: /hello.txt reads"
 # F10 against itself: an empty tree is not a failure, and the walk says so. The other
 # three trees are still walked and still counted, so this case also proves the walk
 # did not stop at the first empty root.
 boot_case "tree-empty" "tree-empty" \
     "ofsfs: tree free space: empty" \
-    "ofsfs: 4 trees, 7 nodes, 7 items, every node's checksum verified" \
+    "ofsfs: 4 trees, 7 nodes, 10 items, every node's checksum verified" \
     "ofsfs: mounted read-only, 64 KiB blocks, 128 blocks"
 
 echo
 if [[ "$fail" -ne 0 ]]; then
-    echo "FAIL: storage refusal test"
-    report_fail "$LOG"
+    echo "FAIL: storage refusal test (host load $(cut -d' ' -f1 /proc/loadavg) on $(nproc) cpus)"
+    # One log per failing case, printed one after another: the last case's log is not the
+    # failure, and dumping it anyway is how a real defect gets read as a flake.
+    shopt -s nullglob
+    for kept in "$OUT"/fail-*.log; do
+        echo
+        echo "--- $kept ---"
+        report_fail "$kept"
+    done
     exit 1
 fi
 

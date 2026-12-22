@@ -65,6 +65,21 @@ UEFI path and `scripts/test-boot-bios.sh` boots the BIOS path, and the two logs
 must contain the same `[ofs-kernel]` lines, asserted from one shared list in
 `scripts/lib/boot-markers.sh`.
 
+**A combination that has never been tested, and does not work.** Both BIOS suites
+boot under TCG, and the only KVM boots in this repository are the UEFI ones, so the
+pair "legacy path plus KVM" was never asked a question until it was asked by hand:
+`qemu-system-x86_64 -machine q35,accel=kvm -smp 4 -m 512` with the same two drives
+`scripts/test-boot-bios.sh` uses prints stage 1, A20, the E820 count and
+`vbe 1024x768x32`, and then nothing at all. The guest is alive and executing firmware
+code (`0xf000:0xfa6b`, interrupts disabled, inside SeaBIOS's `int 13h` path) rather
+than triple-faulting, so this is a stop and not a crash, and it happens with a healthy
+disk and with a damaged one, before the ELF loader has printed the kernel's address.
+It is written down and not fixed here: the BIOS path is not the path a KVM user boots,
+its own suite runs on TCG, and the honest statement is that "boots under BIOS" has so
+far meant "boots under SeaBIOS on TCG", which is what the physical laptop will not be.
+Diagnosing it is a boot-loader job for the slice that boots the laptop, and inventing a
+cause now would be a guess.
+
 ### 1.3 Hybrid ISO
 
 `scripts/build-iso.sh` writes `build/ofs.iso`, a single file with two El Torito
@@ -1360,18 +1375,80 @@ number should say so.
 **The image grew a tree so that the counts mean something.** `scripts/mkdisk.py` used
 to write four zero roots, which is a legal filesystem and proves only that a function
 was called. It now writes a root tree three levels deep — one root, two internal nodes,
-three leaves, four inodes and two dirents — so a walk that handled leaves only fails
+three leaves, five inodes and four dirents — so a walk that handled leaves only fails
 here, and a walk that assumed depth 1 fails on the first child. A host-side reader
 written from `specs/ofsfs.md` §7.1 alone printed the same counts before the kernel was
 asked, which is the same two-implementations-agree discipline the checksum got.
 
-**What a damaged disk proves.** `scripts/test-storage.sh` boots thirty-three of them: the
+**The read path asks the questions a mount only promises to answer.** A filesystem that
+walks is a filesystem whose trees are well-formed; it is not one anybody can read a file
+from. The second half (`specs/ofsfs.md` F17–F23, §7.4) resolves a path one component at
+a time — the name's FNV-1a 64 for the key, the name bytes as F9's tie-break when two
+names collide — and reads a file's bytes from its extents, tiled, with a hole that reads
+as zeroes and a gap that is refused rather than read as zeroes. A lookup verifies every
+node it touches with the walk's own `load`, so there is one definition of what a node
+must satisfy and not two, and the line a fault prints names the file that needed the
+block: `ofsfs: /hello.txt: block 12: its checksum does not match`. Four refusals are
+asked for on purpose on a healthy disk — a path through a file, `..`, and a directory's
+bytes — because a boot that never asks for a refusal never proves the check exists.
+
+A read has to be bounded by what it can hold, and the bound is not the file's: `size` is
+four bytes of a block a damaged disk can rewrite, and the reader sizes its buffer from it
+before an extent has proved anything. F23 refuses a size larger than the filesystem or
+than the arena, which is the same argument F19 makes about an extent's `count` one level
+down, and the break table records what its absence does — `Vec::with_capacity` asks the
+allocator for the terabyte the disk claimed, and the panic that follows cannot even print
+the number, because the allocator's message is formatted and this kernel's handler prints
+static ones. A file is still read whole into one `Vec`, so what this version can read is
+bounded by the arena rather than by the file; a window is what removes that, and it is
+the VFS's `read(2)` that needs one (`specs/ofsfs.md` §10).
+
+The image grew a fourth file so the hole is tested and not described: `sparse.bin`,
+65 539 bytes, one data block and one hole, so the boot prints the three bytes before the
+hole, the three after it, and the hole's own three zeroes. Writing it is what produced
+two of the rules: a dirent's `ftype` has to agree with the inode's `mode` — two answers
+about one file, one of them a lie — and a key is a claim about the name, so an entry
+keyed below its own name's hash is an entry no lookup can ever find.
+
+Seventeen of the read path's rules were then removed one at a time, as the walk's had
+been, and the image that exists to break each was booted against the hole
+(`specs/ofsfs.md` §7.5). The results are less uniform than the walk's and worth the
+space: the extents-tile rule's absence does not refuse at all — `sparse.bin` reads
+`48656c` where `4f4653` belongs, a file whose first bytes are somebody else's; the
+end-of-file gap rule's absence turns an 18-byte file into an empty one while its size
+still says 18; the name-length rule's absence **panics**, the third check in this project
+whose loss is a crash rather than a sentence; the size rule's absence is a crash too, and
+the worst of the four, for the reason argued above; and the hole's-`phys` rule's absence
+changes no byte at all, because it is a statement about the disk and not about the read.
+Three of the seventeen have no image, because F22's refusals live on a healthy disk:
+removing one does not unmake a refusal, it lets a question through that should never
+have been answered.
+
+Three of the seventeen came out of writing the tests rather than out of the code. A file's
+extent tree is a tree like any other and a fault in it has to name *it* — the first
+version passed the string `root` down both descents, so an inode in a file's data tree
+was reported as `an inode in the root tree, which does not hold one`, the one line whose
+job is to say where the damage is saying the wrong place. And a damaged disk chooses an
+extent's `count` as freely as it chooses anything else: without a bound against the
+blocks the file has left, an 18-byte file whose extent claims five blocks is read as if
+the claim were true, and a count of four billion would ask the allocator for 256 TiB
+before the medium was touched — except that it cannot, because the filesystem-bound check
+adds `count` to `phys` first. That asymmetry is written down in the table rather than
+smoothed away: the two rules cover the same field from different sides, and the image
+uses five because four billion never reaches the rule that exists for it. The third is
+the same argument one level up, and needs no second telling: a file's `size` is a number
+the same disk chooses, and the reader sized its buffer from it before an extent had proved
+anything, so a terabyte inode was a terabyte allocation. That is F23, and the image that
+proves it is a terabyte on a filesystem of eight megabytes.
+
+**What a damaged disk proves.** `scripts/test-storage.sh` boots forty-seven of them: the
 fifteen this slice's earlier commits needed — bad header CRC, bad array CRC, missing
 signature, no primary header at all, an ordinary MBR, an entry past the end, a damaged
 superblock copy, both copies damaged, a wrong magic with a valid checksum, a wrong magic
 with a stale one, a version 2, a 4096-byte block size, a block count that is not the
-device's, an unknown feature bit, and a secondary copy that is newer — and eighteen
-images of the trees, one per check a walk makes. Each asserts the line that names the
+device's, an unknown feature bit, and a secondary copy that is newer — eighteen images
+of the trees, one per check a walk makes, and fourteen of the read path, one per rule a
+lookup or a read keeps. Each asserts the line that names the
 problem and that the boot went on to finish; each tree case is built wrong and then
 sealed, so its checksum verifies and the check named in the test is the one that fires.
 The tree cases also assert what must *not* be there: `mounted read-only`, because a
@@ -1382,6 +1459,17 @@ kernel runs**, so an earlier version of that test was reading a disk the firmwar
 already fixed. The refusal test boots SeaBIOS, which does not touch the disk; the
 coverage of the damaged cases is a property of the firmware and had to be discovered,
 not designed.
+
+It is also where the suite stopped throwing its evidence away. One run at host load 5.6
+reported `entries-crc` as a panic; the same case boots clean three times in a row on an
+idle machine, and the log that would have said which panic it was had already been
+overwritten by the next case, because the suite reused one file for forty-seven boots.
+A flake with no evidence is a flake somebody guesses about, so every failing case now
+keeps its own `build/storage/fail-<name>.log`, the run prints them all instead of the
+last one, and the host's load is printed before the first boot. The cases are emulated,
+not accelerated: a busy host can make the kernel's own timer test fail, which is a fact
+about the machine and not about the disk, and the number beside the failure is what lets
+a reader tell the two apart.
 
 **The read sits inside the boot budget and the write does not, and the difference is
 what the number is for.** Through the first two commits every storage line came after
@@ -1409,10 +1497,20 @@ Waiting on the same clock the budget is measured with, and asserting the wait
 (30 000–45 000 µs), took 468 ms out of the boot and put in a number where a claim had
 been (`specs/tickless.md` §3.7.1, T21).
 
-The boot now measures 1 807 401–1 857 474 µs over six runs at host load 1.12–1.48,
-with the mount and the walk inside it and 142–193 ms of room. The margin is still printed as
-a range with the load beside it on every run: the argument for measuring it was never
-that the number should be close.
+The read path's ten *questions* then pushed four runs over the clause on their own, and
+the answer was the one the writer had already given: a boot reads its root filesystem —
+the table, both superblock copies, the mount and the walk stay inside the number — and a
+boot does not ask whether a hole reads as zeroes. Those probes moved out, next to the
+writer, and the line they print says what they cost: 129 533–139 927 µs across the runs
+measured for it. An earlier set reached 335 478 µs, three times as much, because this
+repository lives on an external HDD and the first probe of a cold image pays for the
+whole track. Moving the boundary did not hide the cost; it put a number where a claim had
+been, which is the same move the masked-clock test needed.
+
+The boot now measures 1 825 357–1 875 162 µs over nine runs at host load 0.44–0.99, with
+the mount and the walk inside it and 125–175 ms of room. The margin is still printed as a
+range with the load beside it on every run: the argument for measuring it was never that
+the number should be close.
 
 **A machine with no disk still boots**, which is what a live image needs: the self
 test prints `storage: no virtio-blk device` and the boot proceeds. The stress run is

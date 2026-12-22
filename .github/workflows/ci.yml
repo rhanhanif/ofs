@@ -53,7 +53,7 @@ jobs:
       # (`specs/block.md` §7.1). This one boots SeaBIOS, so it needs no firmware
       # images: under OVMF, EDK2 repairs a corrupt primary GPT before the kernel runs
       # and the damaged cases would prove nothing.
-      - name: Storage refusals (nine damaged disks)
+      - name: Storage refusals (forty-seven damaged disks)
         if: matrix.firmware == 'uefi'
         run: ./scripts/test-storage.sh
 

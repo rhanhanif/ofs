@@ -59,6 +59,15 @@ impl BlockDevice for virtio_blk::Device {
     }
 }
 
+/// The mount the boot measured, kept for [`read_self_test`], which runs after the
+/// budget line. A verified superblock is a fact and the partition is six numbers, so
+/// what is kept is the two facts and not the device: the reader re-opens the device the
+/// way the writer does, and no handle is held across the boundary.
+///
+/// SAFETY: written once by [`self_test`] on the boot CPU before any other CPU has work,
+/// and read once by [`read_self_test`] on the same CPU.
+static mut MOUNTED: Option<(Partition, ofsfs::Superblock)> = None;
+
 /// One partition, addressed from its first sector.
 ///
 /// A partition is not a device of its own: it is an offset and a length applied to
@@ -351,6 +360,16 @@ pub fn self_test() {
     console::print_dec(mounted.block_count());
     console::println(" blocks is this device written out exactly");
 
+    // The mount is kept for the read path's own self test, which runs after the budget
+    // line: ten questions are a test and not something a boot does, the same reason the
+    // scratch write sits out there (`specs/ofsfs.md` §7.4, `specs/block.md` §8).
+    //
+    // SAFETY: this is the boot CPU, before any other CPU has work, and this is the only
+    // write of the pair.
+    unsafe {
+        MOUNTED = Some((partition, *superblock));
+    }
+
     // The refusal, asked for on purpose: a read that starts where the partition ends
     // must be refused by the layer and not left to the disk, which would happily
     // return the next partition's first sector (`specs/block.md` B4). A boot that
@@ -367,6 +386,37 @@ pub fn self_test() {
     // with what the kernel does at boot. A product boot reads its disk; the writer
     // is a test, and it is measured on its own (`specs/block.md` §7).
     console::println("[ofs-kernel] storage self test passed");
+}
+
+/// The read path, measured on its own: a path, a listing, a hole and a refusal asked
+/// for on purpose, each answered through the same partition device the mount used.
+///
+/// Outside the budget, and for the reason the write test is: ten questions are what a
+/// test asks, not what a boot does. A boot reads its root filesystem — the mount and the
+/// walk are inside the budget — and the probes are the proof that what was mounted can
+/// be read (`specs/ofsfs.md` F17-F23, §7.4).
+pub fn read_self_test() {
+    use crate::console;
+
+    // SAFETY: `self_test` wrote this on the boot CPU and finished; nothing else writes
+    // it. `Superblock` and `Partition` are `Copy`, so this is a read of two facts.
+    let mounted = unsafe { MOUNTED };
+    let Some((partition, superblock)) = mounted else {
+        return;
+    };
+    // SAFETY: as in `write_self_test`: bring-up is over and the device is used under the
+    // kernel lock by one CPU at a time.
+    let Some(device) = (unsafe { virtio_blk::device() }) else {
+        return;
+    };
+
+    let mut held = PartitionDevice::new(device, partition);
+    let before = crate::time::boot_micros();
+    ofsfs::read::boot_test(&mut held, &superblock);
+    let asked = crate::time::boot_micros().saturating_sub(before);
+    console::print("[ofs-kernel] ofsfs: the read path asked its questions in ");
+    console::print_dec(asked);
+    console::println(" us");
 }
 
 /// The write half: a scratch sector written, flushed and read back.

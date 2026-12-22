@@ -727,13 +727,15 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     console::println(" us to P1 slice complete");
     console::println("[ofs-kernel] P1 slice complete");
 
-    // --- 11b. the disk's write half ----------------------------------------
-    // Outside the budget, and the only storage work that is: a flush is a synchronous
-    // wait on the host's medium, and on the drive this was written on it is 462 758 µs
-    // — four hundred and sixty-three milliseconds the kernel spends doing nothing at
-    // all, against the 27 510 µs the whole read path costs. A boot reads its disk; it
-    // does not write a scratch sector to prove the driver can, so that proof is a test
-    // and it is measured where a test belongs (`specs/block.md` §7).
+    // --- 11b. the disk's read questions and its write half ------------------
+    // Outside the budget, and the only storage work that is. The writer's reason is a
+    // flush: a synchronous wait on the host's medium, 462 758 µs on the drive this was
+    // written on, spent doing nothing at all. The reader's reason is that ten questions
+    // are a test and not a boot: a boot reads its filesystem's metadata — the mount and
+    // the walk are inside the budget — and does not ask whether a hole reads as zeroes.
+    // It prints what the probes cost, so moving the boundary did not hide the number
+    // (`specs/block.md` §8, `specs/ofsfs.md` §7.4).
+    storage::read_self_test();
     storage::write_self_test();
 
     // --- 12. the stress run ------------------------------------------------

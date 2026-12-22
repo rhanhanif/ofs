@@ -90,7 +90,10 @@ fi
 CPUS=$(nproc)
 LOAD1=$(cut -d' ' -f1 /proc/loadavg)
 OVERLOADED=0
-awk -v load="$LOAD1" -v cpus="$CPUS" 'BEGIN { exit !(load > cpus) }' && OVERLOADED=1
+# `load` is a gawk builtin name, so the variable is `queue` and not `load`: with the
+# old name gawk printed a warning into every run's output and a reader had to know
+# that the line was noise. The comparison is the same one.
+awk -v queue="$LOAD1" -v cpus="$CPUS" 'BEGIN { exit !(queue > cpus) }' && OVERLOADED=1
 
 echo "[4/4] booting QEMU ($MODE, headless)"
 set +e

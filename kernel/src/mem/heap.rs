@@ -32,8 +32,10 @@ pub const HEAP_BASE: u64 = 0xFFFF_A000_0000_0000;
 const CHUNK: u64 = 2 * 1024 * 1024;
 
 /// Upper bound on the window. Without one, a request larger than the arena would
-/// grow forever instead of failing (H5).
-const MAX_HEAP: u64 = 256 * 1024 * 1024;
+/// grow forever instead of failing (H5). Public because it is also the largest single
+/// file the read path will hold: it reads a file whole, and a `Vec` that cannot be
+/// allocated is a panic and not a refusal (`specs/ofsfs.md` F23).
+pub const MAX_HEAP: u64 = 256 * 1024 * 1024;
 
 /// Header: size and flags, 8 bytes each, so payloads start 16-aligned (H6).
 #[repr(C)]

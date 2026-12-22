@@ -95,10 +95,10 @@ Each of those four is now a number rather than a claim (`specs/resilience.md` §
 
 | Clause | Evidence |
 |---|---|
-| the `fork`/`exec`/`wait`/`pipe` suite | 278 boot assertions on UEFI, 286 on BIOS, 553 from the hybrid ISO, plus thirty-three disks mounted, refused or replaced by name in `scripts/test-storage.sh` |
+| the `fork`/`exec`/`wait`/`pipe` suite | 289 boot assertions on UEFI, 297 on BIOS, 575 from the hybrid ISO, plus forty-seven disks mounted, refused or replaced by name in `scripts/test-storage.sh` |
 | the shell | `ls`, `cat`, `echo`, `ps`, `help`, `exit`, and a session that echoes and exits cleanly |
 | one hour without a crash | `168 726 iterations, no failure` in 3 600 s, plus `69 754` in 1500 s and `70 680` on the committed pre-tickless tree; `frames 126475 -> 126475`, `heap 4/2096016 -> 4/2096016`, `slots 0/0`, `zombies 0/0` |
-| boot under 2 seconds | 1 807 401–1 857 474 µs under KVM over the six runs that closed the storage slice, **with the root filesystem read and its four trees walked inside that number**; 1 930 208–1 949 992 before the mount moved in, and 1 590 164–1 955 589 over the P1 slice. Host load is printed with every number; TCG reports and does not assert. The range includes the idle test's deliberate sleep — 140 ms of a machine with nothing to run — and the mount's 27 ms and the walk's 48 ms, so the headroom is 7 % in the slowest run and 10 % in the fastest. The margin was not trimmed from a test: it came from one line, the masked-clock test's spin, which waited 279 ms for the thirty it was asked for, and is now a wait on the clock with the wait itself asserted (`specs/tickless.md` T21). One run this slice came out at 2 063 705 µs while the host load was 1.50 and three other QEMU suites were around it: that is contention and it was written down rather than averaged away |
+| boot under 2 seconds | 1 825 357–1 875 162 µs under KVM over the nine runs that closed the read path, **with the root filesystem read and its four trees walked inside that number**; 1 807 401–1 857 474 before the read path's questions were measured separately, 1 930 208–1 949 992 before the mount moved in, and 1 590 164–1 955 589 over the P1 slice. Host load is printed with every number; TCG reports and does not assert. The range includes the idle test's deliberate sleep — 140 ms of a machine with nothing to run — and the mount's 27 ms and the walk's 48 ms, so the headroom is 6 % in the slowest run and 9 % in the fastest. The margin was not trimmed from a test: it came from one line, the masked-clock test's spin, which waited 279 ms for the thirty it was asked for, and is now a wait on the clock with the wait itself asserted (`specs/tickless.md` T21). Runs that came out over the clause did so when other work was on the machine (2 302 583–2 460 992 µs at host load 1.66–3.90, and four of those runs were the read path's ten probes before they moved out of the number; 2 426 393 µs at host load 5.17, when a stress guest had outlived its harness and was still holding three cores): that is contention and it was written down rather than averaged away, and the stress suite now kills a guest that outlives it and says so |
 
 The one owed check from P0 is still owed here: the boot has been proven on QEMU on
 both firmwares and from both media paths, not yet on the physical laptop.
@@ -117,7 +117,7 @@ Started. The layer below the filesystem is in and asserted: virtio-blk over mode
 PCI (one queue, one request at a time, read/write/flush), the protective MBR, both
 GPT headers with their CRCs, the entry array, and a partition as a block device.
 `scripts/mkdisk.py` is the host-side writer of both formats, and
-`scripts/test-storage.sh` boots fifteen deliberately damaged disks under SeaBIOS so
+`scripts/test-storage.sh` boots forty-seven deliberately damaged disks under SeaBIOS so
 that every refusal is a case a run has reached — including the discovery that
 **OVMF repairs a corrupt primary GPT before the kernel runs**, which is why the
 refusals can only be observed on the BIOS path (`specs/block.md` §8).
@@ -143,10 +143,21 @@ checksum, kind against level, level against the depth it was reached at, item bo
 key order, key pad, key range, generation, and no block twice in one tree, which is
 the rule that separates a walk from a hang. The image stopped being four zero roots:
 it now carries a three-level root tree, so a walk that handles leaves only fails here.
-Eighteen tree images hold the walk to it, seventeen of them refusals. Thirty-three
-damaged disks in all are why those are cases a run has reached.
+Eighteen tree images hold the walk to it, seventeen of them refusals.
 
-Still to come in P2: files, the commit path, snapshots, the VFS, the store,
+The read path is in above that: a path is resolved one component at a time by the
+name's hash, and a file's bytes are its extents, tiled, with a hole that reads as
+zeroes and a gap that is refused rather than passed off as zeroes. A lookup verifies
+every node it touches with the walk's own `load`, so there is one definition of a
+valid node and not two. Five inodes in the image, one of them a sparse file of 65 539 bytes,
+and the boot prints a file's bytes, a directory's names in the tree's order, the
+hole's zeroes, and four refusals asked for on purpose. Fourteen more read-path images,
+each one per rule, and seventeen breaks to prove each rule is load-bearing — one of
+which reads `48656c` where `4f4653` belongs, one of which turns an 18-byte file into
+an empty one, and one of which panics. Forty-seven damaged disks in all are why those
+are cases a run has reached.
+
+Still to come in P2: the commit path and writes, snapshots, the VFS, the store,
 `ofs-init`.
 
 ### P3 — System services and core Linux ABI (4–6 months)

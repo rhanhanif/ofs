@@ -7,6 +7,7 @@
 //!
 //! Requirements: `specs/ofsfs.md` F1, F2, F3, F4, F10, §5.1, §7.2.
 
+pub mod read;
 pub mod walk;
 
 use crate::console;

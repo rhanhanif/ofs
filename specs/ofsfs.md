@@ -279,7 +279,11 @@ F9. A directory's entries are leaves of type 1 keyed by the 64-bit FNV-1a hash o
     entries with the same hash MUST fall back to the name bytes so that iteration is
     stable. `readdir` MUST return entries in key order and MUST NOT promise
     alphabetical order — the order is the hash's, and a caller that needs sorting
-    sorts.
+    sorts. A key is also a **claim about the name**: an entry's offset MUST NOT be
+    less than the hash of the name it stores, and an entry found at `h + b` for `b > 0`
+    MUST store a name whose hash is exactly `h`, because a bumped key belongs to that
+    name's chain and not to a name of its own. A reader that accepts either violation
+    is reading an entry no lookup could find, or returning a file nobody named.
 
 F10. Every tree MUST be descended from a root named in the superblock: the root
     subvolume's tree, the subvolume tree, the free-space tree and the pending-free
@@ -412,6 +416,130 @@ had to move to the bytes that sort the way the test meant.
 ofsfs: the trees did not walk, so there is nothing to mount
 ```
 
+### 7.4 Finding a key, and reading what it names
+
+The walk proves a tree is a tree. It does not answer a question, and a filesystem is a
+thing you ask questions of. This is the second half of the same contract: the rules a
+*lookup* obeys, so that a read is never served from a block the walk would have
+refused.
+
+F17. A lookup for key `k` in a tree MUST verify every node it touches with the same
+    checks as F10a — the checksum before any byte, the kind against the level, the
+    level against the depth it was reached at, the item bounds, the keys in order, the
+    pad, the range it was given, and the generation — and MUST refuse with `EIO` and
+    the §7.2 line when one fails. It MUST descend by the range rule: the child for `k`
+    is the child of the last item whose key is less than or equal to `k`. A lookup
+    touches one node per level and never the same block twice, because the level
+    strictly decreases. The line MUST name the tree the block was found in — `root` for
+    the tree a path starts from, `data` for a file's extents — because the one thing the
+    sentence is for is saying where on the disk the damage is.
+
+F18. A path is components separated by `/`; the root directory is inode 1. Resolving
+    one component MUST read the parent's inode, MUST refuse it unless its `mode`'s
+    file-type bits say directory, and MUST search the parent's type-1 entries for the
+    name: the key is the name's FNV-1a 64, and an entry whose name bytes differ MUST
+    be passed over by the next key — F9's collision rule — and never resolved by hash
+    alone. A component with no entry MUST fail with `ENOENT` naming the component.
+    `.` and `..` are not resolved in this version and MUST be refused with `ENOTSUP`
+    rather than guessed, because a wrong `..` is a wrong file.
+
+F19. A file's bytes are its extents, keyed in the inode's data tree by logical block
+    index (`data_root` of F8, 0 meaning no data). The extents MUST tile every block of
+    the file, and a gap MUST fail with `EIO` naming the block that is missing: an
+    extent tree is not allowed to be sparse by omission, because "there was no entry
+    here" and "this block is zeroes" are different facts and only one of them is
+    written down. An extent with bit 2 set is a **hole**: it MUST read as zeroes and
+    MUST have `phys` 0. Bits 0 and 1 (compressed, shared) MUST be refused by name —
+    F3 is what makes that structural, and this is the local refusal that says which
+    extent. An extent MUST NOT cover more blocks than remain between it and the file's
+    last block: overtiling is refused like a gap, because an 18-byte file whose extent
+    claims five blocks is a file making a claim about blocks that are not its own — and
+    because `blocks` is a number the disk chooses, a bound here is also what keeps a
+    bad sector from becoming an allocation of the size it names. A read that starts at
+    or past the file's last block MUST return short and not an error: `size` is the
+    caller's to respect.
+
+F20. A directory's entries are read as type-1 items in key order, which is the hash's
+    order and not the alphabet's. A listing MUST NOT be sorted, and a caller that
+    needs order sorts.
+
+F21. A dirent's `ftype` MUST agree with the file-type bits of the `mode` of the inode it
+    names: the entry says what the child is and the child says what it is, and two
+    answers that differ mean one of them is a lie about a file the reader is about to
+    open. A `size` of 0 and `data_root` of 0 MUST both be accepted for an empty file.
+
+F22. A read of a path component that resolves to something that is not a directory MUST
+    be refused with `ENOTDIR` before the next component is looked up; a read of an inode
+    whose `mode` is not a regular file MUST be refused with `EISDIR` rather than treated
+    as a file of `size` 0, because a directory has no bytes and "no bytes" is what an
+    error must not look like.
+
+F23. An inode's `size` MUST NOT exceed the capacity of the filesystem it lives in
+    (`block_count × 65536` bytes), and a read MUST refuse a bigger one by name before
+    its extents are read. `size` is a number a damaged disk chooses as freely as any
+    other, and this is the same argument F19 makes one level down about an extent's
+    `count`: a reader that sized a buffer from the claim before the extents had proved
+    it would turn a bad sector into a request for however many terabytes the sector
+    felt like. A file of `size` 0 is empty and passes, and so does a file whose extents
+    tile it exactly.
+
+What a boot says, once it can ask (`specs/block.md` §7's markers):
+
+```
+ofsfs: /hello.txt: inode 2, a regular file, 18 bytes, 1 extent
+ofsfs: /hello.txt reads "Hello from OFSFS.\n"
+ofsfs: /: inode 1, a directory of 4 names, in key order: "readme.txt", "hello.txt", "docs", "sparse.bin"
+ofsfs: /docs: inode 4, a directory of 0 names
+ofsfs: /sparse.bin: inode 5, a regular file, 65539 bytes, 2 extents and 1 hole
+ofsfs: /sparse.bin: bytes 0..3 are 4f4653, bytes 65536..65539 are 000000, and those 3 are the hole
+ofsfs: /nope.txt: no entry named "nope.txt" in inode 1
+ofsfs: /hello.txt/x: inode 2 is a regular file, and a path needs a directory here
+ofsfs: /..: ".." is not resolved in this version, and a guess would be a wrong file
+ofsfs: /docs: inode 4 is a directory, and only a regular file has bytes to read
+```
+
+Names are printed quoted and escaped, because a name is bytes: a name with a space in it
+is two words otherwise, and a name with a newline in it is two lines. The last three
+lines are refusals asked for on purpose on a healthy disk — `a/b` through a file, `..`,
+and a directory's bytes — for the reason `specs/block.md` B4 gives: a boot that never
+asks for a refusal is a boot that never proves the check exists.
+
+The names in the listing are printed in the order the tree holds them, and that order
+is worth reading twice: `"readme.txt", "hello.txt", "docs", "sparse.bin"`. Not the alphabet,
+and not `fnv1a64`'s numeric order either — the hash is stored little-endian and keys
+are compared as bytes, so the *low* byte decides first: `readme.txt` hashes to
+`0xe0ef565cf9e08821`, whose first stored byte is `21`, and that is smaller than
+`hello.txt`'s `2d`. The same trap made an image fake its own test twice (§7.3), which
+is why the order is stated here as bytes and not as a number. A boot that printed the
+names sorted would be printing an order it invented.
+
+### 7.5 Which image holds each read-path check, and what removing it did
+
+Seventeen rules, seventeen breaks, each one booted with the check deleted. Three of them
+have no image: F22's refusals are asked for on a healthy disk, so removing the check
+does not unmake a refusal — it lets a question through that should never have been
+answered, and the answer is the proof.
+
+| Rule | Image | Without the check |
+| --- | --- | --- |
+| F17: every block a lookup touches is verified by `walk::load` | `read-node-checksum` | `block 12: type 253, which no version of this format defines` — the damaged block is parsed and an unrelated rule refuses it, so a bad sector is reported as a foreign node type and the checksum is never mentioned |
+| F19: extents tile the file front to back | `read-out-of-order` | the read **succeeds and is wrong**: `bytes 0..3 are 48656c` (`Hel`, from the hello block) and `bytes 65536..65539 are 546865`. An extent at index 1 is used as if it covered block 0 |
+| F19: the extents reach the file's last block | `read-gap` | `ofsfs: /hello.txt: inode 2, a regular file, 18 bytes, 0 extents` and `reads ""` — an 18-byte file that hands back nothing, with its size still saying otherwise |
+| F19: an extent covers at least one block | `read-empty-extent` | `no extent covers block 0` — a non-extent accepted, and the end-of-file rule objects instead |
+| F19: flags are refused by name | `read-flag` | the compressed extent is read as plain: `reads "Hello from OFSFS.\n"`, a file this kernel cannot decode declared readable |
+| F19: a hole has `phys` 0 | `read-hole-phys` | the bytes are identical. The check is a statement about the disk and not about the read, so without it a disk that claims a hole sits at block 10 is never mentioned |
+| F19: an extent lies inside the filesystem | `read-beyond` | `extent 0 could not read its block 1000` — the partition layer refuses the read, and the file reports a device error instead of the filesystem's size |
+| F19: an extent covers no more blocks than the file has left | `read-overrun` | `ofsfs: /hello.txt reads "Hello from OFSFS.\n"` and `inode 2, a regular file, 18 bytes, 1 extent`: an 18-byte file whose extent claims five blocks is read as if the claim were true. The image's count is five and not four billion on purpose — a count that size is caught by the filesystem-bound check, which adds it to `phys`, so it is not this rule's image |
+| F23: a size fits in the read path | `read-oversize` | **`PANIC: <non-static panic message>`**, located at `library/alloc/src/alloc.rs:699` — a terabyte inode reaches `Vec::with_capacity` and the allocator gives up. The panic cannot even print the number it refused: this kernel's handler prints static messages, and the allocator's is formatted. This is the fourth check whose absence is a crash and not a sentence, and the only one where the crash arrives before the file's bytes are looked at |
+| F17: a fault names the tree the block was found in | `read-wrong-type` | `block 12: an inode in the **root** tree, which does not hold one`: the sentence names the tree a path starts from instead of the file's extent tree, so the one line that says where the damage is says the wrong place |
+| F9: a bumped key names a name with that hash | `read-name-hash` | `no entry named "hello.txt" in inode 1` — the entry at the name's hash is named `hello.txT`, the lookup walks past it, and absence is reported |
+| F9: a listed entry is one a lookup can find | `read-scan-hash` | the listing prints `"sparse.bin"` and the next question answers `no entry named "sparse.bin" in inode 1`: the directory names a file no lookup can reach |
+| F21: `ftype` agrees with the inode's `mode` | `read-ftype` | nothing: `/hello.txt reads "Hello from OFSFS.\n"` while its entry calls it a directory |
+| F9: a name is inside its value | `read-name-length` | **`PANIC: <non-static panic message>`**: a 25-byte dirent claiming a 64-byte name reads past its value. The second check whose absence is a crash and not a sentence |
+| F22: a path goes through directories | none, `/hello.txt/x` | `inode 2 is a regular file` becomes `no entry named "x" in inode 2`: a regular file searched as if it were a directory |
+| F22: `..` is not guessed | none, `/..` | `no entry named ".." in inode 1` — and a directory that happened to hold such a name would return it, which is the wrong file the rule exists to prevent |
+| F22: only a regular file has bytes | none, `/docs` | `inode 4 is a directory, and only a regular file has bytes to read` becomes `read 0 bytes out of a directory`: a directory handed over as an empty file |
+
 ## 8. Subvolumes, snapshots, and free space
 
 F11. The subvolume tree's keys are type 5 with `object` 0 and `offset` the FNV-1a
@@ -501,9 +629,38 @@ contract needs:
    reader written from §7.1 alone agreed with the writer before the kernel was asked,
    and the kernel then printed the same counts — 6 nodes and 6 items in the root tree,
    1 and 1 in each of the other two.
-3. **Read a file.** Descend to an inode, read its extents, and print the bytes of a
-   small file the image contains. This is where F7's hole and F9's dirent order first
-   mean something.
+3. **Read a file.** Landed. F17–F23, and what they cost: a lookup descends by the
+   range rule and verifies every node it touches with the walk's own two functions, so
+   there is one definition of what a node must satisfy and not two; a path is resolved
+   one component at a time by the name's hash with the name bytes as F9's tie-break; a
+   file's bytes are its extents, tiled, with a hole reading as zeroes and a gap refused;
+   a listing comes out in the tree's order, which is the hash's.
+
+   The image grew a fourth file to make the hole a tested thing rather than a described
+   one: 65 539 bytes, one data block and one hole, so the boot prints the three bytes
+   before the hole, the three after it, and the hole's own three zeroes. Two checks
+   came out of writing it: F9's `ftype` has to agree with the inode's `mode` (two
+   answers about one file, and one of them is a lie), and a key is a claim about the
+   name — an entry keyed below its own name's hash is an entry no lookup could find.
+   Both are refused by name, and both have an image.
+
+   A read is also bounded by what it can hold, and that bound is F23: an inode's `size` is
+   four bytes a damaged disk rewrites as freely as any other, and the reader sized its
+   buffer from it before an extent had proved anything, so a terabyte inode was a
+   terabyte allocation. A size larger than the filesystem's capacity — and, in this
+   implementation, larger than the arena — is refused by name. Removing that check does
+   not make a wrong read, it makes an allocator panic, and the panic cannot even print
+   the number: the fourth check in this project whose absence is a crash.
+
+   Fourteen disks hold the read path: eight that damage what a file is made of (a gap, an
+   extent out of order, an extent covering more blocks than the file has, an inode that
+   claims a terabyte, a compressed extent, a hole with a block, an extent of no blocks,
+   an extent pointing past the filesystem), four that damage what a name is made of (a
+   key that lies about its name, an entry keyed below its hash, an `ftype` that
+   disagrees, a `name_len` that runs past its value), one that puts an inode in a file's
+   extent tree so the sentence has to name the right tree, and one bad sector under the
+   extent tree, damaged after the block was sealed, which is what proves the read
+   verifies what the walk verifies.
 4. **Write, snapshot, rollback.** The allocator, the commit path, snapshots and
    deferred frees; the acceptance line's "install, reboot, still present" and
    "instant snapshot and rollback" are this commit and the store on top of it.
@@ -521,6 +678,13 @@ contract needs:
 - **Concurrency.** One writer, under the kernel lock. A second writer, a
   transaction log, and per-inode locking are the slice that needs them; the format
   does not change for them because COW's commit point is already one block.
+- **A streaming read.** This slice's reader hands back a whole file in one `Vec`, so
+  what it can read is bounded by the arena and not by the file: the kernel's heap has an
+  upper bound of 256 MiB and a boot holds other things in it, which is why the refusal
+  F23 prints is the smaller of the filesystem's capacity and that bound. A file larger
+  than the arena is refused by name, honestly, instead of being read in pieces. A window
+  (`read(file, offset, length)`) is what removes the limit, and it belongs to the commit
+  that gives the VFS a `read(2)` rather than to this one.
 - **Power loss, for real.** F15 is argued and tested by cutting a host-side image
   between transactions, not by pulling a battery. The difference is that a real
   loss can reorder writes the device had accepted; virtio-blk with a flush between

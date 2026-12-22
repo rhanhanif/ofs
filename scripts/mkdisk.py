@@ -297,15 +297,22 @@ BLOCK_DATA_HELLO = 10
 BLOCK_DATA_README = 11
 BLOCK_EXTENT_HELLO = 12
 BLOCK_EXTENT_README = 13
-FIRST_FREE_BLOCK = 14
+BLOCK_DATA_SPARSE = 14
+BLOCK_EXTENT_SPARSE = 15
+FIRST_FREE_BLOCK = 16
 
 INODE_ROOT_DIR = 1
 INODE_HELLO = 2
 INODE_README = 3
 INODE_DOCS = 4
+INODE_SPARSE = 5
 
 HELLO = b"Hello from OFSFS.\n"
 README = b"The trees are real, and the walk counts them.\n"
+# Two blocks, the second of them a hole: three bytes at the front, then 65536 bytes of
+# "this block is zeroes" written down as a hole, then three more. Its size is 65539,
+# and the extents tile it, because §7.4 F19 says a gap is an error and a hole is a fact.
+SPARSE = b"OFS"
 
 
 def fnv1a64(data: bytes) -> int:
@@ -405,21 +412,42 @@ def free_run(blocks: int) -> bytes:
     return struct.pack("<I", blocks)
 
 
+def _replace(chunks, wanted_key: bytes, new_value: bytes) -> None:
+    """Replaces the value of the item at `wanted_key`, wherever in the leaves it is.
+
+    The damage cases address items by key and not by index, because an index is a
+    property of how this image happens to be split and a key is a property of the
+    format: adding a file to the image must not silently move a case to another item.
+    """
+    for chunk in chunks:
+        for index, (item_key, value) in enumerate(chunk):
+            if item_key == wanted_key:
+                chunk[index] = (item_key, new_value)
+                return
+    raise SystemExit(f"mkdisk: no item at key {wanted_key.hex()}")
+
+
 def root_tree_items(generation: int) -> list[tuple[bytes, bytes]]:
     """Every item of the root tree, in key order — which is byte order (§7)."""
     items = [
         (key(INODE_ROOT_DIR, 0, 0),
-         inode(0o040755, 0, 0, generation, links=3)),
+         inode(0o040755, 0, 0, generation, links=4)),
         (key(INODE_ROOT_DIR, 1, fnv1a64(b"hello.txt")),
          dirent(INODE_HELLO, 1, b"hello.txt")),
         (key(INODE_ROOT_DIR, 1, fnv1a64(b"readme.txt")),
          dirent(INODE_README, 1, b"readme.txt")),
+        (key(INODE_ROOT_DIR, 1, fnv1a64(b"docs")),
+         dirent(INODE_DOCS, 2, b"docs")),
+        (key(INODE_ROOT_DIR, 1, fnv1a64(b"sparse.bin")),
+         dirent(INODE_SPARSE, 1, b"sparse.bin")),
         (key(INODE_HELLO, 0, 0),
          inode(0o100644, len(HELLO), BLOCK_EXTENT_HELLO, generation)),
         (key(INODE_README, 0, 0),
          inode(0o100644, len(README), BLOCK_EXTENT_README, generation)),
         (key(INODE_DOCS, 0, 0),
          inode(0o040755, 0, 0, generation, links=2)),
+        (key(INODE_SPARSE, 0, 0),
+         inode(0o100644, BLOCK + len(SPARSE), BLOCK_EXTENT_SPARSE, generation)),
     ]
     return sorted(items, key=lambda item: item[0])
 
@@ -427,15 +455,23 @@ def root_tree_items(generation: int) -> list[tuple[bytes, bytes]]:
 def write_trees(image: bytearray, first: int, generation: int, damage: str) -> dict:
     """Writes the four trees, the data they name, and returns the superblock's roots."""
     items = root_tree_items(generation)
-    # Two items per leaf, so the split is the tree's and not a special case.
-    leaves = [items[0:2], items[2:4], items[4:6]]
+    # Three items per leaf, so the split is the tree's and not a special case, and so
+    # that nine items reach the third level of a three-level tree.
+    leaves = [items[0:3], items[3:6], items[6:9]]
 
     if damage == "tree-value-length":
-        # An inode whose value is four bytes short: the checksum still verifies,
-        # because the block was built this way, and F10b is the only check that can
-        # see it.
-        bad = bytearray(leaves[0][0][1])
-        leaves[0][0] = (leaves[0][0][0], bytes(bad[:60]))
+        # The first inode whose value is four bytes short: the checksum still verifies,
+        # because the block was built this way, and F10b is the only check that can see
+        # it. Found by role and not by index, so that adding an item to the image does
+        # not silently move the case to a dirent.
+        for chunk in leaves:
+            for index, (item_key, value) in enumerate(chunk):
+                if struct.unpack_from("<I", item_key, 8)[0] == 0:
+                    chunk[index] = (item_key, bytes(bytearray(value)[:60]))
+                    break
+            else:
+                continue
+            break
 
     blocks = {
         BLOCK_LEAF_1: leaf(generation, leaves[0]),
@@ -454,6 +490,12 @@ def write_trees(image: bytearray, first: int, generation: int, damage: str) -> d
         BLOCK_EXTENT_README: leaf(generation, [
             (key(INODE_README, 2, 0), extent(BLOCK_DATA_README, 1)),
         ]),
+        # The sparse file's data tree: logical block 0 is three bytes of data, logical
+        # block 1 is a hole with `phys` 0 and flag bit 2 set (F7, F19).
+        BLOCK_EXTENT_SPARSE: leaf(generation, [
+            (key(INODE_SPARSE, 2, 0), extent(BLOCK_DATA_SPARSE, 1)),
+            (key(INODE_SPARSE, 2, 1), extent(0, 1, 4)),
+        ]),
     }
     blocks[BLOCK_INTERNAL_A] = internal(generation, 1, [
         (leaves[0][0][0], BLOCK_LEAF_1),
@@ -470,6 +512,7 @@ def write_trees(image: bytearray, first: int, generation: int, damage: str) -> d
     # Data blocks: no header, and therefore no checksum (§6).
     blocks[BLOCK_DATA_HELLO] = HELLO.ljust(BLOCK, b"\x00")
     blocks[BLOCK_DATA_README] = README.ljust(BLOCK, b"\x00")
+    blocks[BLOCK_DATA_SPARSE] = SPARSE.ljust(BLOCK, b"\x00")
 
     # The cases that a walk must refuse, each built with a valid checksum so that the
     # check the case is named for is the one that fires. A case that left the checksum
@@ -528,22 +571,19 @@ def write_trees(image: bytearray, first: int, generation: int, damage: str) -> d
     elif damage == "tree-xattr":
         # Type 3 is a type this format defines and this kernel does not implement, so a
         # walk must refuse it by name rather than step over it while counting the rest.
-        # The item goes in the last leaf, which is the one whose range is the parent's
-        # and therefore wide enough to hold a key of any type: the case has to fail on
-        # the type and not on the range, or it would be testing the wrong check.
-        blocks[BLOCK_LEAF_3] = leaf(generation, [
-            leaves[2][0],
-            (key(INODE_README, 3, 0), b"user.ofs.test\x00\x01"),
-            leaves[2][1],
+        # The item is appended to the last leaf, whose range is the parent's and is
+        # therefore wide enough for any key: the case has to fail on the type and not on
+        # the range, or it would be testing the wrong check.
+        blocks[BLOCK_LEAF_3] = leaf(generation, leaves[2] + [
+            (key(INODE_SPARSE, 3, 0), b"user.ofs.test\x00\x01"),
         ])
     elif damage == "tree-item-past-end":
         # A dirent whose declared length runs off the end of the block. A dirent is the
         # type whose length is a minimum and not a fixed number, so the length rule has
         # nothing to say about a value this long: the only check that can refuse it is
         # the one that bounds the item, which is exactly the check being tested.
-        blocks[BLOCK_LEAF_3] = leaf(generation, [
-            leaves[2][0],
-            (key(INODE_README, 1, fnv1a64(b"past-end")),
+        blocks[BLOCK_LEAF_3] = leaf(generation, leaves[2] + [
+            (key(INODE_SPARSE + 1, 1, fnv1a64(b"past-end")),
              dirent(INODE_README, 1, b"past-end"), 0xFFFF0000),
         ])
     elif damage == "tree-key-pad":
@@ -582,6 +622,123 @@ def write_trees(image: bytearray, first: int, generation: int, damage: str) -> d
         block[0:16] = bytes(16)
         block[0:16] = blake3(bytes(block))[:16]
         blocks[BLOCK_LEAF_2] = bytes(block)
+    elif damage == "read-gap":
+        # The file's extent tree is a leaf with no items: the inode still says 18 bytes
+        # and its extents no longer tile it. "There is no entry here" is not "this block
+        # is zeroes" (F19), so the read has to refuse rather than hand back an empty
+        # file -- an empty read would look like a file whose blocks were never written.
+        blocks[BLOCK_EXTENT_HELLO] = leaf(generation, [])
+    elif damage == "read-out-of-order":
+        # The sparse file's only extent sits at logical block 1: the extents no longer
+        # tile the file from the front, and the check that says so compares each extent's
+        # index with the block the previous ones brought the reader to. Without it the
+        # read *succeeds* with block 10's bytes where the file's first three should be.
+        # Two blocks and not one: a single-block extent at index 1 is refused a moment
+        # later by the end-of-file gap check, which would prove the wrong rule.
+        blocks[BLOCK_EXTENT_SPARSE] = leaf(generation, [
+            (key(INODE_SPARSE, 2, 1), extent(BLOCK_DATA_HELLO, 2)),
+        ])
+    elif damage == "read-flag":
+        # An extent that says it is compressed (F7's bit 0). Nothing in this kernel
+        # decompresses, so a reader that ignored the flag would hand back the compressed
+        # bytes as if they were the file's.
+        blocks[BLOCK_EXTENT_HELLO] = leaf(generation, [
+            (key(INODE_HELLO, 2, 0), extent(BLOCK_DATA_HELLO, 1, 1)),
+        ])
+    elif damage == "read-hole-phys":
+        # A hole that names a block. F7 says a hole has none, and a reader that read the
+        # block anyway would print its neighbour's bytes where the file's zeroes are.
+        blocks[BLOCK_EXTENT_SPARSE] = leaf(generation, [
+            (key(INODE_SPARSE, 2, 0), extent(BLOCK_DATA_SPARSE, 1)),
+            (key(INODE_SPARSE, 2, 1), extent(BLOCK_DATA_HELLO, 1, 4)),
+        ])
+    elif damage == "read-empty-extent":
+        # An extent that covers no blocks: it neither tiles a block nor is a hole, so a
+        # reader that accepted it would advance by nothing and loop, or skip a block and
+        # pretend the file was short.
+        blocks[BLOCK_EXTENT_HELLO] = leaf(generation, [
+            (key(INODE_HELLO, 2, 0), extent(BLOCK_DATA_HELLO, 0)),
+        ])
+    elif damage == "read-beyond":
+        # An extent that names a block the filesystem does not have. The read must refuse
+        # it before asking the partition layer, which would answer with a neighbouring
+        # filesystem's block.
+        blocks[BLOCK_EXTENT_HELLO] = leaf(generation, [
+            (key(INODE_HELLO, 2, 0), extent(1000, 1)),
+        ])
+    elif damage == "read-overrun":
+        # An extent covering five blocks for a file of one. Five and not four billion
+        # on purpose: a count that big is caught by the filesystem-bound check, which
+        # adds it to `phys`, so this image has to stay inside the filesystem for the
+        # overtiling rule to be the only one that can fire. An 18-byte file whose extent
+        # claims five blocks of data is a claim about somebody else's blocks.
+        blocks[BLOCK_EXTENT_HELLO] = leaf(generation, [
+            (key(INODE_HELLO, 2, 0), extent(BLOCK_DATA_HELLO, 5)),
+        ])
+    elif damage == "read-oversize":
+        # An inode claiming a terabyte on a filesystem of 128 blocks. Nothing else in
+        # the image is wrong: the extents still tile exactly the 18 bytes the read wants,
+        # so every extent rule passes and the size is the only lie. A reader that sized
+        # its buffer from the inode before proving the file could be that big would ask
+        # the allocator for the terabyte first.
+        _replace(leaves, key(INODE_HELLO, 0, 0),
+                 inode(0o100644, 1 << 40, BLOCK_EXTENT_HELLO, generation))
+        for index, chunk in enumerate(leaves):
+            blocks[[BLOCK_LEAF_1, BLOCK_LEAF_2, BLOCK_LEAF_3][index]] = leaf(generation, chunk)
+    elif damage == "read-wrong-type":
+        # An inode in a file's extent tree. The read path refuses it by name of the
+        # *tree it was found in*, which is `data` and not `root`: a sentence that said
+        # "root" would name a tree the block does not belong to.
+        blocks[BLOCK_EXTENT_HELLO] = leaf(generation, [
+            (key(INODE_HELLO, 2, 0), extent(BLOCK_DATA_HELLO, 1)),
+            (key(INODE_README, 0, 0), inode(0o100644, 5, 0, generation)),
+        ])
+    elif damage == "read-name-hash":
+        # The root's entry for hello.txt, at the offset its hash says, but named
+        # `hello.txT`: F9's key is a claim about the name, and a lookup that answered
+        # with the entry anyway would return a file the user did not name.
+        _replace(leaves, key(INODE_ROOT_DIR, 1, fnv1a64(b"hello.txt")),
+                 dirent(INODE_HELLO, 1, b"hello.txT"))
+        for index, chunk in enumerate(leaves):
+            blocks[[BLOCK_LEAF_1, BLOCK_LEAF_2, BLOCK_LEAF_3][index]] = leaf(generation, chunk)
+    elif damage == "read-scan-hash":
+        # A dirent keyed below its own name's hash: no lookup could find it, because a
+        # lookup would go to the offset the name hashes to. A listing that printed it
+        # would be printing an entry the filesystem can never return.
+        # `sparse.bin` and not `docs`: `docs` is the first item of its leaf, so its key
+        # is the one its parent routes by, and lowering it leaves the range the walk
+        # checks before the read path is ever reached. A case refused by the walk would
+        # prove the walk's rule and not this one.
+        old = key(INODE_ROOT_DIR, 1, fnv1a64(b"sparse.bin"))
+        low = key(INODE_ROOT_DIR, 1, fnv1a64(b"sparse.bin") - 1)
+        for chunk in leaves:
+            for index, (item_key, value) in enumerate(chunk):
+                if item_key == old:
+                    chunk[index] = (low, value)
+        for index, chunk in enumerate(leaves):
+            blocks[[BLOCK_LEAF_1, BLOCK_LEAF_2, BLOCK_LEAF_3][index]] = leaf(generation, chunk)
+    elif damage == "read-ftype":
+        # The entry says its child is a directory and the inode says a regular file. F9's
+        # `ftype` is a second opinion, and a reader that believed the entry would treat a
+        # file as a directory -- or the other way round, which is worse.
+        _replace(leaves, key(INODE_ROOT_DIR, 1, fnv1a64(b"hello.txt")),
+                 dirent(INODE_HELLO, 2, b"hello.txt"))
+        for index, chunk in enumerate(leaves):
+            blocks[[BLOCK_LEAF_1, BLOCK_LEAF_2, BLOCK_LEAF_3][index]] = leaf(generation, chunk)
+    elif damage == "read-name-length":
+        # A dirent of 25 bytes that says its name is 64: the read of the name would run
+        # past the value into whatever followed it in the block.
+        short = struct.pack("<QII", INODE_HELLO, 1, 64) + b"hello.txt"
+        _replace(leaves, key(INODE_ROOT_DIR, 1, fnv1a64(b"hello.txt")), short)
+        for index, chunk in enumerate(leaves):
+            blocks[[BLOCK_LEAF_1, BLOCK_LEAF_2, BLOCK_LEAF_3][index]] = leaf(generation, chunk)
+    elif damage == "read-node-checksum":
+        # The extent tree's only leaf, damaged after it was sealed: a bad sector under a
+        # file. The read path must verify the node before using its bytes, and the line
+        # must name the file that needed the block and not just the block.
+        block = bytearray(blocks[BLOCK_EXTENT_HELLO])
+        block[40] ^= 0xFF
+        blocks[BLOCK_EXTENT_HELLO] = bytes(block)
     elif damage == "tree-cycle":
         # The second internal node points back at the first, so the tree reaches
         # `BLOCK_INTERNAL_A` twice. A walk without a visited set does not terminate,
@@ -633,7 +790,11 @@ DAMAGE = ("none", "header-crc", "entries-crc", "signature", "no-protective-mbr",
           "tree-generation", "tree-kind", "tree-cycle", "tree-empty",
           "tree-xattr", "tree-wrong-tree", "tree-item-past-end", "tree-key-pad",
           "tree-range", "tree-past-end", "tree-empty-internal", "tree-kind-level",
-          "tree-shared-block", "tree-count-past-end")
+          "tree-shared-block", "tree-count-past-end",
+          "read-gap", "read-flag", "read-hole-phys", "read-empty-extent", "read-beyond",
+          "read-out-of-order", "read-overrun", "read-oversize", "read-wrong-type",
+          "read-name-hash", "read-scan-hash", "read-ftype", "read-name-length",
+          "read-node-checksum")
 
 
 def damage(image: bytearray, what: str, disk_sectors: int, first: int) -> None:
@@ -646,9 +807,12 @@ def damage(image: bytearray, what: str, disk_sectors: int, first: int) -> None:
     because a damaged superblock needs a *valid checksum* over the damaged field and
     poking bytes after the fact would break the checksum instead.
     """
-    if what == "none" or what.startswith("superblock-") or what.startswith("tree-"):
+    if (what == "none" or what.startswith("superblock-") or what.startswith("tree-")
+            or what.startswith("read-")):
         # The filesystem's cases are already in the image by the time this is called:
-        # `write_superblocks` builds them with a valid checksum over the damaged field.
+        # `write_trees` and `write_superblocks` build them, each with a valid checksum
+        # over the damaged field, because a case that left a checksum stale would be a
+        # checksum case wearing another case's name.
         return
     last_lba = disk_sectors - 1
     if what == "header-crc":

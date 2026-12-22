@@ -1216,18 +1216,52 @@ check_kernel() {
     # every node's checksum verified before its bytes were used. The root tree is
     # three levels deep — one root, two internal nodes, three leaves — so these counts
     # are only reachable by a walk that descends, not by one that reads the root and
-    # stops. The six items are four inodes — a directory, two files and a subdirectory —
-    # and the two dirents that name the files: `scripts/mkdisk.py` writes them.
-    check_marker "$log" "[ofs-kernel] ofsfs: tree root: 6 nodes, 6 items (4 inode, 2 dirent)" || fail=1
+    # stops. The nine items are five inodes — a directory, three files, one of them
+    # sparse, and a subdirectory — and the four dirents that name them.
+    check_marker "$log" "[ofs-kernel] ofsfs: tree root: 6 nodes, 9 items (5 inode, 4 dirent)" || fail=1
     check_marker "$log" "[ofs-kernel] ofsfs: tree subvolumes: 1 node, 1 item (1 subvolume)" || fail=1
     check_marker "$log" "[ofs-kernel] ofsfs: tree free space: 1 node, 1 item (1 free run)" || fail=1
     # F10: a root of 0 is an empty tree and not a failure, which the boot has to say
     # out loud — otherwise "the walk passed" could mean "the walk had nothing to do".
     check_marker "$log" "[ofs-kernel] ofsfs: tree pending free: empty" || fail=1
-    check_marker "$log" "[ofs-kernel] ofsfs: 4 trees, 8 nodes, 8 items, every node's checksum verified" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: 4 trees, 8 nodes, 11 items, every node's checksum verified" || fail=1
     # §5: the roots as the superblock carries them, which is the image's layout and not
     # something the walk inferred from what it found.
     check_marker "$log" "[ofs-kernel] ofsfs: a superblock from the primary, generation 1, oldest live 1, roots 2 8 9 0" || fail=1
+    # §7.4: the read path, which is the other half of the mount. Four questions with an
+    # answer — a file's bytes, a directory's names in the tree's order, an empty
+    # directory, a sparse file and its hole — and four whose answer is a refusal, asked
+    # on purpose; the answered ones print six lines, because a file's metadata and its
+    # bytes are two facts about one read. A mount that walked four trees and could not read a file would be a
+    # mount of something this kernel cannot use.
+    check_marker "$log" "[ofs-kernel] ofsfs: /hello.txt: inode 2, a regular file, 18 bytes, 1 extent" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: /hello.txt reads \"Hello from OFSFS.\n\"" || fail=1
+    # The names are in the tree's order, which is the hash's and not the alphabet's:
+    # `fnv1a64` is stored little-endian and keys compare as bytes, so the low byte
+    # decides first. A boot that printed them sorted would print an order it invented.
+    check_marker "$log" "[ofs-kernel] ofsfs: /: inode 1, a directory of 4 names, in key order: \"readme.txt\", \"hello.txt\", \"docs\", \"sparse.bin\"" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: /docs: inode 4, a directory of 0 names" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: /sparse.bin: inode 5, a regular file, 65539 bytes, 2 extents and 1 hole" || fail=1
+    # F19: the hole reads as zeroes, and the line prints the bytes on both sides of it
+    # as well — a read that skipped the hole would print a shorter file, and one that
+    # read block 15 instead of the hole would print its neighbour's bytes.
+    check_marker "$log" "[ofs-kernel] ofsfs: /sparse.bin: bytes 0..3 are 4f4653, bytes 65536..65539 are 000000, and those 3 are the hole" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: /nope.txt: no entry named \"nope.txt\" in inode 1" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: /hello.txt/x: inode 2 is a regular file, and a path needs a directory here" || fail=1
+    # F18: `..` is refused rather than guessed. A wrong `..` is a wrong file, and this
+    # version has no parent pointer to be right about.
+    check_marker "$log" "[ofs-kernel] ofsfs: /..: \"..\" is not resolved in this version, and a guess would be a wrong file" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: /docs: inode 4 is a directory, and only a regular file has bytes to read" || fail=1
+    # The probes are timed, and the number is the point: they run after the budget line
+    # because ten questions are a test and not a boot, and a boundary that moved without
+    # a number beside it would be a boundary that hid its cost. Matched by its text and
+    # not its value, because the value is what the machine did that run.
+    if ! grep -qE "^\[ofs-kernel\] ofsfs: the read path asked its questions in [0-9]+ us$" "$log"; then
+        echo "  FAIL ofsfs: the read path asked its questions in N us"
+        fail=1
+    else
+        echo "  ok   ofsfs: the read path asked its questions in N us"
+    fi
     check_marker "$log" "[ofs-kernel] storage self test passed" || fail=1
     # B5: a write is not a commit and a flush is, so the write path is exercised in
     # both steps and the bytes are read back instead of trusted. It runs after the

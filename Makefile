@@ -6,7 +6,7 @@
 CARGO ?= cargo
 NASM  ?= nasm
 
-.PHONY: all uefi bios kernel bios-image iso test test-uefi test-bios test-iso test-stress stress budget run clean help
+.PHONY: all uefi bios kernel bios-image iso test test-uefi test-bios test-iso test-storage test-stress stress budget run clean help
 
 all: test
 
@@ -17,6 +17,7 @@ help:
 	@echo "make iso         write build/ofs.iso (optical media: UEFI and BIOS)"
 	@echo "make test        build everything and run all three smoke tests"
 	@echo "make test-iso    boot build/ofs.iso under both firmwares and check the logs"
+	@echo "make test-storage boot forty-seven damaged disks and check every refusal"
 	@echo "make test-uefi   boot the UEFI path headless and check the serial log"
 	@echo "make test-bios   boot the BIOS disk image headless and check the serial log"
 	@echo "make test-stress boot the stress loop for OFS_STRESS_SECONDS and check the counters"
@@ -49,6 +50,11 @@ test-bios: kernel
 
 test-iso: uefi kernel
 	./scripts/test-iso.sh
+
+# SeaBIOS only: under OVMF the firmware repairs a corrupt primary GPT before the
+# kernel runs, so the damaged cases would prove nothing (specs/block.md §7.1).
+test-storage: kernel
+	./scripts/test-storage.sh
 
 test-stress: uefi kernel
 	./scripts/test-stress.sh
