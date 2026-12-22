@@ -1264,6 +1264,10 @@ check_kernel() {
     # starts where the first stopped without the caller naming a position.
     check_marker "$log" "[ofs-kernel] ofsfs: opened /hello.txt, 18 bytes, offset 0" || fail=1
     check_marker "$log" "[ofs-kernel] ofsfs: three reads took 18 bytes and the offset is 18, a read at the end returned 0 and did not refuse" || fail=1
+    # specs/ramfs.md F23: the disk filesystem is reachable from the namespace a program
+    # uses, through the same `open` and `read` the syscalls call -- and the offset lives in
+    # the handle, so the second read continues where the first stopped.
+    check_marker "$log" "[ofs-kernel] ofsfs: /disk/hello.txt opened as handle 1 and read 7 bytes: \"Hello f\", then \"rom O\" from the same handle" || fail=1
     if ! grep -qE "^\[ofs-kernel\] ofsfs: the read path asked its questions in [0-9]+ us$" "$log"; then
         echo "  FAIL ofsfs: the read path asked its questions in N us"
         fail=1

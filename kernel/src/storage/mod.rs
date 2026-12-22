@@ -388,6 +388,120 @@ pub fn self_test() {
     console::println("[ofs-kernel] storage self test passed");
 }
 
+/// The one disk filesystem, asked by a handle from the ramfs namespace's `/disk/`
+/// prefix (`specs/ramfs.md` F23).
+///
+/// It lives here, behind a function and not a pointer, for the same reason the mount does:
+/// there is one disk and one writer, and a program that could name a second would be a
+/// program that could name a block. A call re-reads the inode by number, because a handle
+/// that kept an extent root across a commit would be reading somebody else's blocks.
+/// Opens a path on the disk filesystem and returns `(inode, size)`, which is what a handle
+/// keeps (`specs/ramfs.md` F23). Resolution happens once, here: an open that re-resolved on
+/// every read would follow a rename under the caller, and a handle is supposed to name a
+/// file and not a name.
+pub fn disk_open(path: &[u8]) -> Result<(u64, u64), i64> {
+    // SAFETY: `self_test` wrote this on the boot CPU and finished; nothing writes it after.
+    let mounted = unsafe { MOUNTED };
+    let Some((partition, superblock)) = mounted else {
+        return Err(-2); // ENOENT: no disk filesystem is mounted.
+    };
+    // SAFETY: bring-up is over and the device is used under the kernel lock by one CPU.
+    let Some(device) = (unsafe { virtio_blk::device() }) else {
+        return Err(-2);
+    };
+    let Ok(text) = core::str::from_utf8(path) else {
+        return Err(-22); // EINVAL: a path that is not text cannot name a file here.
+    };
+    let mut held = PartitionDevice::new(device, partition);
+    let mut reader = ofsfs::read::Reader::new(&mut held, superblock);
+    // The disk filesystem's root is `/`, so the prefix's tail is spelled with a leading
+    // slash: `/disk/hello.txt` is `/hello.txt` there.
+    let mut owned = ::alloc::vec![b'/'];
+    owned.extend_from_slice(text.as_bytes());
+    let Ok(path) = core::str::from_utf8(&owned) else {
+        return Err(-22);
+    };
+    match reader.resolve(path) {
+        Ok(inode) => {
+            if !inode.is_regular() {
+                return Err(-21); // EISDIR: a directory has no bytes to read.
+            }
+            Ok((inode.number, inode.size))
+        }
+        Err(_) => Err(-2), // ENOENT: the read path has already said what it could not find.
+    }
+}
+
+pub fn disk_read(inode: u64, offset: u64, into: &mut [u8]) -> Result<u64, i64> {
+    // SAFETY: `self_test` wrote this on the boot CPU and finished; nothing writes it after.
+    let mounted = unsafe { MOUNTED };
+    let Some((partition, superblock)) = mounted else {
+        return Err(-2); // ENOENT: no disk filesystem is mounted.
+    };
+    // SAFETY: bring-up is over and the device is used under the kernel lock by one CPU.
+    let Some(device) = (unsafe { virtio_blk::device() }) else {
+        return Err(-2);
+    };
+    let mut held = PartitionDevice::new(device, partition);
+    let mut reader = ofsfs::read::Reader::new(&mut held, superblock);
+    match reader.read_inode(inode, offset, into.len() as u64) {
+        Ok(bytes) => {
+            let count = bytes.len().min(into.len());
+            into[..count].copy_from_slice(&bytes[..count]);
+            Ok(count as u64)
+        }
+        Err(_) => Err(-5), // EIO: the read path refused, and it has already said why.
+    }
+}
+
+/// The disk filesystem through the namespace a program uses (`specs/ramfs.md` F23).
+///
+/// This calls the same `fs::open` and `fs::read` the syscalls call, with a handle table of
+/// its own, so what it proves is the path a program takes and not a shortcut beside it.
+pub fn disk_namespace_test() {
+    use crate::console;
+    use crate::fs;
+
+    let mut handles = [fs::OpenFile::EMPTY; 8];
+    let handle = match fs::open(&mut handles, b"/disk/hello.txt", fs::O_RDONLY, 0) {
+        Ok(handle) => handle,
+        Err(error) => {
+            console::print("[ofs-kernel] ofsfs: /disk/hello.txt does not open: ");
+            console::print_dec((-error) as u64);
+            console::println("");
+            return;
+        }
+    };
+    let mut buffer = [0u8; 7];
+    let Ok(count) = fs::read(&mut handles, handle, &mut buffer) else {
+        console::println("[ofs-kernel] ofsfs: /disk/hello.txt does not read");
+        return;
+    };
+    console::print("[ofs-kernel] ofsfs: /disk/hello.txt opened as handle ");
+    console::print_dec(handle);
+    console::print(" and read ");
+    console::print_dec(count);
+    console::print(" bytes: \"");
+    for byte in buffer[..count as usize].iter() {
+        console::print(core::str::from_utf8(core::slice::from_ref(byte)).unwrap_or("?"));
+    }
+    console::print("\"");
+    // The offset is the handle's, so the second read continues where the first stopped --
+    // the same property the VFS probe proves one layer down, here through the namespace.
+    let mut second = [0u8; 5];
+    match fs::read(&mut handles, handle, &mut second) {
+        Ok(5) => {
+            console::print(", then \"");
+            for byte in second.iter() {
+                console::print(core::str::from_utf8(core::slice::from_ref(byte)).unwrap_or("?"));
+            }
+            console::println("\" from the same handle");
+        }
+        _ => console::println(", and the second read did not continue"),
+    }
+    let _ = fs::close(&mut handles, handle);
+}
+
 /// The read path, measured on its own: a path, a listing, a hole and a refusal asked
 /// for on purpose, each answered through the same partition device the mount used.
 ///

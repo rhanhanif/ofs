@@ -106,14 +106,35 @@ F17. `file_readdir(handle, buf, n)` on the root MUST write whole 32-byte records
 F18. `file_read` on the root MUST fail with `-EISDIR`. `file_readdir` on a file MUST
      fail with `-ENOTDIR`.
 
-### 4.5 exec
+### 4.5 The disk filesystem's prefix
+
+F23. A path that begins `/disk/` MUST be resolved by the mounted disk filesystem and not by
+     this namespace: the rest of the path is an OFSFS path, resolved by the rules in
+     [`ofsfs.md`](ofsfs.md) §7.4. A handle opened that way carries the inode number and an
+     offset, and `file_read` on it reads a window from that offset — the size of the
+     caller's buffer, not the size of the file. Everything else about the handle is the same:
+     `file_close` closes it, an offset past the end reads 0, and a failed read leaves the
+     offset where it was.
+
+     The prefix is a name and not a mount table: this slice has one disk filesystem, mounted
+     by the boot, and a table is what a second one would need. A path that begins `/disk/`
+     with an empty tail is the disk filesystem's root, which is a directory, so `file_read`
+     on it is `-EISDIR` and `file_readdir` lists it. When no disk filesystem is mounted the
+     prefix answers `-ENOENT` for every path under it, and says so once at boot rather than
+     per call.
+
+     This exists because the acceptance line's "install, reboot, still present" is a claim
+     about a program reading something a previous boot wrote. The ramfs namespace cannot
+     make that claim: nothing in it survives a reboot by construction.
+
+### 4.6 exec
 
 F19. `proc_exec` MUST resolve its path through this namespace and MUST accept only
      an entry that is a file and is marked executable. A missing entry is `-ENOENT`,
      an entry that is not a file is `-EISDIR`, and a file that is not executable is
      `-EACCES`. The bytes it loads MUST be the entry's current bytes.
 
-### 4.6 Limits and cost
+### 4.7 Limits and cost
 
 F20. The limits are: 16 inodes, 8 handles per process, 65536 bytes per body, 23
      bytes per name. Each is enforced with an error, not by truncation.

@@ -111,6 +111,10 @@ pub enum Object {
     PipeRead(u8),
     /// The writing end of a pipe.
     PipeWrite(u8),
+    /// A file on the mounted disk filesystem: its inode number, and the size the open
+    /// found. The offset lives beside this in the handle, the same as for a ramfs entry
+    /// (`specs/ramfs.md` F23).
+    Disk { inode: u64, size: u64 },
 }
 
 /// One process's open handle: what it points at, how far into it, and what the
@@ -372,7 +376,20 @@ pub fn executable(path: &[u8]) -> Result<&'static [u8], i64> {
 
 // --- Open, close -----------------------------------------------------------
 
-/// `file_open(path, flags, mode)`. Returns a handle in `1..=8`.
+/// `/disk/` and what follows it, or `None` when the path is not under the disk filesystem.
+///
+/// The prefix is a name and not a mount table, which is what one disk filesystem needs
+/// (`specs/ramfs.md` F23). An empty tail is the disk filesystem's root, which is a
+/// directory, so it is spelled `/disk/`.
+fn disk_path(path: &[u8]) -> Option<&[u8]> {
+    let prefix = b"/disk/";
+    if path.len() >= prefix.len() && &path[..prefix.len()] == prefix {
+        Some(&path[prefix.len()..])
+    } else {
+        None
+    }
+}
+
 pub fn open(handles: &mut [OpenFile], path: &[u8], flags: u32, _mode: u32) -> Result<u64, i64> {
     if flags & !O_KNOWN != 0 {
         return Err(EINVAL);
@@ -380,6 +397,30 @@ pub fn open(handles: &mut [OpenFile], path: &[u8], flags: u32, _mode: u32) -> Re
     let access = flags & O_ACC_MASK;
     if access > O_RDWR {
         return Err(EINVAL);
+    }
+
+    // The disk filesystem's prefix is resolved by the disk filesystem (`specs/ramfs.md`
+    // F23), and it has to be checked here: `/disk/hello.txt` is not a name this namespace
+    // can hold, because a name here is one component with no slashes, so the name rules
+    // below would refuse it with `EINVAL` before the prefix was ever looked at.
+    if let Some(rest) = disk_path(path) {
+        let Some(slot) = handles.iter().position(|handle| !handle.is_open()) else {
+            return Err(ENOSPC);
+        };
+        if access == O_WRONLY {
+            return Err(EACCES);
+        }
+        return match crate::storage::disk_open(rest) {
+            Ok((inode, size)) => {
+                handles[slot] = OpenFile {
+                    object: Object::Disk { inode, size },
+                    offset: 0,
+                    access,
+                };
+                Ok((slot + 1) as u64)
+            }
+            Err(error) => Err(error),
+        };
     }
     let name = path_name(path)?;
 
@@ -546,6 +587,19 @@ pub fn read(handles: &mut [OpenFile], handle: u64, dst: &mut [u8]) -> Result<u64
         Object::PipeWrite(_) => return Err(EBADF),
         _ => {}
     }
+    // A handle on the disk filesystem reads a window from its own offset, through the
+    // same reader every other read in this kernel goes through (`specs/ramfs.md` F23).
+    if let Object::Disk { inode, size } = open.object {
+        let offset = open.offset;
+        let handle = crate::storage::disk_read(inode, offset, dst);
+        return match handle {
+            Ok(count) => {
+                open.offset += count;
+                Ok(count)
+            }
+            Err(error) => Err(error),
+        };
+    }
     let entry = {
         let index = open.entry().ok_or(EBADF)? as usize;
         &ramfs().entries[index]
@@ -577,6 +631,12 @@ pub fn write(handles: &mut [OpenFile], handle: u64, src: &[u8]) -> Result<u64, i
         Object::PipeWrite(id) => return crate::pipe::write(id, src).map(|count| count as u64),
         Object::PipeRead(_) => return Err(EBADF),
         _ => {}
+    }
+    // A write to a disk handle is refused by name rather than falling through: this slice
+    // can create a file in an OFSFS tree, but it has no path from a handle to that call,
+    // and an `EBADF` here would send the caller looking for the wrong bug.
+    if let Object::Disk { .. } = open.object {
+        return Err(EACCES);
     }
     let index = open.entry().ok_or(EBADF)? as usize;
     let access = open.access;
@@ -625,8 +685,13 @@ pub fn seek(handles: &mut [OpenFile], handle: u64, offset: i64, whence: u32) -> 
         _ => {}
     }
     let current = handles[slot].offset as i64;
-    let index = handles[slot].entry().ok_or(EBADF)? as usize;
-    let size = ramfs().entries[index].bytes().len() as i64;
+    let size = match handles[slot].object {
+        Object::Disk { size, .. } => size as i64,
+        _ => {
+            let index = handles[slot].entry().ok_or(EBADF)? as usize;
+            ramfs().entries[index].bytes().len() as i64
+        }
+    };
     let base = match whence {
         0 => 0,
         1 => current,
@@ -652,9 +717,17 @@ pub fn stat(handles: &[OpenFile], handle: u64) -> Result<[u8; STAT_SIZE], i64> {
         Object::PipeRead(_) | Object::PipeWrite(_) => return Err(EINVAL),
         _ => {}
     }
+    let mut out = [0u8; STAT_SIZE];
+    if let Object::Disk { size, .. } = handles[slot].object {
+        // A file on the disk: its size is the inode's, its kind is a file, and it carries
+        // no read-only or executable flag, because this slice's OFSFS has no mode bits it
+        // would report there (`specs/ramfs.md` F16 is about the entry, and this is one).
+        out[0..8].copy_from_slice(&size.to_le_bytes());
+        out[8..12].copy_from_slice(&KIND_FILE.to_le_bytes());
+        return Ok(out);
+    }
     let index = handles[slot].entry().ok_or(EBADF)? as usize;
     let entry = &ramfs().entries[index];
-    let mut out = [0u8; STAT_SIZE];
     out[0..8].copy_from_slice(&(entry.bytes().len() as u64).to_le_bytes());
     out[8..12].copy_from_slice(&entry.kind.to_le_bytes());
     out[12..16].copy_from_slice(&entry.flags.to_le_bytes());

@@ -731,6 +731,23 @@ impl<'a> Reader<'a> {
         self.window_of(inode, &raw, offset, wanted, blocks)
     }
 
+    /// Reads a window of a file named by inode number alone, which is what a handle holds.
+    ///
+    /// The inode is re-read rather than carried: a number survives a commit and an extent
+    /// root does not (`specs/ofsfs.md` §10). A number no tree holds is refused by name, so a
+    /// stale handle fails instead of reading whatever now lives in that slot.
+    pub fn read_inode(&mut self, number: u64, offset: u64, length: u64) -> Result<Vec<u8>, Refusal> {
+        let inode = self.inode_by_number(number)?;
+        let path = "/disk";
+        self.read_window(path, &inode, offset, length)
+    }
+
+    /// Looks an inode number up in the root tree. The tree is keyed by object first, so the
+    /// lookup is one descent to the key `(number, 0, 0)`.
+    fn inode_by_number(&mut self, number: u64) -> Result<Inode, Refusal> {
+        self.inode("/disk", number)
+    }
+
     /// The window itself, over extents the caller has already scanned: every extent is
     /// still validated, and only the bytes are filtered.
     fn window_of(
