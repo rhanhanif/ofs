@@ -35,6 +35,7 @@ pub struct Tx {
     subvolume_tree: u64,
     free_tree: u64,
     root: u64,
+    pending_free_tree: u64,
 }
 
 impl Tx {
@@ -45,6 +46,7 @@ impl Tx {
             subvolume_tree: superblock.subvolume_tree,
             free_tree: superblock.free_tree,
             root: superblock.root,
+            pending_free_tree: superblock.pending_free_tree,
         }
     }
 
@@ -61,6 +63,10 @@ impl Tx {
 
     fn set_root(&mut self, block: u64) {
         self.root = block;
+    }
+
+    fn set_pending_free_tree(&mut self, block: u64) {
+        self.pending_free_tree = block;
     }
 
     fn set_free_tree(&mut self, block: u64) {
@@ -100,6 +106,7 @@ impl Tx {
         next.subvolume_tree = self.subvolume_tree;
         next.free_tree = self.free_tree;
         next.root = self.root;
+        next.pending_free_tree = self.pending_free_tree;
         let mut block = ::alloc::vec![0u8; BLOCK_BYTES];
         if super::encode(&next, &mut block).is_err() {
             return Err(());
@@ -299,8 +306,26 @@ pub fn rollback(
     }
     tx.put(block, &buffer);
     tx.set_subvolume_tree(block);
+    let old_root = superblock.root;
+    let old_subvolume_tree = superblock.subvolume_tree;
     tx.set_root(snapshot_root);
+    // Two trees are replaced by a rollback: the subvolume leaf that named the state, and
+    // the root tree that state had built. The snapshot's own tree is untouched, which is
+    // the whole point -- the blocks the rollback appears to discard are still reachable
+    // from the snapshot.
+    free_old(
+        &mut tx,
+        device,
+        superblock,
+        space,
+        &[
+            (old_subvolume_tree, walk::SUBVOLUME_TYPES),
+            (old_root, walk::ROOT_TYPES),
+        ],
+        &mut buffer,
+    )?;
 
+    drain_pending(&mut tx, device, superblock, space, &mut buffer)?;
     let free_block = match tx.take(space) {
         Some(block) => block,
         None => {
@@ -440,8 +465,23 @@ pub fn create_file(
     ));
     root_items.sort_by(|left, right| left.0.cmp(&right.0));
 
+    // F13's drain runs first, so the transaction that needs space can use what the last one
+    // released instead of failing on a filesystem that is only full of history.
+    drain_pending(&mut tx, device, superblock, space, &mut buffer)?;
+    let old_root = superblock.root;
     let root = rebuild(&mut tx, space, &root_items)?;
     tx.set_root(root);
+    // The tree that was just replaced is garbage: unreachable from the new root, and still
+    // named by any snapshot taken before this commit. It waits in the pending set (F13)
+    // rather than going back on the free list.
+    free_old(
+        &mut tx,
+        device,
+        superblock,
+        space,
+        &[(old_root, walk::ROOT_TYPES)],
+        &mut buffer,
+    )?;
 
     let free_block = match tx.take(space) {
         Some(block) => block,
@@ -466,6 +506,253 @@ pub fn create_file(
     tx.put(free_block, &buffer);
     tx.set_free_tree(free_block);
     tx.finish(device, superblock)
+}
+
+/// The oldest generation any live subvolume names: the floor F13 defers to.
+fn oldest_live(device: &mut dyn BlockDevice, superblock: &Superblock) -> Result<u64, ()> {
+    let items = items_of(
+        device,
+        "subvolumes",
+        superblock.subvolume_tree,
+        superblock,
+        walk::SUBVOLUME_TYPES,
+    )?;
+    let mut oldest = u64::MAX;
+    for (_, value) in items.iter() {
+        oldest = oldest.min(walk::le64(value, 8));
+    }
+    Ok(if oldest == u64::MAX {
+        superblock.generation
+    } else {
+        oldest
+    })
+}
+
+/// F13's drain: pending runs that no live subvolume can reach go back on the free list.
+///
+/// A run is released when its generation is *below* the oldest live generation: a snapshot
+/// taken at or after that generation can still reach the blocks, and handing them out would
+/// corrupt the snapshot. The line reports what came back and what is still waiting, because
+/// a filesystem whose free space is smaller than the blocks it has released is a fact the
+/// operator has to see.
+fn drain_pending(
+    tx: &mut Tx,
+    device: &mut dyn BlockDevice,
+    superblock: &Superblock,
+    space: &mut FreeSpace,
+    buffer: &mut [u8],
+) -> Result<(), ()> {
+    let items = items_of(
+        device,
+        "pending free",
+        superblock.pending_free_tree,
+        superblock,
+        walk::FREE_TYPES,
+    )?;
+    if items.is_empty() {
+        return Ok(());
+    }
+    // The floor is the higher of two statements: what the subvolume records say (no live
+    // snapshot is older) and what the superblock records as the oldest live generation. The
+    // recorded one can move forward when an operator gives up a snapshot, and the records
+    // can only ever move it further forward -- so the higher of the two is the safe floor.
+    let floor = oldest_live(device, superblock)?.max(superblock.oldest_live);
+    let mut keep: ::alloc::vec::Vec<([u8; walk::KEY], ::alloc::vec::Vec<u8>)> =
+        ::alloc::vec::Vec::new();
+    let mut released: ::alloc::vec::Vec<u64> = ::alloc::vec::Vec::new();
+    let mut waiting = 0u64;
+    for (key, value) in items.iter() {
+        let generation = walk::le64(key, 0);
+        let start = walk::le64(key, 16);
+        let count = walk::le32(value, 0) as u64;
+        if generation < floor {
+            for block in start..start + count {
+                released.push(block);
+            }
+        } else {
+            waiting += count;
+            keep.push((*key, value.clone()));
+        }
+    }
+    if released.is_empty() {
+        return Ok(());
+    }
+    for block in released.iter() {
+        space.give_back(*block);
+    }
+    let Some(block) = tx.take(space) else {
+        console::println("[ofs-kernel] ofsfs: write: no free block for the pending tree");
+        return Err(());
+    };
+    let built: ::alloc::vec::Vec<write::Item<'_>> = keep
+        .iter()
+        .map(|(key, value)| write::Item::leaf(*key, value.as_slice()))
+        .collect();
+    if let Err(full) = write::leaf(tx.generation, &built, buffer) {
+        full.say();
+        return Err(());
+    }
+    tx.put(block, buffer);
+    tx.set_pending_free_tree(block);
+    console::print("[ofs-kernel] ofsfs: write: ");
+    console::print_dec(released.len() as u64);
+    console::print(" pending blocks came back at generation ");
+    console::print_dec(tx.generation);
+    console::print(", and ");
+    console::print_dec(waiting);
+    console::println(" still wait for a snapshot");
+    Ok(())
+}
+
+/// F13: the blocks a commit replaced wait in the pending set, keyed by the generation that
+/// freed them.
+///
+/// A block freed by a transaction newer than the oldest live generation must not be handed
+/// out until every snapshot that pinned it is gone. This writes the pending entry and does
+/// not drain it; draining is the next piece, and it needs "no live subvolume has a
+/// generation at or below this one" to be computed rather than assumed.
+fn free_old(
+    tx: &mut Tx,
+    device: &mut dyn BlockDevice,
+    superblock: &Superblock,
+    space: &mut FreeSpace,
+    old: &[(u64, u16)],
+    buffer: &mut [u8],
+) -> Result<(), ()> {
+    let mut blocks: ::alloc::vec::Vec<u64> = ::alloc::vec::Vec::new();
+    for (root, allowed) in old.iter() {
+        nodes_of(device, "old", *root, superblock, *allowed, &mut blocks)?;
+    }
+    if blocks.is_empty() {
+        return Ok(());
+    }
+    let mut items = items_of(
+        device,
+        "pending free",
+        superblock.pending_free_tree,
+        superblock,
+        walk::FREE_TYPES,
+    )?;
+    let runs = runs_of(&mut blocks);
+    let mut count = 0u64;
+    for (start, blocks_in_run) in runs.iter() {
+        items.push((
+            walk::key(tx.generation, 4, *start),
+            blocks_in_run.to_le_bytes().to_vec(),
+        ));
+        count += *blocks_in_run as u64;
+    }
+    items.sort_by(|left, right| left.0.cmp(&right.0));
+    let Some(block) = tx.take(space) else {
+        console::println("[ofs-kernel] ofsfs: write: no free block for the pending-free tree");
+        return Err(());
+    };
+    let built: ::alloc::vec::Vec<write::Item<'_>> = items
+        .iter()
+        .map(|(key, value)| write::Item::leaf(*key, value.as_slice()))
+        .collect();
+    if let Err(full) = write::leaf(tx.generation, &built, buffer) {
+        full.say();
+        return Err(());
+    }
+    tx.put(block, buffer);
+    tx.set_pending_free_tree(block);
+    console::print("[ofs-kernel] ofsfs: write: ");
+    console::print_dec(count);
+    console::print(" blocks are pending from generation ");
+    console::print_dec(tx.generation);
+    console::print(", and the oldest live generation is ");
+    console::print_dec(superblock.oldest_live);
+    console::println("");
+    Ok(())
+}
+
+/// Every node block of a tree, so a commit can say what it made garbage.
+///
+/// A whole-tree rebuild leaves the previous tree untouched and unreachable, which is what
+/// makes the commit copy-on-write; the price is that those blocks are now in nobody's
+/// tree. They are not free yet -- a snapshot may still name that root -- so they go to the
+/// pending set (`specs/ofsfs.md` F13) and wait for the generation that pinned them.
+fn nodes_of(
+    device: &mut dyn BlockDevice,
+    label: &str,
+    root: u64,
+    superblock: &Superblock,
+    allowed: u16,
+    out: &mut ::alloc::vec::Vec<u64>,
+) -> Result<(), ()> {
+    if root == 0 {
+        return Ok(());
+    }
+    let mut buffer = ::alloc::vec![0u8; BLOCK_BYTES];
+    let mut stack: ::alloc::vec::Vec<(u64, [u8; walk::KEY], [u8; walk::KEY], Option<u8>)> =
+        ::alloc::vec::Vec::new();
+    stack.push((root, [0u8; walk::KEY], [0xFFu8; walk::KEY], None));
+    let mut seen = 0u64;
+    let mut child_ids: ::alloc::vec::Vec<u64> = ::alloc::vec::Vec::new();
+    let mut child_keys: ::alloc::vec::Vec<[u8; walk::KEY]> = ::alloc::vec::Vec::new();
+    while let Some((block, lo, hi, level)) = stack.pop() {
+        seen += 1;
+        if seen > superblock.block_count {
+            walk::say_tree(label, block, walk::Fault::Visited);
+            return Err(());
+        }
+        let node = match walk::load(
+            device,
+            block,
+            superblock.block_count,
+            superblock.generation,
+            level,
+            &mut buffer,
+        ) {
+            Ok(node) => node,
+            Err(fault) => {
+                walk::say_tree(label, block, fault);
+                return Err(());
+            }
+        };
+        out.push(block);
+        child_ids.clear();
+        child_keys.clear();
+        for item in walk::items(&buffer, &node, lo, hi, allowed) {
+            match item {
+                Ok((_, key, Payload::Child(child))) => {
+                    child_keys.push(key);
+                    child_ids.push(child);
+                }
+                Ok((_, _, Payload::Leaf(_))) => {}
+                Err(fault) => {
+                    walk::say_tree(label, block, fault);
+                    return Err(());
+                }
+            }
+        }
+        if !node.is_leaf() {
+            for position in (0..child_ids.len()).rev() {
+                let hi = match child_keys.get(position + 1) {
+                    Some(next) => *next,
+                    None => hi,
+                };
+                stack.push((child_ids[position], child_keys[position], hi, Some(node.level - 1)));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Coalesces a set of block numbers into runs, in address order: what a free list is made
+/// of, and what a pending set is made of.
+fn runs_of(blocks: &mut ::alloc::vec::Vec<u64>) -> ::alloc::vec::Vec<(u64, u32)> {
+    blocks.sort_unstable();
+    blocks.dedup();
+    let mut runs: ::alloc::vec::Vec<(u64, u32)> = ::alloc::vec::Vec::new();
+    for block in blocks.iter() {
+        match runs.last_mut() {
+            Some((start, count)) if *start + *count as u64 == *block => *count += 1,
+            _ => runs.push((*block, 1)),
+        }
+    }
+    runs
 }
 
 /// Rebuilds a tree from its items: leaves first, then each level above them, until one

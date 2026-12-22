@@ -1496,14 +1496,26 @@ says `/written.txt: no entry named "written.txt" in inode 1`. Three commits cost
 in the run that measured them, which is 1.8 s of boot plus the writer, and the writer is
 outside the budget for the reason the flush always had.
 
-**What a damaged disk proves.** `scripts/test-storage.sh` boots fifty-seven of them: the
+**A commit does not leak what it replaced.** A whole-tree rebuild leaves the previous tree
+untouched and unreachable: copy-on-write's price. Those blocks are not free, because a
+snapshot taken before the commit can still reach every one of them, so they go into the
+pending-free tree keyed by the freeing generation and wait. A run is released only when its
+generation is below the floor, and the floor is the higher of two statements — what the live
+subvolume records say, and what the superblock records as `oldest_live`. The boot's own image
+sits at a floor of 1, so nothing is released and the second mount counts three pending runs;
+an image that names `oldest_live: 5` releases the six blocks the file's commit orphaned and
+says so: `6 pending blocks came back at generation 4, and 0 still wait for a snapshot`. The
+bug this guards against is the one that only shows up later — a floor that never rises turns
+a filesystem that commits into one whose free space only shrinks.
+
+**What a damaged disk proves.** `scripts/test-storage.sh` boots fifty-three of them: the
 fifteen this slice's earlier commits needed — bad header CRC, bad array CRC, missing
 signature, no primary header at all, an ordinary MBR, an entry past the end, a damaged
 superblock copy, both copies damaged, a wrong magic with a valid checksum, a wrong magic
 with a stale one, a version 2, a 4096-byte block size, a block count that is not the
 device's, an unknown feature bit, and a secondary copy that is newer — eighteen images
 of the trees, one per check a walk makes, fourteen of the read path, one per rule a
-lookup or a read keeps, and five of the allocator, one per way a free run can lie, and two boots of one disk. Each
+lookup or a read keeps, five of the allocator, one per way a free run can lie, one whose floor releases what a commit freed, and two boots of one disk. Each
 asserts the line that names the problem and that the boot went on to finish; each tree
 case is built wrong and then
 sealed, so its checksum verifies and the check named in the test is the one that fires.
@@ -1527,7 +1539,11 @@ second lesson the hard way: bash reads a script as it runs it, so editing `test-
 while it is booting dislodges every line after the edit — one run reported a broken case
 with a zero-byte log because the edit had shifted the QEMU invocation, and the case booted
 correctly the moment it was run on its own. A suite is a file being read, not a program that
-was loaded. The cases are emulated,
+was loaded. And the file had a third fault of the same family: its `fail` check sat above
+the persistence section, so those five assertions could print `FAIL` and the run still
+exited 0 — a test that reports a failure and passes anyway is worse than no test, because it
+teaches a reader to ignore the word. The check now comes after the last assertion the run
+makes, and a persistence failure keeps its own log like every other case. The cases are emulated,
 not accelerated: a busy host can make the kernel's own timer test fail, which is a fact
 about the machine and not about the disk, and the number beside the failure is what lets
 a reader tell the two apart.
@@ -1568,8 +1584,11 @@ repository lives on an external HDD and the first probe of a cold image pays for
 whole track. Moving the boundary did not hide the cost; it put a number where a claim had
 been, which is the same move the masked-clock test needed.
 
-The boot now measures 1 797 943–1 846 844 µs over six runs at host load 1.36–1.68, with
-the mount and the walk inside it and 153–202 ms of room. The allocator's own questions cost
+The boot now measures 1 812 068–1 956 927 µs over six runs at host load 1.41–1.84, with
+the mount and the walk inside it and 43–188 ms of room. The margin is thinner than it was
+because this host is busier than it was: three further runs at the same load went to
+2 215 625–2 345 624 µs while a browser's renderer held one core, and the difference between
+those and the six is the machine and not the kernel. The allocator's own questions cost
 11 185–12 232 µs, which is where they belong: outside the number. The margin is still printed as a
 range with the load beside it on every run: the argument for measuring it was never that
 the number should be close.

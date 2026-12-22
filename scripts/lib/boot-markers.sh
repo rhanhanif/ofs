@@ -1295,11 +1295,18 @@ check_kernel() {
     # path after a second mount. The counts are the evidence that it is a real file: six
     # inodes and five dirents, one more of each than the image shipped with.
     check_marker "$log" "[ofs-kernel] ofsfs: write: generation 2 committed, 2 block(s) written" || fail=1
-    check_marker "$log" "[ofs-kernel] ofsfs: write: generation 3 committed, 4 block(s) written" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: write: generation 3 committed, 5 block(s) written" || fail=1
     check_marker "$log" "[ofs-kernel] ofsfs: the file committed" || fail=1
     check_marker "$log" "[ofs-kernel] ofsfs: /written.txt: no entry named \"written.txt\" in inode 1" || fail=1
     check_marker "$log" "[ofs-kernel] ofsfs: write: rolled back to \"snap1\", root 2, generation 1" || fail=1
-    check_marker "$log" "[ofs-kernel] ofsfs: write: generation 4 committed, 2 block(s) written" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: write: generation 4 committed, 3 block(s) written" || fail=1
+    # F13: what the file's commit replaced is not free -- it is pending, keyed by the
+    # generation that freed it, and it stays there while a snapshot older than that
+    # generation is alive. On this image `oldest_live` is 1, so nothing is released and the
+    # second mount counts three pending runs.
+    check_marker "$log" "[ofs-kernel] ofsfs: write: 6 blocks are pending from generation 3, and the oldest live generation is 1" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: write: 2 blocks are pending from generation 4, and the oldest live generation is 1" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: tree pending free: 1 node, 3 items (3 free run)" || fail=1
     check_marker "$log" "[ofs-kernel] ofsfs: mounting again, to see what the medium says" || fail=1
     check_marker "$log" "[ofs-kernel] ofsfs: using the primary, generation 4 (the secondary says 4)" || fail=1
     check_marker "$log" "[ofs-kernel] ofsfs: tree subvolumes: 1 node, 2 items (2 subvolume)" || fail=1

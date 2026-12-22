@@ -63,12 +63,12 @@ assertions the test makes against the serial log and the QEMU exit code.
 
 | Area | State | Proof |
 |---|---|---|
-| Firmware | One kernel, reached by an own PE32+ EFI loader, an own two-stage BIOS loader, and one hybrid ISO that both firmwares boot | 308 assertions on UEFI, 316 on BIOS, 613 from the ISO |
+| Firmware | One kernel, reached by an own PE32+ EFI loader, an own two-stage BIOS loader, and one hybrid ISO that both firmwares boot | 311 assertions on UEFI, 319 on BIOS, 619 from the ISO |
 | Memory | Higher-half kernel with no identity map, own 4-level tables, 2 MiB direct map, frame allocator, demand paging, copy-on-write | a read of the address the kernel used to live at must fault |
 | Interrupts | Own IDT and TSS with IST stacks, 8259 remap, local APIC through the MADT, IO APIC entry by entry with global-system-interrupt translation, 100 Hz timer calibrated against the PIT, keyboard over IRQ 1 | the tick stops under `cli` and resumes after |
 | Processes | ELF64 into per-process windows, ring 3 through `iretq`, syscalls with pointer checks, `fork`/`exec`/`wait`, threads sharing one address space, pipes, a console and a shell | three processes at the same virtual addresses read back their own pids |
-| Storage | virtio-blk (modern PCI), GPT with protective MBR and both header copies, partition-as-offset block layer, OFSFS mount with two superblock copies, a walk of all four trees, a read path that resolves paths and reads extents, and an allocator that verifies the free space before handing anything out | 52 deliberately damaged disks, each one refused by name, plus one disk booted twice |
-| Budget | From the first instruction to the last boot marker, under KVM | 1.80–1.85 s, against a 2 s clause |
+| Storage | virtio-blk (modern PCI), GPT with protective MBR and both header copies, partition-as-offset block layer, OFSFS mount with two superblock copies, a walk of all four trees, a read path that resolves paths and reads extents, and an allocator that verifies the free space before handing anything out | 53 deliberately damaged disks, each one refused by name, plus one disk booted twice |
+| Budget | From the first instruction to the last boot marker, under KVM | 1.81–1.96 s, against a 2 s clause |
 
 ## What this is, exactly
 
@@ -384,7 +384,7 @@ want to see what "it boots" is being held to.
   read path asks what a mount only promised: a path resolves one component at a time by the
   name's hash, a listing comes out in the tree's order, a file's bytes come from extents
   that tile it, a hole reads as zeroes, and a gap is refused instead of read as zeroes.
-- `scripts/test-storage.sh` boots **52 deliberately damaged disks** under SeaBIOS — a bad
+- `scripts/test-storage.sh` boots **53 deliberately damaged disks** under SeaBIOS — a bad
   header CRC, a bad entry-array CRC, a missing signature, no primary header, an ordinary
   MBR, an entry past the end, a damaged superblock copy, both copies damaged, a wrong magic
   with a valid checksum, a tree that is a cycle, a shared block, an item past the end of its
@@ -408,10 +408,10 @@ directory and no `unlink`.
 
 Storage is mid-slice. The read path hands back a whole file in one buffer, so a file larger
 than the kernel's arena is refused by name instead of being streamed. There is a commit
-path, a snapshot and a rollback, but the tree is rebuilt whole on every commit instead of
-being path-copied, and blocks freed by a commit are not yet collected: the pending-free tree
-is read and checked, and nothing puts anything in it, so a filesystem that commits often
-leaks the nodes a commit replaced. The legacy BIOS path is booted by its own suite under TCG
+path, a snapshot and a rollback, and the blocks a commit replaces go into a pending set
+rather than back on the free list — but the tree is rebuilt whole on every commit instead of
+being path-copied, so a commit costs the tree's height in blocks, and until a snapshot is
+given up those blocks wait instead of coming back. The legacy BIOS path is booted by its own suite under TCG
 only; the one attempt to boot it under KVM stops inside the firmware, which is written down
 rather than fixed ([`docs/02-KERNEL.md`](docs/02-KERNEL.md) §1.2).
 

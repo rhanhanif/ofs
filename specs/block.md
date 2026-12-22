@@ -9,7 +9,7 @@ filesystem above it mounts, walks its four trees and answers questions
 (`specs/ofsfs.md` §9). `scripts/mkdisk.py` writes the image the tests boot with,
 including the filesystem's first block and its BLAKE3 checksum;
 `scripts/test-boot.sh` asserts §7's lines and `scripts/test-storage.sh` boots
-fifty-two deliberately damaged images, so every refusal below is a case some run
+fifty-three deliberately damaged images, so every refusal below is a case some run
 has reached.
 
 ## 1. Scope
@@ -307,9 +307,11 @@ before it proves it can write one.
    the writer, and the line they print — `ofsfs: the read path asked its questions in N
    us` — is the measurement, so moving the boundary did not hide the cost.
 
-   The number is now **1 797 943–1 846 844 µs** over six runs at host load 1.36–1.68,
+   The number is now **1 812 068–1 956 927 µs** over six runs at host load 1.41–1.84,
    with the mount and the walk still inside it, against the 2 000 000 µs clause:
-   153–202 ms of room, 8–10 %. The allocator's four questions add 11 185–12 232 µs and
+   43–188 ms of room, 2–9 %. Three further runs at the same load came out at
+   2 215 625–2 345 624 µs while a browser's renderer held a core, which is contention and
+   is written down as such rather than averaged into the range. The allocator's four questions add 11 185–12 232 µs and
    are outside it like the read path's ten. Before the walk it was 1 773 957–1 865 274 µs, and the
    difference is the eight node reads the walk adds — 48–52 ms, measured by timing it,
    not by subtracting two ranges taken at different machine loads. The margin that made

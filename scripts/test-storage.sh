@@ -455,24 +455,22 @@ boot_case "free-pending-overlap" "free-pending-overlap" \
 # F10 against itself: an empty tree is not a failure, and the walk says so. The other
 # three trees are still walked and still counted, so this case also proves the walk
 # did not stop at the first empty root.
+# F13 from the side that releases: an image whose `oldest_live` is 5 says no snapshot older
+# than generation 5 survives, so the blocks the file's commit freed at generation 3 are
+# released when the rollback commits at 4 -- and the line says how many came back and how
+# many still wait. Without the floor nothing is ever released, which is the bug this case
+# exists to catch; with it, the free space grows again instead of only shrinking.
+MKDISK_ARGS=(--oldest-live 5)
+boot_case "pending-drain" "none" \
+    "ofsfs: write: 6 blocks are pending from generation 3, and the oldest live generation is 5" \
+    "ofsfs: write: 6 pending blocks came back at generation 4, and 0 still wait for a snapshot"
+MKDISK_ARGS=()
 boot_case "tree-empty" "tree-empty" \
     "ofsfs: tree free space: empty" \
     "ofsfs: 4 trees, 7 nodes, 10 items, every node's checksum verified" \
     "ofsfs: mounted read-only, 64 KiB blocks, 128 blocks"
 
 echo
-if [[ "$fail" -ne 0 ]]; then
-    echo "FAIL: storage refusal test (host load $(cut -d' ' -f1 /proc/loadavg) on $(nproc) cpus)"
-    # One log per failing case, printed one after another: the last case's log is not the
-    # failure, and dumping it anyway is how a real defect gets read as a flake.
-    shopt -s nullglob
-    for kept in "$OUT"/fail-*.log; do
-        echo
-        echo "--- $kept ---"
-        report_fail "$kept"
-    done
-    exit 1
-fi
 
 
 # The acceptance line's "install, reboot, still present", which no single boot can show:
@@ -508,12 +506,13 @@ persist_check() {
     else
         echo "  FAIL $name: expected \"$message\""
         fail=1
+        cp "$log" "$OUT/fail-$name.log"
     fi
 }
 persist_check "persist-first-boot" "$OUT/persist-1.log" \
     "ofsfs: write: generation 2 committed, 2 block(s) written"
 persist_check "persist-first-boot" "$OUT/persist-1.log" \
-    "ofsfs: write: generation 3 committed, 4 block(s) written"
+    "ofsfs: write: generation 3 committed, 5 block(s) written"
 # The rollback survived the reboot: the second boot's listing has four names, and the
 # file the first boot wrote and then undid is still not there. "Still present" is a
 # listing and not a count, because a count can be right about the wrong name.
@@ -526,18 +525,31 @@ persist_check "persist-second-boot" "$OUT/persist-2.log" \
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
     "ofsfs: tree subvolumes: 1 node, 2 items (2 subvolume)"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
-    "ofsfs: free space: 104 blocks in 1 run, the first at 24"
+    "ofsfs: free space: 102 blocks in 1 run, the first at 26"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
     "ofsfs: write: a subvolume named \"snap1\" is already in the tree, so nothing was written"
 # The second boot starts from the rolled-back filesystem, so it writes the file again:
 # generation 5, then a rollback to the same snapshot at generation 6. A test that asserted
 # "already there" here would be asserting the state the rollback was supposed to leave.
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
-    "ofsfs: write: generation 5 committed, 4 block(s) written"
+    "ofsfs: write: generation 5 committed, 5 block(s) written"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
     "ofsfs: write: rolled back to \"snap1\", root 2, generation 1"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
-    "ofsfs: write: generation 6 committed, 2 block(s) written"
+    "ofsfs: write: generation 6 committed, 3 block(s) written"
 
 echo
+if [[ "$fail" -ne 0 ]]; then
+    echo "FAIL: storage refusal test (host load $(cut -d' ' -f1 /proc/loadavg) on $(nproc) cpus)"
+    # One log per failing case, printed one after another: the last case's log is not the
+    # failure, and dumping it anyway is how a real defect gets read as a flake.
+    shopt -s nullglob
+    for kept in "$OUT"/fail-*.log; do
+        echo
+        echo "--- $kept ---"
+        report_fail "$kept"
+    done
+    exit 1
+fi
+
 echo "PASS: storage refusal test ($cases damaged images, each refusal named, plus $pchecks persistence checks)"

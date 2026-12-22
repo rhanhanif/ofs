@@ -332,6 +332,27 @@ impl FreeSpace {
         &self.runs
     }
 
+    /// Puts one block back and keeps the list in address order, coalescing with the runs
+    /// on either side so that a drained pending set does not leave the free list in
+    /// fragments of one block.
+    pub fn give_back(&mut self, block: u64) {
+        let at = self.runs.iter().position(|run| run.start > block).unwrap_or(self.runs.len());
+        let joins_left = at > 0 && self.runs[at - 1].end() == block;
+        let joins_right = at < self.runs.len() && self.runs[at].start == block + 1;
+        match (joins_left, joins_right) {
+            (true, true) => {
+                let right = self.runs.remove(at);
+                self.runs[at - 1].blocks += 1 + right.blocks;
+            }
+            (true, false) => self.runs[at - 1].blocks += 1,
+            (false, true) => {
+                self.runs[at].start = block;
+                self.runs[at].blocks += 1;
+            }
+            (false, false) => self.runs.insert(at, Run { start: block, blocks: 1 }),
+        }
+    }
+
     /// First-fit with splitting: the first run that is big enough gives `blocks` from its
     /// front, and its start moves past them. `None` when no single run is that big — a
     /// request is one contiguous extent and not a scatter of small ones.

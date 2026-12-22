@@ -571,6 +571,12 @@ F13. Free space is the free-space tree, keyed by run start, value `blocks: u32`.
     the pending set's size, because a filesystem whose free space is smaller than its
     `block_count` minus its reachable blocks is a fact the operator has to see.
 
+F13c. A commit that replaces a tree MUST put the blocks it orphaned into the pending-free
+     tree, keyed by its own generation, and MUST NOT return them to the free-space tree in
+     that transaction. It MAY release pending runs whose generation is below the floor —
+     the higher of what the live subvolume records say and the superblock's `oldest_live` —
+     and it MUST report what it released and what still waits.
+
 F14. Reachability is the definition of in use. A block is in use if it is reachable
     from any live subvolume root, from the subvolume tree, from the free-space tree,
     or from the pending-free tree; the free-space tree MUST agree with that set, and
@@ -789,6 +795,17 @@ contract needs:
    The second boot starts from the rolled-back filesystem and does the three again —
    `generation 5 committed`, a rollback at 6 — which is what makes the persistence test a
    statement about the disk and not about a cache.
+
+   Deferred frees arrived with it. A rebuild leaves the previous tree untouched and
+   unreachable, so those blocks are garbage the moment the commit lands — but a snapshot
+   taken before it can still reach them, so they go into the pending-free tree keyed by the
+   freeing generation (F13c) instead of back on the free list. The drain releases a run only
+   when its generation is below the floor, and the floor is the higher of two statements:
+   what the live subvolume records say, and the superblock's `oldest_live`. An image whose
+   records all say generation 1 and whose `oldest_live` is 1 never releases anything —
+   correct, and the state the boot's own image is in. An image that names `oldest_live: 5`
+   releases the six blocks the file's commit orphaned, printed as `6 pending blocks came
+   back at generation 4, and 0 still wait for a snapshot`.
 
    Two of the commit's own rules were broken and run, and one of them honestly shows
    nothing:

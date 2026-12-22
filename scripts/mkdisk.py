@@ -245,6 +245,7 @@ def header(my_lba: int, alternate: int, first_usable: int, last_usable: int,
 def superblock(partition_sectors: int, generation: int, *, version: int = 1,
                block_size: int = BLOCK, block_count: int | None = None,
                features: int = 0,
+               oldest_live: int | None = None,
                roots: tuple[int, int, int, int] = (0, 0, 0, 0)) -> bytes:
     """A 64 KiB block: the superblock of `specs/ofsfs.md` §5.
 
@@ -271,7 +272,11 @@ def superblock(partition_sectors: int, generation: int, *, version: int = 1,
         block[offset:offset + 8] = struct.pack("<Q", root)
     block[80:96] = OFSFS_UUID.bytes_le
     block[96:104] = struct.pack("<Q", features)
-    block[104:112] = struct.pack("<Q", generation)
+    # F13's floor. An image whose subvolume records all say generation 1 leaves it at 1;
+    # a case that wants the drain to happen at boot names a later floor, which is what an
+    # operator does when the snapshot it was waiting for is gone.
+    block[104:112] = struct.pack(
+        "<Q", generation if oldest_live is None else oldest_live)
     block[0:16] = blake3(bytes(block))[:16]
     return bytes(block)
 
@@ -903,7 +908,8 @@ def damage(image: bytearray, what: str, disk_sectors: int, first: int) -> None:
 
 def write_superblocks(image: bytearray, partition_sectors: int, first: int, *,
                       generation: int, secondary_generation: int,
-                      roots: tuple[int, int, int, int], damage: str) -> None:
+                      roots: tuple[int, int, int, int], damage: str,
+                      oldest_live: int | None = None) -> None:
     """Writes both copies of the superblock (`specs/ofsfs.md` §4: blocks 0 and 1).
 
     Both, always — a filesystem with one copy is a filesystem F2 cannot be tested on.
@@ -941,6 +947,8 @@ def write_superblocks(image: bytearray, partition_sectors: int, first: int, *,
 
     for block_index, copy_generation, extra in copies:
         kwargs = {"generation": copy_generation, "roots": roots}
+        if oldest_live is not None:
+            kwargs["oldest_live"] = oldest_live
         if field:
             kwargs.update(field)
         block = bytearray(superblock(partition_sectors, **kwargs))
@@ -977,6 +985,8 @@ def main() -> int:
                         help="the primary superblock's generation")
     parser.add_argument("--secondary-generation", type=int, default=None,
                         help="the secondary's, defaulting to the primary's")
+    parser.add_argument("--oldest-live", type=int, default=None,
+                        help="F13's floor: the oldest generation a snapshot still pins")
     arguments = parser.parse_args()
 
     disk_sectors = arguments.mib * 1024 * 1024 // SECTOR
@@ -1014,7 +1024,8 @@ def main() -> int:
                       generation=arguments.generation,
                       secondary_generation=secondary_generation,
                       roots=trees["roots"],
-                      damage=arguments.damage)
+                      damage=arguments.damage,
+                      oldest_live=arguments.oldest_live)
 
     damage(image, arguments.damage, disk_sectors, first)
 
