@@ -517,7 +517,7 @@ persist_check "persist-first-boot" "$OUT/persist-1.log" \
 # file the first boot wrote and then undid is still not there. "Still present" is a
 # listing and not a count, because a count can be right about the wrong name.
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
-    "ofsfs: /: inode 1, a directory of 5 names, in key order: \"readme.txt\", \"hello.txt\", \"docs\", \"sparse.bin\", \"system\""
+    "ofsfs: /: inode 1, a directory of 6 names, in key order: \"readme.txt\", \"hello.txt\", \"apps\", \"docs\", \"sparse.bin\", \"system\""
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
     "ofsfs: /written.txt: no entry named \"written.txt\" in inode 1"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
