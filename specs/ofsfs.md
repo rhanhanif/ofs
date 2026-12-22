@@ -571,6 +571,69 @@ F14. Reachability is the definition of in use. A block is in use if it is reacha
     or from the pending-free tree; the free-space tree MUST agree with that set, and
     the check that it does is `fsck`'s central test, not the mount's.
 
+### 8.1 What the allocator verifies before it hands anything out
+
+The walk checks a free-space tree's nodes and its value lengths; it does not check what
+the numbers in those values *mean*, because a tree of runs is a tree of intervals and an
+interval can be wrong in ways a checksum cannot see. F14 defers "does this set match what
+is reachable" to `fsck`, which is a different question: reachability needs the whole
+filesystem. What the allocator can and must check before it allocates anything is smaller
+and cheaper, and losing it hands the same block to two owners.
+
+F13a. A free run MUST BE a non-empty range inside the allocator's own space: `start` at
+     least 2, `blocks` at least 1, and `start + blocks` at most `block_count`. The runs
+     MUST NOT overlap each other. A mount that is asked to allocate MUST refuse a
+     free-space tree whose runs violate any of those, naming the run, what it claims and
+     the reason, and MUST decline to allocate — a filesystem whose free space is
+     self-contradictory is one whose next write corrupts it.
+
+F13b. A run in the pending-free tree MUST NOT overlap a run in the free-space tree. The
+     two are different answers to "may this block be handed out": the free-space tree
+     says yes now, the pending tree says "yes, once the snapshot that pins it is gone".
+     A block in both is a block that will be handed out twice — once by this transaction
+     and once when the pending run drains — so the overlap is refused.
+
+The mount reports the pending set's size (F13) and the allocator reports the free space
+in the same order it reads it: the free-space tree first, then the pending tree, then the
+allocation questions. A boot asks them in this order, and each line is a statement about
+the numbers the line above established:
+
+```
+ofsfs: free space: 112 blocks in 1 run, the first at 16
+ofsfs: pending free: 0 blocks in 0 runs, so nothing waits for a snapshot
+ofsfs: the allocator handed out block 16, and 111 blocks remain
+ofsfs: the allocator handed out blocks 17..22, and 106 blocks remain in 1 run
+ofsfs: a 107-block request is refused, and 106 blocks are free
+ofsfs: the allocator handed out blocks 22..128, and the free space is empty
+```
+
+The last two are the point of asking rather than asserting: first-fit with splitting is
+arithmetic, and the arithmetic is only observable if a run is cut, a request is refused,
+and the tree is emptied. The refusals of F13a and F13b read:
+
+```
+ofsfs: free space: the run at 30 is 0 blocks, and a run is at least one block
+ofsfs: free space: the run at 1 of 8 blocks starts inside the superblock's own blocks
+ofsfs: free space: the run at 120 of 16 blocks ends at 136, past block 128
+ofsfs: free space: the run at 20 of 8 blocks starts before the run at 16 ends at 24
+ofsfs: free space: the run at 40 of 8 blocks is free and pinned at once, so it would be handed out twice
+```
+
+and any of them is followed by `ofsfs: the free space does not add up, so nothing is
+allocated`, which is what stops a commit that would otherwise trust it.
+
+Each of the five was then removed and the image that exists to break it booted against
+the hole. The results are the argument for the rule, and two of them are worse than a
+wrong sentence:
+
+| Break | What the run said |
+|---|---|
+| a run is at least one block | `free space: 0 blocks in 1 run, the first at 30`, then `a one-block request was refused on a filesystem with free space`: an empty run is counted as free space and cannot be used, which is the shape of a number that is not one |
+| a run stays out of the superblock's own blocks | `free space: 8 blocks in 1 run, the first at 1` and **`the allocator handed out block 1`** — the secondary superblock's own block, handed to the next write |
+| a run ends inside the filesystem | `the allocator handed out blocks 126..136, and the free space is empty`: a sixteen-block run at 120 on a filesystem of 128 blocks is spent to the end of a filesystem that is not there |
+| runs do not overlap | sixteen blocks in two runs of eight that share four: first-fit hands out `17..22`, which contains block 20 that the second run also claims, and the list can no longer be emptied — `the whole free space could not be handed out` is what double counting looks like from the caller's side |
+| a block is not free and pinned | no refusal, and the free space reported as sixteen blocks when eight of them are pinned: the allocator would hand out a block that the pending set is holding for a snapshot that still exists |
+
 ## 9. Commit, and what arrives when
 
 F15. A commit MUST allocate and write every new block bottom-up, then write the new
@@ -664,6 +727,16 @@ contract needs:
 4. **Write, snapshot, rollback.** The allocator, the commit path, snapshots and
    deferred frees; the acceptance line's "install, reboot, still present" and
    "instant snapshot and rollback" are this commit and the store on top of it.
+
+   Started, and the first part is the one everything else would have to trust: the
+   allocator (§8.1). It reads the free-space and pending-free trees as runs, checks what
+   the numbers in them claim (F13a, F13b), and answers four allocation questions whose
+   answers have to agree with each other. Five images hold the refusals to it, and the
+   breaks that removed each check are recorded in §8.1: the boundary rule's absence hands
+   out `blocks 126..136` on a filesystem of 128 blocks, and the superblock rule's absence
+   hands out block 1, which is the secondary superblock. Nothing is written yet — the
+   tree that records an allocation is the commit path's, and an allocator that updated
+   the free space before the commit would be the one thing COW exists to avoid.
 
 ## 10. What this document cannot reach
 

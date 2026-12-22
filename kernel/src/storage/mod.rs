@@ -419,6 +419,35 @@ pub fn read_self_test() {
     console::println(" us");
 }
 
+/// The allocator, measured on its own: the two trees of runs read and checked, then five
+/// allocations and one refusal in an order where every line depends on the one before it.
+///
+/// Outside the budget for the same reason the read path's questions are: a boot mounts a
+/// filesystem and reads it, and a boot does not ask an allocator what it would hand out
+/// (`specs/ofsfs.md` §8.1).
+pub fn alloc_self_test() {
+    use crate::console;
+
+    // SAFETY: as in `read_self_test`: the mount was kept by `self_test` on the boot CPU.
+    let mounted = unsafe { MOUNTED };
+    let Some((partition, superblock)) = mounted else {
+        return;
+    };
+    // SAFETY: as in `read_self_test`: bring-up is over and the device is used under the
+    // kernel lock by one CPU at a time.
+    let Some(device) = (unsafe { virtio_blk::device() }) else {
+        return;
+    };
+
+    let mut held = PartitionDevice::new(device, partition);
+    let before = crate::time::boot_micros();
+    ofsfs::space::boot_test(&mut held, &superblock);
+    let asked = crate::time::boot_micros().saturating_sub(before);
+    console::print("[ofs-kernel] ofsfs: the allocator asked its questions in ");
+    console::print_dec(asked);
+    console::println(" us");
+}
+
 /// The write half: a scratch sector written, flushed and read back.
 ///
 /// Runs after the boot budget, through the `BlockDevice` trait the filesystem will

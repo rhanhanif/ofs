@@ -739,6 +739,45 @@ def write_trees(image: bytearray, first: int, generation: int, damage: str) -> d
         block = bytearray(blocks[BLOCK_EXTENT_HELLO])
         block[40] ^= 0xFF
         blocks[BLOCK_EXTENT_HELLO] = bytes(block)
+    elif damage == "free-empty-run":
+        # A run of no blocks: a key that says "free here" and a value that says nothing.
+        # An allocator that accepted it would hand out a block and advance by zero.
+        blocks[BLOCK_FREE] = leaf(generation, [
+            (key(0, 4, 30), free_run(0)),
+        ])
+    elif damage == "free-inside-superblock":
+        # A run that starts at block 1: the secondary superblock's own block, offered as
+        # free space. Blocks 0 and 1 are never in the allocator (§3).
+        blocks[BLOCK_FREE] = leaf(generation, [
+            (key(0, 4, 1), free_run(8)),
+        ])
+    elif damage == "free-past-end":
+        # A run that ends past the last block: an allocation from it writes outside the
+        # filesystem, which the partition layer would refuse and the allocator must not
+        # ask for in the first place.
+        blocks[BLOCK_FREE] = leaf(generation, [
+            (key(0, 4, 120), free_run(16)),
+        ])
+    elif damage == "free-overlap":
+        # Two runs that share four blocks: the allocator would hand the same block to two
+        # owners, and both writes would verify.
+        blocks[BLOCK_FREE] = leaf(generation, [
+            (key(0, 4, 16), free_run(8)),
+            (key(0, 4, 20), free_run(8)),
+        ])
+    elif damage == "free-pending-overlap":
+        # A block that is free now and pinned by the pending set at the same time: the
+        # answer to "may I hand this out" cannot be both (F13b).
+        blocks[BLOCK_FREE] = leaf(generation, [
+            (key(0, 4, 16), free_run(8)),
+            (key(0, 4, 40), free_run(8)),
+        ])
+        # The pending tree needs a block of its own. 100 is past both runs above, so
+        # this image's free space says nothing about it and the overlap is the only
+        # thing wrong -- which is what makes F13b the check that fires.
+        blocks[100] = leaf(generation, [
+            (key(generation, 4, 40), free_run(8)),
+        ])
     elif damage == "tree-cycle":
         # The second internal node points back at the first, so the tree reaches
         # `BLOCK_INTERNAL_A` twice. A walk without a visited set does not terminate,
@@ -767,6 +806,8 @@ def write_trees(image: bytearray, first: int, generation: int, damage: str) -> d
         image[at + 32 + 24] ^= 0xFF
 
     roots = (BLOCK_ROOT, BLOCK_SUBVOLUME, BLOCK_FREE, 0)
+    if damage == "free-pending-overlap":
+        roots = (BLOCK_ROOT, BLOCK_SUBVOLUME, BLOCK_FREE, 100)
     if damage == "tree-empty":
         # A zero root is an empty tree and not a failure (F10): the free-space tree is
         # the one a reader can afford to lose, so that is the one emptied.
@@ -794,7 +835,12 @@ DAMAGE = ("none", "header-crc", "entries-crc", "signature", "no-protective-mbr",
           "read-gap", "read-flag", "read-hole-phys", "read-empty-extent", "read-beyond",
           "read-out-of-order", "read-overrun", "read-oversize", "read-wrong-type",
           "read-name-hash", "read-scan-hash", "read-ftype", "read-name-length",
-          "read-node-checksum")
+          "read-node-checksum",
+          # The allocator: F13a's four ways a run can be wrong and F13b's one overlap.
+          # Each is built wrong and sealed, so the walk still accepts the tree and the
+          # allocator's own check is the one that fires.
+          "free-empty-run", "free-inside-superblock", "free-past-end", "free-overlap",
+          "free-pending-overlap")
 
 
 def damage(image: bytearray, what: str, disk_sectors: int, first: int) -> None:
@@ -808,7 +854,7 @@ def damage(image: bytearray, what: str, disk_sectors: int, first: int) -> None:
     poking bytes after the fact would break the checksum instead.
     """
     if (what == "none" or what.startswith("superblock-") or what.startswith("tree-")
-            or what.startswith("read-")):
+            or what.startswith("read-") or what.startswith("free-")):
         # The filesystem's cases are already in the image by the time this is called:
         # `write_trees` and `write_superblocks` build them, each with a valid checksum
         # over the damaged field, because a case that left a checksum stale would be a

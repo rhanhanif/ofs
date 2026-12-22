@@ -1262,6 +1262,25 @@ check_kernel() {
     else
         echo "  ok   ofsfs: the read path asked its questions in N us"
     fi
+    # §8.1: the allocator, after the read path, and for the same reason and the same
+    # place -- outside the budget. The four allocations are a sequence, not four
+    # independent facts: 112 blocks, then 111, then 106 in one run, then a request for
+    # 107 refused with 106 still free, then the rest handed out and the list empty. A
+    # line that printed the same total twice would pass four assertions about nothing.
+    check_marker "$log" "[ofs-kernel] ofsfs: free space: 112 blocks in 1 run, the first at 16" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: pending free: 0 blocks in 0 runs, so nothing waits for a snapshot" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: the allocator handed out block 16, and 111 blocks remain" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: the allocator handed out blocks 17..22, and 106 blocks remain in 1 run" || fail=1
+    # First-fit has to refuse a request no single run can satisfy, and has to refuse it
+    # without taking a piece: the line that follows proves the free space is unchanged.
+    check_marker "$log" "[ofs-kernel] ofsfs: a 107-block request is refused, and 106 blocks are free" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: the allocator handed out blocks 22..128, and the free space is empty" || fail=1
+    if ! grep -qE "^\[ofs-kernel\] ofsfs: the allocator asked its questions in [0-9]+ us$" "$log"; then
+        echo "  FAIL ofsfs: the allocator asked its questions in N us"
+        fail=1
+    else
+        echo "  ok   ofsfs: the allocator asked its questions in N us"
+    fi
     check_marker "$log" "[ofs-kernel] storage self test passed" || fail=1
     # B5: a write is not a commit and a flush is, so the write path is exercised in
     # both steps and the bytes are read back instead of trusted. It runs after the

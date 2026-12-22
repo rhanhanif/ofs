@@ -733,9 +733,12 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     // written on, spent doing nothing at all. The reader's reason is that ten questions
     // are a test and not a boot: a boot reads its filesystem's metadata — the mount and
     // the walk are inside the budget — and does not ask whether a hole reads as zeroes.
-    // It prints what the probes cost, so moving the boundary did not hide the number
-    // (`specs/block.md` §8, `specs/ofsfs.md` §7.4).
+    // The allocator's questions are there for the same reason and cost a read of two small
+    // trees: a boot does not ask what an allocator would hand out.
+    // Each prints what its probes cost, so moving the boundary did not hide the number
+    // (`specs/block.md` §8, `specs/ofsfs.md` §7.4, §8.1).
     storage::read_self_test();
+    storage::alloc_self_test();
     storage::write_self_test();
 
     // --- 12. the stress run ------------------------------------------------

@@ -419,6 +419,30 @@ boot_case "read-node-checksum" "read-node-checksum" \
     "ofsfs: /hello.txt: block 12: its checksum does not match" \
     "ofsfs: the read path stopped, so nothing above it is asked" \
     "!ofsfs: /hello.txt reads"
+# F13a, four ways a free run can be wrong: a run of no blocks, a run starting in the
+# superblock's own blocks, a run that ends past the last block, and two runs that share
+# blocks. Each of these is a tree the walk accepts -- every checksum verifies and every
+# key is in order -- so the allocator's own check is the one that has to fire, and
+# `the free space does not add up` is what stops the commit that would have trusted it.
+boot_case "free-empty-run" "free-empty-run" \
+    "ofsfs: free space: the run at 30 is 0 blocks, and a run is at least one block" \
+    "ofsfs: the free space does not add up, so nothing is allocated" \
+    "!ofsfs: the allocator handed out"
+boot_case "free-inside-superblock" "free-inside-superblock" \
+    "ofsfs: free space: the run at 1 of 8 blocks starts inside the superblock's own blocks" \
+    "ofsfs: the free space does not add up, so nothing is allocated"
+boot_case "free-past-end" "free-past-end" \
+    "ofsfs: free space: the run at 120 of 16 blocks ends at 136, past block 128" \
+    "ofsfs: the free space does not add up, so nothing is allocated"
+boot_case "free-overlap" "free-overlap" \
+    "ofsfs: free space: the run at 20 of 8 blocks starts before the run at 16 ends at 24" \
+    "ofsfs: the free space does not add up, so nothing is allocated"
+# F13b: a block that is free now and pinned by the pending set. The two trees disagree
+# about one block, and the allocator must refuse the whole free space rather than pick a
+# side -- handing it out would hand it out twice.
+boot_case "free-pending-overlap" "free-pending-overlap" \
+    "ofsfs: free space: the run at 40 of 8 blocks is free and pinned at once, so it would be handed out twice" \
+    "ofsfs: the free space does not add up, so nothing is allocated"
 # F10 against itself: an empty tree is not a failure, and the walk says so. The other
 # three trees are still walked and still counted, so this case also proves the walk
 # did not stop at the first empty root.

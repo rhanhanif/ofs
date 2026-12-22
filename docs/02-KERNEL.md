@@ -1441,15 +1441,35 @@ the same disk chooses, and the reader sized its buffer from it before an extent 
 anything, so a terabyte inode was a terabyte allocation. That is F23, and the image that
 proves it is a terabyte on a filesystem of eight megabytes.
 
-**What a damaged disk proves.** `scripts/test-storage.sh` boots forty-seven of them: the
+**The allocator reads the free space before anything writes to it.** A tree of runs is a
+tree of intervals, and an interval can be wrong in ways a checksum cannot see: empty,
+starting inside the superblock's own two blocks, ending past the last block, or overlapping
+the run beside it. F13a refuses each by name and, more importantly, refuses to allocate at
+all — a filesystem whose free space contradicts itself is one whose next write corrupts it.
+F13b asks the same question of the pending set, because a block that is free now and pinned
+by a snapshot is a block that would be handed out twice. The five breaks are in
+`specs/ofsfs.md` §8.1, and two of them are why the rule is not decoration: with the
+boundary check removed the allocator hands out `blocks 126..136` on a filesystem of 128
+blocks, and with the superblock check removed it hands out `block 1`, which is the
+secondary superblock.
+
+Allocation itself is first-fit with splitting over the runs read once per transaction, and
+the boot asks it the four questions that make the arithmetic observable: one block from the
+front of a 112-block run, five more, a request one block larger than what is left (refused,
+with the free space unchanged), and then the rest, after which the list is empty. The
+questions run after the budget line with the read path's, for the same reason: a boot reads
+its filesystem, and a boot does not ask an allocator what it would hand out.
+
+**What a damaged disk proves.** `scripts/test-storage.sh` boots fifty-two of them: the
 fifteen this slice's earlier commits needed — bad header CRC, bad array CRC, missing
 signature, no primary header at all, an ordinary MBR, an entry past the end, a damaged
 superblock copy, both copies damaged, a wrong magic with a valid checksum, a wrong magic
 with a stale one, a version 2, a 4096-byte block size, a block count that is not the
 device's, an unknown feature bit, and a secondary copy that is newer — eighteen images
-of the trees, one per check a walk makes, and fourteen of the read path, one per rule a
-lookup or a read keeps. Each asserts the line that names the
-problem and that the boot went on to finish; each tree case is built wrong and then
+of the trees, one per check a walk makes, fourteen of the read path, one per rule a
+lookup or a read keeps, and five of the allocator, one per way a free run can lie. Each
+asserts the line that names the problem and that the boot went on to finish; each tree
+case is built wrong and then
 sealed, so its checksum verifies and the check named in the test is the one that fires.
 The tree cases also assert what must *not* be there: `mounted read-only`, because a
 refusal that still printed it would pass on its fault line alone.
@@ -1501,14 +1521,15 @@ The read path's ten *questions* then pushed four runs over the clause on their o
 the answer was the one the writer had already given: a boot reads its root filesystem —
 the table, both superblock copies, the mount and the walk stay inside the number — and a
 boot does not ask whether a hole reads as zeroes. Those probes moved out, next to the
-writer, and the line they print says what they cost: 129 533–139 927 µs across the runs
+writer, and the line they print says what they cost: 125 017–136 493 µs across the runs
 measured for it. An earlier set reached 335 478 µs, three times as much, because this
 repository lives on an external HDD and the first probe of a cold image pays for the
 whole track. Moving the boundary did not hide the cost; it put a number where a claim had
 been, which is the same move the masked-clock test needed.
 
-The boot now measures 1 825 357–1 875 162 µs over nine runs at host load 0.44–0.99, with
-the mount and the walk inside it and 125–175 ms of room. The margin is still printed as a
+The boot now measures 1 760 579–1 780 289 µs over six runs at host load 0.86–1.13, with
+the mount and the walk inside it and 220–239 ms of room. The allocator's own questions cost
+11 185–12 232 µs, which is where they belong: outside the number. The margin is still printed as a
 range with the load beside it on every run: the argument for measuring it was never that
 the number should be close.
 

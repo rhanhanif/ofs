@@ -9,7 +9,7 @@ filesystem above it mounts, walks its four trees and answers questions
 (`specs/ofsfs.md` §9). `scripts/mkdisk.py` writes the image the tests boot with,
 including the filesystem's first block and its BLAKE3 checksum;
 `scripts/test-boot.sh` asserts §7's lines and `scripts/test-storage.sh` boots
-forty-seven deliberately damaged images, so every refusal below is a case some run
+fifty-two deliberately damaged images, so every refusal below is a case some run
 has reached.
 
 ## 1. Scope
@@ -298,7 +298,7 @@ before it proves it can write one.
    The read path's *questions* then moved out, and the boundary moved with them for the
    same reason the write test's did. A boot reads its root filesystem: the table, both
    superblock copies, the mount and the walk stay inside the number. A boot does not ask
-   whether a hole reads as zeroes, and asking costs **129 533–139 927 µs** across the
+   whether a hole reads as zeroes, and asking costs **125 017–136 493 µs** across the
    runs measured for it — twenty to thirty node reads for ten questions. An earlier set
    of runs reached 335 478 µs, nearly three times as much, because this repository lives
    on an external HDD: the first probe of a cold image pays for the whole track. That is
@@ -307,9 +307,10 @@ before it proves it can write one.
    the writer, and the line they print — `ofsfs: the read path asked its questions in N
    us` — is the measurement, so moving the boundary did not hide the cost.
 
-   The number is now **1 825 357–1 875 162 µs** over nine runs at host load 0.44–0.99,
+   The number is now **1 760 579–1 780 289 µs** over six runs at host load 0.86–1.13,
    with the mount and the walk still inside it, against the 2 000 000 µs clause:
-   125–175 ms of room, 6–9 %. Before the walk it was 1 773 957–1 865 274 µs, and the
+   220–239 ms of room, 11–12 %. The allocator's four questions add 11 185–12 232 µs and
+   are outside it like the read path's ten. Before the walk it was 1 773 957–1 865 274 µs, and the
    difference is the eight node reads the walk adds — 48–52 ms, measured by timing it,
    not by subtracting two ranges taken at different machine loads. The margin that made
    room for it was real work removed rather than a test shortened
