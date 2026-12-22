@@ -240,6 +240,22 @@ The SBOM is checked for the file that is written — the bytes stored must hash 
 SBOM claims — because that is the one check that is cheap here and expensive to add later. The
 remaining files are the store's business, and the store is the next slice.
 
+### 8.4 The app view, and the symlink that is not there yet
+
+`docs/05-PACKAGES.md` §2 draws the app view as `/apps/<id>/root -> /system/store/<hash>`, a
+read-only symlink. This filesystem has no symlink, so what install writes is a **directory**
+`/apps/<id>` holding two files:
+
+- `caps` — the capability list, which for a package with an empty `caps` block is the default
+  set of `specs/sandbox.md` §3: read and write under its own `/state`, read under its own
+  `/apps`, `cap.ipc.session`, and `cap.display.window`;
+- `root` — the name of the store directory the application's objects live in.
+
+The boot reads `caps` back through the read path, because a capability list nobody can find is
+a list that will not be enforced. When symlinks exist, `root` becomes the link it was always
+meant to be and `caps` does not move.
+
+
 ## 9. Delta packages
 
 `flags.delta = 1` marks a package whose manifest contains an `[delta]` table:

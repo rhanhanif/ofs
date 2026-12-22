@@ -796,8 +796,108 @@ pub fn install_self_test() {
                     Err(_) => console::println("[ofs-kernel] pkg: the rollback had no free space"),
                 }
             }
+
+            // The app view (`docs/05-PACKAGES.md` §2): a directory per application holding
+            // its capabilities and a pointer to its objects. A symlink would be
+            // `/apps/<id>/root`; this filesystem has no symlinks yet, so the pointer is a
+            // file naming the directory, and `specs/pkg-ofs.md` §8.4 says so.
+            if let Some(done) = app_view(&mut held, after, store) {
+                // SAFETY: one writer, under the kernel lock, on the boot CPU's thread of
+                // control. Without this the next self test builds on the generation before
+                // the app view and commits that number again, replacing it.
+                unsafe {
+                    MOUNTED = Some((partition, done));
+                }
+            }
         }
         Err(()) => console::println("[ofs-kernel] pkg: the install did not commit"),
+    }
+}
+
+/// Writes `/apps/<id>/caps` and `/apps/<id>/root`, making the two directories if needed.
+///
+/// The app view is `docs/05-PACKAGES.md` §2's `/apps/<id>/root`; a symlink is what that wants
+/// and this filesystem has none, so the pointer is a file naming the store directory. The
+/// capabilities are `specs/sandbox.md` §3's default set — an application with an empty `caps`
+/// block gets its own directories and a window, and nothing else.
+fn app_view(device: &mut PartitionDevice<'_>, mut superblock: ofsfs::Superblock, store: u64)
+    -> Option<ofsfs::Superblock> {
+    use crate::console;
+    let id = "com.example.hello";
+
+    let Ok(mut space) = ofsfs::space::FreeSpace::read(device, &superblock) else {
+        return None;
+    };
+
+    let apps = match ofsfs::read::Reader::new(device, superblock).resolve("/apps") {
+        Ok(inode) => inode.number,
+        Err(_) => match ofsfs::commit::create_dir(device, &superblock, &mut space, 1, b"apps") {
+            Ok((after, inode)) => {
+                superblock = after;
+                inode
+            }
+            Err(()) => {
+                console::println("[ofs-kernel] pkg: /apps did not commit");
+                return None;
+            }
+        },
+    };
+
+    let app_path = ::alloc::format!("/apps/{}", id);
+    let app = match ofsfs::read::Reader::new(device, superblock).resolve(&app_path) {
+        Ok(inode) => inode.number,
+        Err(_) => match ofsfs::commit::create_dir(device, &superblock, &mut space, apps, id.as_bytes())
+        {
+            Ok((after, inode)) => {
+                superblock = after;
+                inode
+            }
+            Err(()) => {
+                console::println("[ofs-kernel] pkg: the app directory did not commit");
+                return None;
+            }
+        },
+    };
+
+    let caps = ::alloc::format!(
+        "cap.fs.read:/apps/{0}/**\ncap.fs.read:/state/{0}/**\ncap.fs.write:/state/{0}/**\n\
+         cap.ipc.session\ncap.display.window\n",
+        id
+    );
+    let root = ::alloc::format!("{}/obj-efb4b67d6da198caee12da63663df078\n", store);
+    let files: [(&[u8], &[u8]); 2] = [
+        (b"caps", caps.as_bytes()),
+        (b"root", root.as_bytes()),
+    ];
+    match ofsfs::commit::create_in(device, &superblock, &mut space, app, &files) {
+        Ok(done) => {
+            console::print("[ofs-kernel] pkg: the app view for ");
+            console::print(id);
+            console::print(" is in inode ");
+            console::print_dec(app);
+            console::print(", ");
+            console::print_dec(caps.len() as u64);
+            console::println(" bytes of capabilities");
+            // Read the caps back through the read path: a capability list nobody can find is
+            // a capability list that will not be enforced.
+            let caps_path = ::alloc::format!("/apps/{}/caps", id);
+            let mut reader = ofsfs::read::Reader::new(device, done);
+            match reader.resolve(&caps_path) {
+                Ok(inode) => {
+                    console::print("[ofs-kernel] pkg: ");
+                    console::print(&caps_path);
+                    console::print(" reads ");
+                    console::print_dec(inode.size);
+                    console::println(" bytes");
+                }
+                Err(refusal) => refusal.say(&caps_path),
+            }
+            Some(done)
+        }
+        Err(()) => {
+            console::println("[ofs-kernel] pkg: the app view did not commit");
+            None
+        }
     }
 }
 

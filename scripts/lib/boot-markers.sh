@@ -1319,6 +1319,10 @@ check_kernel() {
     # The cross-implementation check this format owed: the host's `mkpkg.py` builds the same
     # canonical map for the same inputs, and the two hash to the same eight bytes.
     check_marker "$log" "[ofs-kernel] pkg: its bytes hash to 1d02b569d4f4dc77" || fail=1
+    # docs/05-PACKAGES.md §2 and specs/sandbox.md §3: the app view exists, and its capability
+    # list is readable -- a list nobody can find is a list that will not be enforced.
+    check_marker "$log" "[ofs-kernel] pkg: the app view for com.example.hello is in inode 11, 155 bytes of capabilities" || fail=1
+    check_marker "$log" "[ofs-kernel] pkg: /apps/com.example.hello/caps reads 155 bytes" || fail=1
     # §4.4 at the package level: the new generation's package set is the previous one's,
     # copied byte for byte, and nothing is deleted.
     check_marker "$log" "[ofs-kernel] pkg: rolled back to generation 9, carrying 78 bytes of package set" || fail=1
