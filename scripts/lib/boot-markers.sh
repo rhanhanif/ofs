@@ -1268,6 +1268,14 @@ check_kernel() {
     # uses, through the same `open` and `read` the syscalls call -- and the offset lives in
     # the handle, so the second read continues where the first stopped.
     check_marker "$log" "[ofs-kernel] ofsfs: /disk/hello.txt opened as handle 1 and read 7 bytes: \"Hello f\", then \"rom O\" from the same handle" || fail=1
+    # specs/syscall-ofs.md F24/F25: the two calls a program uses for the acceptance line's
+    # "instant snapshot and rollback". They are asked through the same functions the syscalls
+    # call, and the id is read back from the record rather than computed -- the first version
+    # answered 2 for a record that says 1, which is an id nothing can find again.
+    check_marker "$log" "[ofs-kernel] ofsfs: snap_create made a snapshot, id 1" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: snap_create of the same name is refused with 17" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: snap_activate rolled back to id 1" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: snap_activate of an unknown id is refused with 2" || fail=1
     if ! grep -qE "^\[ofs-kernel\] ofsfs: the read path asked its questions in [0-9]+ us$" "$log"; then
         echo "  FAIL ofsfs: the read path asked its questions in N us"
         fail=1

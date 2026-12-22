@@ -807,6 +807,15 @@ contract needs:
    releases the six blocks the file's commit orphaned, printed as `6 pending blocks came
    back at generation 4, and 0 still wait for a snapshot`.
 
+   The two snapshot syscalls (`specs/syscall-ofs.md` F24, F25) are the first callers that
+   reach the filesystem from outside the kernel's own tests, and they found what the tests
+   could not: an id that was the generation the commit would write rather than the one the
+   record stores (so a snapshot could not be found again), a duplicate name reported as
+   success because the commit path treats it as a no-op, and — one level up, and the one that
+   mattered — a self test that committed three generations and left the mount naming the
+   first of them, so the test after it rebuilt from that generation and replaced them. The
+   log said so plainly, once someone read the numbers in order: generations going backwards.
+
    Two of the commit's own rules were broken and run, and one of them honestly shows
    nothing:
 

@@ -1517,6 +1517,18 @@ refused — then a fourth read that returns 0. The handle deliberately keeps no 
 it carries the inode number and the reader resolves it on every call, because a root kept
 across a commit is a read of somebody else's blocks, and this slice commits.
 
+**A snapshot is a call, and the call's id is a number the medium already has.** `snap_create`
+and `snap_activate` are the first two syscalls that reach the filesystem on the disk, and
+they found two bugs the self tests could not: the id they returned was the generation the
+commit was about to write, while the record stores the generation of the tree it points at —
+so a snapshot made at generation 2 answered 2 and the record said 1, and nothing could find
+it again; and a name that already existed came back as success, because the commit path
+treats a duplicate as a no-op. The first is fixed by reading the id back out of the record,
+the second by refusing before the transaction. The third is the same bug one level up and the
+worst of them: `commit_self_test` never put its committed superblock back into the mount, so
+the test that ran after it rebuilt from generation 1 and silently replaced the three commits
+before it — visible only as generation numbers going backwards in the log.
+
 **What a damaged disk proves.** `scripts/test-storage.sh` boots fifty-three of them: the
 fifteen this slice's earlier commits needed — bad header CRC, bad array CRC, missing
 signature, no primary header at all, an ordinary MBR, an entry past the end, a damaged

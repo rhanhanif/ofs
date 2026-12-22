@@ -200,6 +200,30 @@ rules). In ABI terms:
 - The pid, the parent and the process-table slot survive; the kernel stack does
   too, and is empty when the new image starts.
 
+### 7.4 `snap_*`
+
+A snapshot is one insert into the subvolume tree and nothing else
+([`ofsfs.md`](ofsfs.md) F11), so the call that makes one costs a name and a transaction and
+not a copy of anything. That is the promise the system's rollback is built on, and it is the
+reason these calls exist at all rather than being a file operation.
+
+F24. `snap_create(const char *name, u32 flags)` takes the name of a subvolume and returns the
+     id of a new snapshot of it. The name is at most 63 bytes and MUST NOT already exist: a
+     second snapshot with one name is refused with `-EEXIST` rather than made, because two
+     records with one key are a tree that cannot be searched. `flags` is zero in this slice,
+     and any other bit is `-EINVAL`. The id returned is the snapshot's generation, which is
+     the number the record carries and the only stable name a snapshot has before it is
+     mounted.
+
+F25. `snap_activate(id, u32 flags)` makes the current subvolume's root the one that snapshot
+     named, which is what a rollback is: a pointer change and not a copy
+     ([`ofsfs.md`](ofsfs.md) F12). An id that names no live snapshot is `-ENOENT`. The call
+     MUST commit before it returns: a rollback that a reboot could undo is not one.
+
+`snap_list` is the third call and is not in this slice: it is a formatting job over records
+the two above already read, and a call that returns bytes no test reads is a call whose shape
+is a guess.
+
 ### 7.3 `file_*`
 
 [`ramfs.md`](ramfs.md) is normative for the namespace, the bodies and the offset

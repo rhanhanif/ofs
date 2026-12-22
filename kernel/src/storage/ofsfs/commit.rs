@@ -249,6 +249,65 @@ pub fn snapshot(
     tx.finish(device, superblock)
 }
 
+/// The generation a snapshot record carries, which is the id that record answers to.
+///
+/// F11 stores the *source's* generation at the moment of the snapshot, because that is what
+/// the deferred-free floor compares. Returning the committing generation instead -- which is
+/// what happened first -- made `snap_create` answer 2 for a record that says 1, so the id
+/// could not then be used to find the snapshot again.
+pub fn snapshot_generation_of(
+    device: &mut dyn BlockDevice,
+    superblock: &Superblock,
+    name: &[u8],
+) -> Option<u64> {
+    let items = items_of(
+        device,
+        "subvolumes",
+        superblock.subvolume_tree,
+        superblock,
+        walk::SUBVOLUME_TYPES,
+    )
+    .ok()?;
+    let wanted = walk::key(0, 5, fnv1a64(name));
+    for (key, value) in items.iter() {
+        if *key == wanted && value.len() >= 16 {
+            return Some(walk::le64(value, 8));
+        }
+    }
+    None
+}
+
+/// The name of the snapshot whose record carries `generation`, if one does.
+///
+/// A snapshot's id is the generation it recorded, because that is the only stable number a
+/// record has: the key is the hash of a name the caller chose, and a caller that renamed
+/// nothing still has to find the same snapshot twice.
+pub fn snapshot_name_of(
+    device: &mut dyn BlockDevice,
+    superblock: &Superblock,
+    generation: u64,
+) -> Option<::alloc::vec::Vec<u8>> {
+    let items = items_of(
+        device,
+        "subvolumes",
+        superblock.subvolume_tree,
+        superblock,
+        walk::SUBVOLUME_TYPES,
+    )
+    .ok()?;
+    for (key, value) in items.iter() {
+        if walk::le64(value, 8) != generation || walk::le32(key, 8) != 5 {
+            continue;
+        }
+        let length = walk::le32(value, 20) as usize;
+        if 40 + length > value.len() {
+            continue;
+        }
+        return Some(value[40..40 + length].to_vec());
+    }
+    None
+}
+
 /// F12, the other direction: points the root subvolume at a snapshot's root.
 ///
 /// Nothing is copied and nothing is deleted. The blocks the file used stay reachable from

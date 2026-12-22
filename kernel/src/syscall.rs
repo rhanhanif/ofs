@@ -49,6 +49,8 @@ const SYS_FILE_WRITE: u64 = 0x0103;
 const SYS_FILE_SEEK: u64 = 0x0104;
 const SYS_FILE_STAT: u64 = 0x0105;
 const SYS_FILE_READDIR: u64 = 0x0107;
+const SYS_SNAP_CREATE: u64 = 0x0120;
+const SYS_SNAP_ACTIVATE: u64 = 0x0121;
 const SYS_PIPE: u64 = 0x0204;
 const SYS_CLOCK_GET: u64 = 0x0303;
 const SYS_TTY_READ: u64 = 0x0610;
@@ -685,6 +687,8 @@ fn dispatch_locked(args: *const SyscallArgs) -> u64 {
         SYS_FILE_SEEK => file_seek(args.a1, args.a2 as i64, args.a3 as u32),
         SYS_FILE_STAT => file_stat(args.a1, args.a2),
         SYS_FILE_READDIR => file_readdir(args.a1, args.a2, args.a3),
+        SYS_SNAP_CREATE => snap_create(args.a1, args.a2),
+        SYS_SNAP_ACTIVATE => snap_activate(args.a1, args.a2),
         SYS_PIPE => pipe(args.a1),
         SYS_CLOCK_GET => clock_get(args.a1 as u32, args.a2),
         SYS_TTY_READ => tty_read(args.a1, args.a2),
@@ -798,6 +802,36 @@ fn file_open(path: u64, flags: u64, mode: u64) -> u64 {
     };
     match fs::open(sched::handles(), &name[..length], flags as u32, mode as u32) {
         Ok(handle) => handle,
+        Err(error) => error as u64,
+    }
+}
+
+/// `snap_create(name, flags)`: a snapshot of the current subvolume, one insert.
+///
+/// The name is read with the same bounds as a file name (`specs/syscall-ofs.md` F24), and
+/// the flags are checked before anything is written, so a call that fails leaves no record.
+fn snap_create(name: u64, flags: u64) -> u64 {
+    if flags != 0 {
+        return EINVAL as u64;
+    }
+    let mut buffer = [0u8; 64];
+    let length = match user_cstring(name, &mut buffer) {
+        Ok(length) => length,
+        Err(error) => return error as u64,
+    };
+    match crate::storage::snap_create(&buffer[..length]) {
+        Ok(generation) => generation,
+        Err(error) => error as u64,
+    }
+}
+
+/// `snap_activate(id, flags)`: point the root subvolume back at a snapshot.
+fn snap_activate(generation: u64, flags: u64) -> u64 {
+    if flags != 0 {
+        return EINVAL as u64;
+    }
+    match crate::storage::snap_activate(generation) {
+        Ok(value) => value,
         Err(error) => error as u64,
     }
 }

@@ -454,6 +454,131 @@ pub fn disk_read(inode: u64, offset: u64, into: &mut [u8]) -> Result<u64, i64> {
     }
 }
 
+/// Takes a snapshot of the root subvolume (`specs/syscall-ofs.md` F24).
+///
+/// The name is a file name in the sense this kernel already has: no slashes, not empty, at
+/// most 63 bytes. A name that already exists is refused rather than replaced, because a
+/// snapshot is a thing a user asks for by name and two records under one key would be a tree
+/// that cannot be searched.
+pub fn snap_create(name: &[u8]) -> Result<u64, i64> {
+    if name.is_empty() || name.len() > 63 || name.contains(&b'/') {
+        return Err(-22); // EINVAL
+    }
+    // SAFETY: `self_test` wrote this on the boot CPU and finished; nothing writes it after.
+    let mounted = unsafe { MOUNTED };
+    let Some((partition, superblock)) = mounted else {
+        return Err(-2);
+    };
+    // SAFETY: bring-up is over and the device is used under the kernel lock by one CPU.
+    let Some(device) = (unsafe { virtio_blk::device() }) else {
+        return Err(-2);
+    };
+    let mut held = PartitionDevice::new(device, partition);
+    // F24: one name, one record. The commit path treats a duplicate as a no-op, which is
+    // right for the boot's own test and wrong for a caller who asked for a snapshot and
+    // would be told one was made -- so the refusal is here, before the transaction.
+    if ofsfs::commit::snapshot_generation_of(&mut held, &superblock, name).is_some() {
+        return Err(-17); // EEXIST
+    }
+    let Ok(mut space) = ofsfs::space::FreeSpace::read(&mut held, &superblock) else {
+        return Err(-5); // EIO: the free space does not add up and has said so.
+    };
+    match ofsfs::commit::snapshot(&mut held, &superblock, &mut space, name) {
+        Ok(after) => {
+            // The superblock the commit left behind is what the next call must build on, and
+            // the mount is the one place this kernel keeps it.
+            // SAFETY: one writer, under the kernel lock, on the boot CPU's thread of control.
+            unsafe {
+                MOUNTED = Some((partition, after));
+            }
+            // The id is the number the record carries, and the record is read back rather
+            // than computed, so the two cannot disagree.
+            match ofsfs::commit::snapshot_generation_of(&mut held, &after, name) {
+                Some(generation) => Ok(generation),
+                None => Err(-5),
+            }
+        }
+        Err(()) => Err(-5),
+    }
+}
+
+/// Points the root subvolume back at a snapshot (`specs/syscall-ofs.md` F25).
+pub fn snap_activate(generation: u64) -> Result<u64, i64> {
+    // SAFETY: as above: one writer, under the kernel lock.
+    let mounted = unsafe { MOUNTED };
+    let Some((partition, superblock)) = mounted else {
+        return Err(-2);
+    };
+    // SAFETY: as above.
+    let Some(device) = (unsafe { virtio_blk::device() }) else {
+        return Err(-2);
+    };
+    let mut held = PartitionDevice::new(device, partition);
+    let Ok(mut space) = ofsfs::space::FreeSpace::read(&mut held, &superblock) else {
+        return Err(-5);
+    };
+    // The id a snapshot was given is its generation, so the record is found by that number
+    // rather than by a name: a snapshot a caller renamed is still the same snapshot.
+    let Some(name) = ofsfs::commit::snapshot_name_of(&mut held, &superblock, generation) else {
+        return Err(-2);
+    };
+    match ofsfs::commit::rollback(&mut held, &superblock, &mut space, &name) {
+        Ok(after) => {
+            // SAFETY: as above.
+            unsafe {
+                MOUNTED = Some((partition, after));
+            }
+            Ok(0)
+        }
+        Err(()) => Err(-5),
+    }
+}
+
+/// The two snapshot calls, through the same entry points the syscalls use
+/// (`specs/syscall-ofs.md` F24, F25).
+///
+/// The boot's own commit test already proves that a snapshot and a rollback work; what this
+/// proves is that they work *by name and id* rather than by a path the kernel chose, and that
+/// the mount moves forward with them — a second call that used the stale superblock would
+/// write a generation the medium has already left.
+pub fn snap_namespace_test() {
+    use crate::console;
+
+    let Ok(generation) = snap_create(b"sysnap") else {
+        console::println("[ofs-kernel] ofsfs: snap_create would not make a snapshot");
+        return;
+    };
+    console::print("[ofs-kernel] ofsfs: snap_create made a snapshot, id ");
+    console::print_dec(generation);
+    console::println("");
+    // The same name twice is a record twice under one key, which is a tree nobody can
+    // search, so the second call refuses instead of making a second snapshot.
+    match snap_create(b"sysnap") {
+        Ok(_) => console::println("[ofs-kernel] ofsfs: snap_create made a second snapshot of one name"),
+        Err(error) => {
+            console::print("[ofs-kernel] ofsfs: snap_create of the same name is refused with ");
+            console::print_dec((-error) as u64);
+            console::println("");
+        }
+    }
+    match snap_activate(generation) {
+        Ok(0) => {
+            console::print("[ofs-kernel] ofsfs: snap_activate rolled back to id ");
+            console::print_dec(generation);
+            console::println("");
+        }
+        _ => console::println("[ofs-kernel] ofsfs: snap_activate would not roll back"),
+    }
+    match snap_activate(generation + 1000) {
+        Ok(_) => console::println("[ofs-kernel] ofsfs: snap_activate accepted an id no snapshot has"),
+        Err(error) => {
+            console::print("[ofs-kernel] ofsfs: snap_activate of an unknown id is refused with ");
+            console::print_dec((-error) as u64);
+            console::println("");
+        }
+    }
+}
+
 /// The disk filesystem through the namespace a program uses (`specs/ramfs.md` F23).
 ///
 /// This calls the same `fs::open` and `fs::read` the syscalls call, with a handle table of
@@ -615,7 +740,15 @@ pub fn commit_self_test() {
         console::println("[ofs-kernel] ofsfs: the rollback did not commit");
         return;
     };
-    let _ = after_rollback;
+    // The committed superblock goes back where the mount keeps it. Without this the next
+    // self test builds on the generation the boot mounted, writes that number again, and
+    // silently replaces everything the three commits above just wrote -- the same bug the
+    // commit path had one level down, and it showed up the same way: as a generation number
+    // that went backwards in the log.
+    // SAFETY: one writer, under the kernel lock, on the boot CPU's thread of control.
+    unsafe {
+        MOUNTED = Some((partition, after_rollback));
+    }
     let asked = crate::time::boot_micros().saturating_sub(before);
     console::print("[ofs-kernel] ofsfs: three commits took ");
     console::print_dec(asked);

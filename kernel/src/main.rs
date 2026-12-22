@@ -741,6 +741,7 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     storage::alloc_self_test();
     storage::commit_self_test();
     storage::disk_namespace_test();
+    storage::snap_namespace_test();
     storage::write_self_test();
 
     // --- 12. the stress run ------------------------------------------------
