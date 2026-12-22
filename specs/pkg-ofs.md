@@ -163,6 +163,26 @@ Verification rules:
 Any failure at steps 1–8 MUST leave the previous generation active and collect
 partially written store objects.
 
+### 8.1 The vector the writer and the reader share
+
+A package's layout is only checked by two implementations agreeing on one file, the same
+discipline the filesystem's checksum got. `scripts/mkpkg.py` writes one, and the numbers
+below are what it writes for a package of one file (`hello.txt` = `Hello from a package.`,
+id `com.example.hello`, version `1.0.0`):
+
+| Field | Value |
+|---|---|
+| total | 652 bytes |
+| metadata (CBOR) | at 64, 256 bytes |
+| manifest (TOML) | at 320, 207 bytes |
+| payload (`ofsarc`) | at 527, 53 bytes |
+| flags | 0 (unsigned) |
+
+A kernel reader that prints different numbers for the same file is a reader that disagrees
+with the format, and no test of either side alone can see it. The signature block is absent
+in this vector on purpose: `flags.signed` is 0, and a signature over nothing is worse than
+none — §7's trust set is the slice that has something to verify against.
+
 ## 9. Delta packages
 
 `flags.delta = 1` marks a package whose manifest contains an `[delta]` table:
