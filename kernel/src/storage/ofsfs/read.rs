@@ -683,9 +683,148 @@ impl<'a> Reader<'a> {
 
     /// F19: a file's bytes, from the extents that tile it, with a hole reading as
     /// zeroes and a gap refused.
-    pub fn read(&mut self, path: &str, inode: &Inode) -> Result<Contents, Refusal> {
+    /// Reads one window of a file: `length` bytes starting at `offset`.
+    ///
+    /// This is the shape a VFS needs, and the reason `specs/ofsfs.md` §10 keeps the
+    /// whole-file read as a limitation: a window's buffer is `length` bytes and not
+    /// `size`, so a file larger than the arena can be read in pieces. It narrows what is
+    /// copied and not what is checked — every extent still has to tile the file and every
+    /// node is still verified, because a check that ran only for the blocks a caller
+    /// wanted is a check a caller can skip.
+    pub fn read_window(
+        &mut self,
+        path: &str,
+        inode: &Inode,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, Refusal> {
         if !inode.is_regular() {
             return Err(Refusal::NotRegular {
+                inode: inode.number,
+                kind: inode.kind(),
+            });
+        }
+        // A window at or past the end is empty and not an error: that is a read at end of
+        // file. A length that runs past the end is shortened, the same rule backwards.
+        if offset >= inode.size || length == 0 {
+            return Ok(Vec::new());
+        }
+        let wanted = length.min(inode.size - offset);
+        let capacity = self.superblock.block_count.saturating_mul(BLOCK_BYTES as u64);
+        let limit = capacity.min(crate::mem::heap::MAX_HEAP);
+        if wanted > limit {
+            return Err(Refusal::TooBig {
+                inode: inode.number,
+                size: wanted,
+                limit,
+            });
+        }
+        let blocks = inode.blocks();
+        if blocks > 0 && inode.data_root == 0 {
+            return Err(Refusal::Gap { block: 0 });
+        }
+        let lo = key(inode.number, walk::TYPE_EXTENT, 0);
+        let hi = key(inode.number, walk::TYPE_EXTENT + 1, 0);
+        let mut raw = Vec::new();
+        self.scan(path, DATA_TREE, inode.data_root, 1 << walk::TYPE_EXTENT, lo, hi, &mut raw)
+            .map_err(|()| Refusal::Reported)?;
+        self.window_of(inode, &raw, offset, wanted, blocks)
+    }
+
+    /// The window itself, over extents the caller has already scanned: every extent is
+    /// still validated, and only the bytes are filtered.
+    fn window_of(
+        &mut self,
+        inode: &Inode,
+        raw: &[([u8; walk::KEY], Vec<u8>)],
+        offset: u64,
+        wanted: u64,
+        blocks: u64,
+    ) -> Result<Vec<u8>, Refusal> {
+        let mut out = Vec::with_capacity(wanted as usize);
+        let first = offset / BLOCK_BYTES as u64;
+        let last = (offset + wanted - 1) / BLOCK_BYTES as u64;
+        let sectors = (BLOCK_BYTES / self.device.lba_size() as usize) as u16;
+        let mut scratch = alloc::vec![0u8; BLOCK_BYTES];
+        let mut next = 0u64;
+        for (item_key, value) in raw.iter() {
+            let logical = walk::le64(item_key, 16);
+            if logical != next {
+                return Err(Refusal::Gap { block: next });
+            }
+            let phys = walk::le64(value, 0);
+            let count = walk::le32(value, 8);
+            let flags = walk::le32(value, 12);
+            if count == 0 {
+                return Err(Refusal::EmptyExtent { index: logical });
+            }
+            if flags & !FLAG_HOLE != 0 {
+                return Err(Refusal::Flag {
+                    index: logical,
+                    flags,
+                });
+            }
+            if count as u64 > blocks - next {
+                return Err(Refusal::Overrun {
+                    index: logical,
+                    count,
+                    remaining: blocks - next,
+                });
+            }
+            if flags & FLAG_HOLE != 0 && phys != 0 {
+                return Err(Refusal::HolePhys {
+                    index: logical,
+                    phys,
+                });
+            }
+            if flags & FLAG_HOLE == 0 && phys + count as u64 > self.superblock.block_count {
+                return Err(Refusal::ExtentBeyond {
+                    index: logical,
+                    phys,
+                    block_count: self.superblock.block_count,
+                });
+            }
+            // Only the blocks this window touches are read; the rest of the extent is
+            // checked above and then skipped, which is the whole saving.
+            let from = logical.max(first);
+            let to = (logical + count as u64 - 1).min(last);
+            for block in from..=to {
+                let within = block - logical;
+                let base = block * BLOCK_BYTES as u64;
+                let start = offset.max(base);
+                let end = (offset + wanted).min(base + BLOCK_BYTES as u64);
+                let skip = (start - base) as usize;
+                let take = (end - start) as usize;
+                if take == 0 {
+                    continue;
+                }
+                if flags & FLAG_HOLE != 0 {
+                    out.resize(out.len() + take, 0);
+                    continue;
+                }
+                let sector = (phys + within) * sectors as u64;
+                if self.device.read(sector, sectors, &mut scratch).is_err() {
+                    return Err(Refusal::Unreadable {
+                        index: logical,
+                        phys: phys + within,
+                    });
+                }
+                out.extend_from_slice(&scratch[skip..skip + take]);
+            }
+            next += count as u64;
+            if next > last {
+                break;
+            }
+        }
+        if next < blocks {
+            return Err(Refusal::Gap { block: next });
+        }
+        let _ = inode;
+        Ok(out)
+    }
+
+    pub fn read(&mut self, path: &str, inode: &Inode) -> Result<Contents, Refusal> {
+        if !inode.is_regular() {            return Err(Refusal::NotRegular {
                 inode: inode.number,
                 kind: inode.kind(),
             });
@@ -842,10 +981,56 @@ pub fn boot_test(device: &mut dyn BlockDevice, superblock: &Superblock) {
     // check exists, which is the same rule the block layer's past-the-end read follows.
     // `file` answers two of the four (metadata and bytes), so the log has six answered
     // lines in all.
+    /// Two windows, one of them across a hole: what a `read(2)` with a length does.
+    ///
+    /// The point is the buffer: `read` needs the whole file in one `Vec` and refuses what
+    /// does not fit (F23), while a window asks the medium for the blocks it touches and
+    /// nothing else. The offsets are chosen so that one window crosses a block boundary
+    /// inside the file and the other starts inside the hole.
+    fn window(reader: &mut Reader<'_>) -> Result<(), ()> {
+        let Ok(inode) = reader.resolve("/hello.txt") else {
+            return Err(());
+        };
+        let Ok(bytes) = reader.read_window("/hello.txt", &inode, 6, 5) else {
+            return Err(());
+        };
+        if bytes != b"from " {
+            return Err(());
+        }
+        let Ok(sparse) = reader.resolve("/sparse.bin") else {
+            return Err(());
+        };
+        let Ok(hole) = reader.read_window("/sparse.bin", &sparse, 65536, 3) else {
+            return Err(());
+        };
+        if hole != [0u8; 3] {
+            return Err(());
+        }
+        let Ok(past) = reader.read_window("/hello.txt", &inode, 100, 4) else {
+            return Err(());
+        };
+        if !past.is_empty() {
+            return Err(());
+        }
+        console::print("[ofs-kernel] ofsfs: /hello.txt bytes 6..11 are \"");
+        for byte in bytes.iter() {
+            console::print(core::str::from_utf8(core::slice::from_ref(byte)).unwrap_or("?"));
+        }
+        console::print("\", /sparse.bin bytes 65536..65539 are ");
+        for byte in hole.iter() {
+            console::print_hex_byte(*byte);
+        }
+        console::print(", and a window at 100 of an 18-byte file is ");
+        console::print_dec(past.len() as u64);
+        console::println(" bytes");
+        Ok(())
+    }
+
     let answered = file(&mut reader, "/hello.txt").is_ok()
         && listing(&mut reader, "/").is_ok()
         && listing(&mut reader, "/docs").is_ok()
         && sparse(&mut reader).is_ok()
+        && window(&mut reader).is_ok()
         && refused(&mut reader, "/nope.txt").is_ok()
         && refused(&mut reader, "/hello.txt/x").is_ok()
         && refused(&mut reader, "/..").is_ok()

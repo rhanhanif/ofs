@@ -837,8 +837,14 @@ contract needs:
 - **Concurrency.** One writer, under the kernel lock. A second writer, a
   transaction log, and per-inode locking are the slice that needs them; the format
   does not change for them because COW's commit point is already one block.
-- **A streaming read.** This slice's reader hands back a whole file in one `Vec`, so
-  what it can read is bounded by the arena and not by the file: the kernel's heap has an
+- **A streaming read.** `read_window(path, inode, offset, length)` exists and is asked at
+  boot — five bytes at offset 6, three bytes inside a hole, and a window past the end that
+  is empty rather than an error — so a caller that knows what it wants is no longer bounded
+  by the file. What does not exist is the interface above it: nothing yet keeps an offset
+  between two calls, and the boot's own read is still whole-file, which is why the paragraph
+  below still describes it. This slice's reader hands back a whole file in one `Vec` when it
+  is asked for the whole file, so what that call can read is bounded by the arena and not by
+  the file: the kernel's heap has an
   upper bound of 256 MiB and a boot holds other things in it, which is why the refusal
   F23 prints is the smaller of the filesystem's capacity and that bound. A file larger
   than the arena is refused by name, honestly, instead of being read in pieces. A window

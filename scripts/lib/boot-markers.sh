@@ -1256,6 +1256,10 @@ check_kernel() {
     # because ten questions are a test and not a boot, and a boundary that moved without
     # a number beside it would be a boundary that hid its cost. Matched by its text and
     # not its value, because the value is what the machine did that run.
+    # §10: the limitation the whole-file read has, and the shape that removes it. A window
+    # costs `length` bytes of buffer, not `size`, and it still refuses what the whole read
+    # refuses -- the checks are the same checks, only the copying is narrower.
+    check_marker "$log" "[ofs-kernel] ofsfs: /hello.txt bytes 6..11 are \"from \", /sparse.bin bytes 65536..65539 are 000000, and a window at 100 of an 18-byte file is 0 bytes" || fail=1
     if ! grep -qE "^\[ofs-kernel\] ofsfs: the read path asked its questions in [0-9]+ us$" "$log"; then
         echo "  FAIL ofsfs: the read path asked its questions in N us"
         fail=1

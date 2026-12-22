@@ -84,7 +84,7 @@ impl Tx {
     /// the first copy lands, a crash leaves the old generation in charge; after it, the
     /// tree it names is already on the medium.
     pub fn finish(
-        mut self,
+        self,
         device: &mut dyn BlockDevice,
         superblock: &Superblock,
     ) -> Result<Superblock, ()> {
