@@ -95,10 +95,10 @@ Each of those four is now a number rather than a claim (`specs/resilience.md` §
 
 | Clause | Evidence |
 |---|---|
-| the `fork`/`exec`/`wait`/`pipe` suite | 306 boot assertions on UEFI, 314 on BIOS, 609 from the hybrid ISO, plus fifty-two damaged disks mounted, refused or replaced by name, and six persistence checks over one disk booted twice, in `scripts/test-storage.sh` |
+| the `fork`/`exec`/`wait`/`pipe` suite | 308 boot assertions on UEFI, 316 on BIOS, 613 from the hybrid ISO, plus fifty-two damaged disks mounted, refused or replaced by name, and six persistence checks over one disk booted twice, in `scripts/test-storage.sh` |
 | the shell | `ls`, `cat`, `echo`, `ps`, `help`, `exit`, and a session that echoes and exits cleanly |
 | one hour without a crash | `168 726 iterations, no failure` in 3 600 s, plus `69 754` in 1500 s and `70 680` on the committed pre-tickless tree; `frames 126475 -> 126475`, `heap 4/2096016 -> 4/2096016`, `slots 0/0`, `zombies 0/0` |
-| boot under 2 seconds | 1 801 758–1 819 556 µs under KVM over the six runs that closed the file writer, **with the root filesystem read and its four trees walked inside that number**; 1 760 579–1 780 289 over the six runs that closed the allocator, 1 825 357–1 875 162 over the nine that closed the read path, 1 807 401–1 857 474 before its questions were measured separately, 1 930 208–1 949 992 before the mount moved in, and 1 590 164–1 955 589 over the P1 slice. Host load is printed with every number; TCG reports and does not assert. The range includes the idle test's deliberate sleep — 140 ms of a machine with nothing to run — and the mount's 27 ms and the walk's 48 ms, so the headroom is 9 % in the slowest run and 10 % in the fastest. The margin was not trimmed from a test: it came from one line, the masked-clock test's spin, which waited 279 ms for the thirty it was asked for, and is now a wait on the clock with the wait itself asserted (`specs/tickless.md` T21). Runs that came out over the clause did so when other work was on the machine (2 302 583–2 460 992 µs at host load 1.66–3.90, and four of those runs were the read path's ten probes before they moved out of the number; 2 426 393 µs at host load 5.17, when a stress guest had outlived its harness and was still holding three cores): that is contention and it was written down rather than averaged away, and the stress suite now kills a guest that outlives it and says so |
+| boot under 2 seconds | 1 797 943–1 846 844 µs under KVM over the six runs that closed the rollback, **with the root filesystem read and its four trees walked inside that number**; 1 801 758–1 819 556 over the six that closed the file writer, 1 760 579–1 780 289 over the six that closed the allocator, 1 825 357–1 875 162 over the nine that closed the read path, 1 807 401–1 857 474 before its questions were measured separately, 1 930 208–1 949 992 before the mount moved in, and 1 590 164–1 955 589 over the P1 slice. Host load is printed with every number; TCG reports and does not assert. The range includes the idle test's deliberate sleep — 140 ms of a machine with nothing to run — and the mount's 27 ms and the walk's 48 ms, so the headroom is 8 % in the slowest run and 10 % in the fastest. The margin was not trimmed from a test: it came from one line, the masked-clock test's spin, which waited 279 ms for the thirty it was asked for, and is now a wait on the clock with the wait itself asserted (`specs/tickless.md` T21). Runs that came out over the clause did so when other work was on the machine (2 302 583–2 460 992 µs at host load 1.66–3.90, and four of those runs were the read path's ten probes before they moved out of the number; 2 426 393 µs at host load 5.17, when a stress guest had outlived its harness and was still holding three cores): that is contention and it was written down rather than averaged away, and the stress suite now kills a guest that outlives it and says so |
 
 The one owed check from P0 is still owed here: the boot has been proven on QEMU on
 both firmwares and from both media paths, not yet on the physical laptop.
@@ -189,7 +189,16 @@ image built three levels deep comes back as one node. Two bugs came out of runni
 second commit built on the superblock the first one was given and silently undid it, and
 the kernel outgrew the BIOS image's 2 MiB with debug sections the loader never reads.
 
-Still to come in P2: rollback, the VFS, the store,
+Rollback is in, and it is the snapshot's other half: the root subvolume's record is pointed
+at the snapshot's root and generation, one insert into the subvolume tree, no block copied
+and none deleted. The boot asks the three in the order that makes the last one mean
+something — snapshot at generation 2, file at 3, rollback at 4 — and the second mount reads
+the image's own counts again, with the read path saying
+`/written.txt: no entry named "written.txt" in inode 1`. The second boot starts from that
+rolled-back filesystem and does the three again, which is what makes the persistence test a
+statement about the disk.
+
+Still to come in P2: the VFS, the pending-free tree's drain, the store,
 `ofs-init`.
 
 ### P3 — System services and core Linux ABI (4–6 months)

@@ -1486,6 +1486,16 @@ superblock it committed and the next transaction builds on that. And the kernel 
 BIOS image's 2 MiB reserve by carrying 1.6 MB of debug sections the loader never reads, so
 the image now gets a stripped copy (643 KB) while the target binary keeps its symbols.
 
+**And the rollback is the other half of the snapshot.** F12's operation is one insert into
+the subvolume tree: the root subvolume's record is pointed at the snapshot's root and
+generation, no block is copied and none is deleted, and the blocks the file used stay
+reachable from the snapshot that named them before the file was written. The boot asks the
+three in the order that makes the last one mean something — snapshot at generation 2, file
+at 3, rollback at 4 — and the second mount reads `6 nodes, 9 items` while the read path
+says `/written.txt: no entry named "written.txt" in inode 1`. Three commits cost 625 362 µs
+in the run that measured them, which is 1.8 s of boot plus the writer, and the writer is
+outside the budget for the reason the flush always had.
+
 **What a damaged disk proves.** `scripts/test-storage.sh` boots fifty-seven of them: the
 fifteen this slice's earlier commits needed — bad header CRC, bad array CRC, missing
 signature, no primary header at all, an ordinary MBR, an entry past the end, a damaged
@@ -1512,7 +1522,12 @@ idle machine, and the log that would have said which panic it was had already be
 overwritten by the next case, because the suite reused one file for forty-seven boots.
 A flake with no evidence is a flake somebody guesses about, so every failing case now
 keeps its own `build/storage/fail-<name>.log`, the run prints them all instead of the
-last one, and the host's load is printed before the first boot. The cases are emulated,
+last one, and the host's load is printed before the first boot. The same file taught a
+second lesson the hard way: bash reads a script as it runs it, so editing `test-storage.sh`
+while it is booting dislodges every line after the edit — one run reported a broken case
+with a zero-byte log because the edit had shifted the QEMU invocation, and the case booted
+correctly the moment it was run on its own. A suite is a file being read, not a program that
+was loaded. The cases are emulated,
 not accelerated: a busy host can make the kernel's own timer test fail, which is a fact
 about the machine and not about the disk, and the number beside the failure is what lets
 a reader tell the two apart.
@@ -1553,8 +1568,8 @@ repository lives on an external HDD and the first probe of a cold image pays for
 whole track. Moving the boundary did not hide the cost; it put a number where a claim had
 been, which is the same move the masked-clock test needed.
 
-The boot now measures 1 801 758–1 819 556 µs over six runs at host load 0.85–1.18, with
-the mount and the walk inside it and 180–198 ms of room. The allocator's own questions cost
+The boot now measures 1 797 943–1 846 844 µs over six runs at host load 1.36–1.68, with
+the mount and the walk inside it and 153–202 ms of room. The allocator's own questions cost
 11 185–12 232 µs, which is where they belong: outside the number. The margin is still printed as a
 range with the load beside it on every run: the argument for measuring it was never that
 the number should be close.

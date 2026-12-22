@@ -242,6 +242,97 @@ pub fn snapshot(
     tx.finish(device, superblock)
 }
 
+/// F12, the other direction: points the root subvolume at a snapshot's root.
+///
+/// Nothing is copied and nothing is deleted. The blocks the file used stay reachable from
+/// the snapshot that named them before it was written, which is why a rollback is one
+/// insert into the subvolume tree -- and why it is instant however large the change was.
+pub fn rollback(
+    device: &mut dyn BlockDevice,
+    superblock: &Superblock,
+    space: &mut FreeSpace,
+    name: &[u8],
+) -> Result<Superblock, ()> {
+    let mut items = items_of(
+        device,
+        "subvolumes",
+        superblock.subvolume_tree,
+        superblock,
+        walk::SUBVOLUME_TYPES,
+    )?;
+    let wanted = walk::key(0, 5, fnv1a64(name));
+    let Some((_, record)) = items.iter().find(|(key, _)| *key == wanted) else {
+        console::print("[ofs-kernel] ofsfs: write: there is no subvolume named \"");
+        console::print(core::str::from_utf8(name).unwrap_or("?"));
+        console::println("\" to roll back to");
+        return Err(());
+    };
+    let snapshot_root = walk::le64(record, 0);
+    let snapshot_generation = walk::le64(record, 8);
+
+    let mut tx = Tx::new(superblock);
+    let root_key = walk::key(0, 5, fnv1a64(b"root"));
+    let mut found = false;
+    for (key, value) in items.iter_mut() {
+        if *key == root_key {
+            value[0..8].copy_from_slice(&snapshot_root.to_le_bytes());
+            value[8..16].copy_from_slice(&snapshot_generation.to_le_bytes());
+            found = true;
+        }
+    }
+    if !found {
+        console::println("[ofs-kernel] ofsfs: write: the subvolume tree has no root subvolume");
+        return Err(());
+    }
+    let mut buffer = ::alloc::vec![0u8; BLOCK_BYTES];
+    let Some(block) = tx.take(space) else {
+        console::println("[ofs-kernel] ofsfs: write: no free block for the subvolume tree");
+        return Err(());
+    };
+    let built: ::alloc::vec::Vec<write::Item<'_>> = items
+        .iter()
+        .map(|(key, value)| write::Item::leaf(*key, value.as_slice()))
+        .collect();
+    if let Err(full) = write::leaf(tx.generation, &built, &mut buffer) {
+        full.say();
+        return Err(());
+    }
+    tx.put(block, &buffer);
+    tx.set_subvolume_tree(block);
+    tx.set_root(snapshot_root);
+
+    let free_block = match tx.take(space) {
+        Some(block) => block,
+        None => {
+            console::println("[ofs-kernel] ofsfs: write: no free block for the free-space tree");
+            return Err(());
+        }
+    };
+    let runs = space.runs().to_vec();
+    let mut free_items: ::alloc::vec::Vec<write::Item<'_>> = ::alloc::vec::Vec::new();
+    let mut values: ::alloc::vec::Vec<[u8; 4]> = ::alloc::vec::Vec::new();
+    for run in runs.iter() {
+        values.push((run.blocks as u32).to_le_bytes());
+    }
+    for (run, value) in runs.iter().zip(values.iter()) {
+        free_items.push(write::Item::leaf(walk::key(0, 4, run.start), value));
+    }
+    if let Err(full) = write::leaf(tx.generation, &free_items, &mut buffer) {
+        full.say();
+        return Err(());
+    }
+    tx.put(free_block, &buffer);
+    tx.set_free_tree(free_block);
+    console::print("[ofs-kernel] ofsfs: write: rolled back to \"");
+    console::print(core::str::from_utf8(name).unwrap_or("?"));
+    console::print("\", root ");
+    console::print_dec(snapshot_root);
+    console::print(", generation ");
+    console::print_dec(snapshot_generation);
+    console::println("");
+    tx.finish(device, superblock)
+}
+
 /// F8's inode value: mode, uid, gid, links, size, three times, data_root, generation.
 fn inode_value(mode: u32, size: u64, data_root: u64, generation: u64) -> ::alloc::vec::Vec<u8> {
     let mut value = ::alloc::vec::Vec::with_capacity(64);

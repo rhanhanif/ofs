@@ -23,9 +23,9 @@ header copies, a block layer that treats a partition as an offset, and OFSFS: a
 copy-on-write filesystem that mounts, verifies every node of its four trees, answers
 questions about a mounted disk — resolve a path, list a directory, read a file — reads its
 free space as runs, refusing a free-space tree that would hand one block to two owners, and
-can commit: it writes a file — data block, extent leaf, inode, dirent, free space — and a
-snapshot, bottom-up with the two superblock copies on either side of a flush, and the next
-boot finds both.
+can commit: it writes a file — data block, extent leaf, inode, dirent, free space — takes a
+snapshot, and rolls back to it, bottom-up with the two superblock copies on either side of
+a flush, and the next boot finds the result.
 
 ![P1 boot slice console](docs/images/p1-console.png)
 
@@ -63,12 +63,12 @@ assertions the test makes against the serial log and the QEMU exit code.
 
 | Area | State | Proof |
 |---|---|---|
-| Firmware | One kernel, reached by an own PE32+ EFI loader, an own two-stage BIOS loader, and one hybrid ISO that both firmwares boot | 306 assertions on UEFI, 314 on BIOS, 609 from the ISO |
+| Firmware | One kernel, reached by an own PE32+ EFI loader, an own two-stage BIOS loader, and one hybrid ISO that both firmwares boot | 308 assertions on UEFI, 316 on BIOS, 613 from the ISO |
 | Memory | Higher-half kernel with no identity map, own 4-level tables, 2 MiB direct map, frame allocator, demand paging, copy-on-write | a read of the address the kernel used to live at must fault |
 | Interrupts | Own IDT and TSS with IST stacks, 8259 remap, local APIC through the MADT, IO APIC entry by entry with global-system-interrupt translation, 100 Hz timer calibrated against the PIT, keyboard over IRQ 1 | the tick stops under `cli` and resumes after |
 | Processes | ELF64 into per-process windows, ring 3 through `iretq`, syscalls with pointer checks, `fork`/`exec`/`wait`, threads sharing one address space, pipes, a console and a shell | three processes at the same virtual addresses read back their own pids |
 | Storage | virtio-blk (modern PCI), GPT with protective MBR and both header copies, partition-as-offset block layer, OFSFS mount with two superblock copies, a walk of all four trees, a read path that resolves paths and reads extents, and an allocator that verifies the free space before handing anything out | 52 deliberately damaged disks, each one refused by name, plus one disk booted twice |
-| Budget | From the first instruction to the last boot marker, under KVM | 1.80–1.82 s, against a 2 s clause |
+| Budget | From the first instruction to the last boot marker, under KVM | 1.80–1.85 s, against a 2 s clause |
 
 ## What this is, exactly
 
@@ -407,12 +407,13 @@ keyboard driver keeps no modifier state, so `Shift`+`a` is `a`; the layout is co
 directory and no `unlink`.
 
 Storage is mid-slice. The read path hands back a whole file in one buffer, so a file larger
-than the kernel's arena is refused by name instead of being streamed. There is a commit path
-and a snapshot, but no file contents are written yet and no rollback exists: a transaction
-can add a subvolume record, not a file, and blocks freed by a commit are not yet collected
-(the pending-free tree is read and checked, and nothing puts anything in it). The legacy BIOS path is booted by its own suite under TCG only; the one attempt
-to boot it under KVM stops inside the firmware, which is written down rather than fixed
-([`docs/02-KERNEL.md`](docs/02-KERNEL.md) §1.2).
+than the kernel's arena is refused by name instead of being streamed. There is a commit
+path, a snapshot and a rollback, but the tree is rebuilt whole on every commit instead of
+being path-copied, and blocks freed by a commit are not yet collected: the pending-free tree
+is read and checked, and nothing puts anything in it, so a filesystem that commits often
+leaks the nodes a commit replaced. The legacy BIOS path is booted by its own suite under TCG
+only; the one attempt to boot it under KVM stops inside the firmware, which is written down
+rather than fixed ([`docs/02-KERNEL.md`](docs/02-KERNEL.md) §1.2).
 
 The kernel now runs entirely in the top 2 GiB, which
 [`specs/higher-half.md`](specs/higher-half.md) documents, a process can wait for another

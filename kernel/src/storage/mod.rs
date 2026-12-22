@@ -468,11 +468,17 @@ pub fn commit_self_test() {
     let Ok(mut space) = ofsfs::space::FreeSpace::read(&mut held, &superblock) else {
         return;
     };
-    // The file first, so the snapshot that follows has something to hold: a snapshot of
-    // nothing is a name and no evidence.
+    // The order is the point: the snapshot is taken *before* the file, so the rollback at
+    // the end has something to undo. A snapshot of the state after the write would make
+    // every later assertion true for the wrong reason.
+    let Ok(after_snapshot) = ofsfs::commit::snapshot(&mut held, &superblock, &mut space, b"snap1")
+    else {
+        console::println("[ofs-kernel] ofsfs: the snapshot did not commit");
+        return;
+    };
     let after_file = match ofsfs::commit::create_file(
         &mut held,
-        &superblock,
+        &after_snapshot,
         &mut space,
         b"written.txt",
         b"Written by the kernel, not by the image.\n",
@@ -487,19 +493,19 @@ pub fn commit_self_test() {
             // next question. Returning here would make the second boot's log end at the
             // first thing it could not do.
             console::println("[ofs-kernel] ofsfs: the file did not commit");
-            superblock
+            after_snapshot
         }
     };
-    let Ok(after_snapshot) = ofsfs::commit::snapshot(&mut held, &after_file, &mut space, b"snap1")
+    let Ok(after_rollback) = ofsfs::commit::rollback(&mut held, &after_file, &mut space, b"snap1")
     else {
-        console::println("[ofs-kernel] ofsfs: the snapshot did not commit");
+        console::println("[ofs-kernel] ofsfs: the rollback did not commit");
         return;
     };
-    let _ = after_snapshot;
+    let _ = after_rollback;
     let asked = crate::time::boot_micros().saturating_sub(before);
-    console::print("[ofs-kernel] ofsfs: the snapshot took ");
+    console::print("[ofs-kernel] ofsfs: three commits took ");
     console::print_dec(asked);
-    console::println(" us");
+    console::println(" us, and the third undid the second");
     console::println("[ofs-kernel] ofsfs: mounting again, to see what the medium says");
     let Ok(again) = ofsfs::mount(&mut held) else {
         console::println("[ofs-kernel] ofsfs: the second mount failed");

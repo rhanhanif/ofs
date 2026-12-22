@@ -137,6 +137,15 @@ boot_case() {
         fail=1
         case_fail=1
     fi
+    # An empty log is not a refusal and not a wrong sentence: the guest never reached the
+    # kernel, which on this host means a cold read inside the firmware's timeout or a
+    # machine too busy to run an emulated boot. Said by name, because three missing lines
+    # otherwise read like three broken checks.
+    if [[ ! -s "$LOG" ]]; then
+        echo "  FAIL $name: no serial output at all (host load $(cut -d' ' -f1 /proc/loadavg))"
+        fail=1
+        case_fail=1
+    fi
     if [[ "$status" -ne 33 ]]; then
         echo "  FAIL $name: QEMU exit status $status (expected 33)"
         fail=1
@@ -502,25 +511,33 @@ persist_check() {
     fi
 }
 persist_check "persist-first-boot" "$OUT/persist-1.log" \
-    "ofsfs: write: generation 2 committed, 4 block(s) written"
+    "ofsfs: write: generation 2 committed, 2 block(s) written"
 persist_check "persist-first-boot" "$OUT/persist-1.log" \
-    "ofsfs: /written.txt reads 41 bytes"
-# The file the first boot wrote is in the second boot's listing: "still present" is a
+    "ofsfs: write: generation 3 committed, 4 block(s) written"
+# The rollback survived the reboot: the second boot's listing has four names, and the
+# file the first boot wrote and then undid is still not there. "Still present" is a
 # listing and not a count, because a count can be right about the wrong name.
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
-    "ofsfs: /: inode 1, a directory of 5 names, in key order: \"written.txt\", \"readme.txt\", \"hello.txt\", \"docs\", \"sparse.bin\""
+    "ofsfs: /: inode 1, a directory of 4 names, in key order: \"readme.txt\", \"hello.txt\", \"docs\", \"sparse.bin\""
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
-    "ofsfs: using the primary, generation 3 (the secondary says 3)"
+    "ofsfs: /written.txt: no entry named \"written.txt\" in inode 1"
+persist_check "persist-second-boot" "$OUT/persist-2.log" \
+    "ofsfs: using the primary, generation 4 (the secondary says 4)"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
     "ofsfs: tree subvolumes: 1 node, 2 items (2 subvolume)"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
-    "ofsfs: free space: 106 blocks in 1 run, the first at 22"
+    "ofsfs: free space: 104 blocks in 1 run, the first at 24"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
     "ofsfs: write: a subvolume named \"snap1\" is already in the tree, so nothing was written"
+# The second boot starts from the rolled-back filesystem, so it writes the file again:
+# generation 5, then a rollback to the same snapshot at generation 6. A test that asserted
+# "already there" here would be asserting the state the rollback was supposed to leave.
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
-    "ofsfs: write: written.txt is already in the root directory"
+    "ofsfs: write: generation 5 committed, 4 block(s) written"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
-    "ofsfs: the file did not commit"
+    "ofsfs: write: rolled back to \"snap1\", root 2, generation 1"
+persist_check "persist-second-boot" "$OUT/persist-2.log" \
+    "ofsfs: write: generation 6 committed, 2 block(s) written"
 
 echo
 echo "PASS: storage refusal test ($cases damaged images, each refusal named, plus $pchecks persistence checks)"

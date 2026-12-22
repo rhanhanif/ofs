@@ -776,6 +776,20 @@ contract needs:
      loader never reads. The image now gets a stripped copy (643 KB); the target binary
      keeps its symbols.
 
+   And a rollback, which is the snapshot's other half (F12): the root subvolume's record is
+   pointed at the snapshot's root and generation, which is one insert into the subvolume
+   tree and nothing else — no block is copied and none is deleted, and the blocks the file
+   used stay reachable from the snapshot that named them before it was written. The boot
+   asks the three in the order that makes the last one mean something: the snapshot is
+   generation 2, the file generation 3, and the rollback generation 4, after which the
+   second mount reads `6 nodes, 9 items` and the read path says
+   `/written.txt: no entry named "written.txt" in inode 1`. A snapshot taken after the file
+   would have made every one of those assertions true for the wrong reason.
+
+   The second boot starts from the rolled-back filesystem and does the three again —
+   `generation 5 committed`, a rollback at 6 — which is what makes the persistence test a
+   statement about the disk and not about a cache.
+
    Two of the commit's own rules were broken and run, and one of them honestly shows
    nothing:
 
