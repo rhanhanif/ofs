@@ -43,7 +43,19 @@ if [[ "$stage2_size" -gt $((STAGE2_SECTORS * 512)) ]]; then
 fi
 
 [[ -f "$KERNEL" ]] || { echo "kernel binary not found: $KERNEL"; exit 1; }
-kernel_size=$(stat -c %s "$KERNEL")
+
+# The kernel's ELF carries debug sections the loader never reads: it copies the program
+# segments by LBA and nothing else. They were 1.6 MB of a 2.2 MB binary, which is the
+# difference between fitting the 2 MiB reserved here and not -- and the same bytes make
+# every BIOS boot copy more than it needs to. The stripped copy is what an image gets; the
+# target binary keeps its symbols for whoever is debugging the kernel itself.
+KERNEL_IMAGE="$OUT/kernel.image"
+if command -v objcopy >/dev/null; then
+    objcopy --strip-debug "$KERNEL" "$KERNEL_IMAGE"
+else
+    cp "$KERNEL" "$KERNEL_IMAGE"
+fi
+kernel_size=$(stat -c %s "$KERNEL_IMAGE")
 room=$(( (PART_LBA - KERNEL_LBA) * 512 ))
 if [[ "$kernel_size" -gt "$room" ]]; then
     echo "kernel is $kernel_size bytes, only $room fit before the partition"
@@ -57,7 +69,7 @@ truncate -s $((IMAGE_SECTORS * 512)) "$IMG"
 
 dd if="$OUT/stage1.bin" of="$IMG" bs=512 seek=0 conv=notrunc status=none
 dd if="$OUT/stage2.bin" of="$IMG" bs=512 seek=$STAGE2_LBA conv=notrunc status=none
-dd if="$KERNEL" of="$IMG" bs=512 seek=$KERNEL_LBA conv=notrunc status=none
+dd if="$KERNEL_IMAGE" of="$IMG" bs=512 seek=$KERNEL_LBA conv=notrunc status=none
 
 # Patch the partition size (offset 458) so image editors see a sane table. The
 # boot path never reads it; stage 1 addresses LBAs directly.

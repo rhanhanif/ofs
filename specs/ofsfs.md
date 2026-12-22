@@ -755,6 +755,35 @@ contract needs:
    was right — and the second boot printed `111 blocks in 1 run, the first at 17` where the
    honest answer is `110 blocks ... at 18`.
 
+   A file, next: `create_file` writes one data block, the file's extent leaf, an inode, a
+   dirent in the root directory, and the free-space leaf — four blocks, one commit — and
+   the boot reads the file back through the read path after a second mount
+   (`/written.txt reads 41 bytes`). The root tree is rebuilt whole rather than path-copied:
+   every node is a fresh block, which is what makes the commit copy-on-write, and it costs
+   the tree's height in blocks per insert instead of one. A rebuild also collapses what the
+   image built deep on purpose — eleven items fit in one leaf, so the three-level tree
+   becomes one node, and the second mount says `3 nodes, 14 items` where the image's own
+   mount said `8 nodes, 11 items`. Legal, cheaper, and the reason a real filesystem
+   path-copies instead.
+
+   Two bugs, both found by running it:
+
+   - The second commit used the superblock the first one was given, so both wrote
+     generation 2 and the snapshot's roots — read before the file existed — silently undid
+     the file. `Tx::finish` now returns the superblock it committed, and the caller that
+     wants a second transaction builds on that one.
+   - The kernel outgrew the BIOS image's 2 MiB by carrying 1.6 MB of debug sections the
+     loader never reads. The image now gets a stripped copy (643 KB); the target binary
+     keeps its symbols.
+
+   Two of the commit's own rules were broken and run, and one of them honestly shows
+   nothing:
+
+   | Break | What the run said |
+   |---|---|
+   | the "already in this directory" check removed | the commit builds a dirent whose key equals an existing one, and the *encoder* refuses it: `write: item 2 is not after the item before it`. The write is still refused and the boot still says `the file did not commit` — what the check buys is the sentence, which names the file and not an item index |
+   | F15's block order reversed, so a parent can land before its children | **no difference**: both boots commit, both mount, the file reads back. The rule is about the order of writes to the medium, and a harness that cannot cut the power between two of them cannot see it — which is `§10`'s "power loss, for real", stated as a measurement and not as a doubt |
+
    Then the part everything else has to trust: the allocator (§8.1). It reads the free-space and pending-free trees as runs, checks what
    the numbers in them claim (F13a, F13b), and answers four allocation questions whose
    answers have to agree with each other. Five images hold the refusals to it, and the

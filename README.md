@@ -23,8 +23,9 @@ header copies, a block layer that treats a partition as an offset, and OFSFS: a
 copy-on-write filesystem that mounts, verifies every node of its four trees, answers
 questions about a mounted disk — resolve a path, list a directory, read a file — reads its
 free space as runs, refusing a free-space tree that would hand one block to two owners, and
-can commit: a snapshot is one insert and two blocks, written bottom-up with the two
-superblock copies on either side of a flush.
+can commit: it writes a file — data block, extent leaf, inode, dirent, free space — and a
+snapshot, bottom-up with the two superblock copies on either side of a flush, and the next
+boot finds both.
 
 ![P1 boot slice console](docs/images/p1-console.png)
 
@@ -62,12 +63,12 @@ assertions the test makes against the serial log and the QEMU exit code.
 
 | Area | State | Proof |
 |---|---|---|
-| Firmware | One kernel, reached by an own PE32+ EFI loader, an own two-stage BIOS loader, and one hybrid ISO that both firmwares boot | 303 assertions on UEFI, 311 on BIOS, 603 from the ISO |
+| Firmware | One kernel, reached by an own PE32+ EFI loader, an own two-stage BIOS loader, and one hybrid ISO that both firmwares boot | 306 assertions on UEFI, 314 on BIOS, 609 from the ISO |
 | Memory | Higher-half kernel with no identity map, own 4-level tables, 2 MiB direct map, frame allocator, demand paging, copy-on-write | a read of the address the kernel used to live at must fault |
 | Interrupts | Own IDT and TSS with IST stacks, 8259 remap, local APIC through the MADT, IO APIC entry by entry with global-system-interrupt translation, 100 Hz timer calibrated against the PIT, keyboard over IRQ 1 | the tick stops under `cli` and resumes after |
 | Processes | ELF64 into per-process windows, ring 3 through `iretq`, syscalls with pointer checks, `fork`/`exec`/`wait`, threads sharing one address space, pipes, a console and a shell | three processes at the same virtual addresses read back their own pids |
-| Storage | virtio-blk (modern PCI), GPT with protective MBR and both header copies, partition-as-offset block layer, OFSFS mount with two superblock copies, a walk of all four trees, a read path that resolves paths and reads extents, and an allocator that verifies the free space before handing anything out | 57 deliberately damaged disks, each one refused by name |
-| Budget | From the first instruction to the last boot marker, under KVM | 1.76–1.78 s, against a 2 s clause |
+| Storage | virtio-blk (modern PCI), GPT with protective MBR and both header copies, partition-as-offset block layer, OFSFS mount with two superblock copies, a walk of all four trees, a read path that resolves paths and reads extents, and an allocator that verifies the free space before handing anything out | 52 deliberately damaged disks, each one refused by name, plus one disk booted twice |
+| Budget | From the first instruction to the last boot marker, under KVM | 1.80–1.82 s, against a 2 s clause |
 
 ## What this is, exactly
 
@@ -139,7 +140,7 @@ is wrong. The rest of the targets are there when a single path is what you are w
 make test-uefi   # UEFI from a disk
 make test-bios   # legacy BIOS from a disk
 make test-iso    # one ISO, booted under both firmwares
-make test-storage # fifty-seven damaged disks, each refusal named
+make test-storage # 52 damaged disks, each refusal named
 make bios        # build/bios/ofs-bios.img, write it to a USB stick with dd
 make iso         # build/ofs.iso, bootable under UEFI and on a legacy BIOS
 make budget      # boot under KVM and assert the 2 s boot budget
@@ -383,7 +384,7 @@ want to see what "it boots" is being held to.
   read path asks what a mount only promised: a path resolves one component at a time by the
   name's hash, a listing comes out in the tree's order, a file's bytes come from extents
   that tile it, a hole reads as zeroes, and a gap is refused instead of read as zeroes.
-- `scripts/test-storage.sh` boots **57 deliberately damaged disks** under SeaBIOS — a bad
+- `scripts/test-storage.sh` boots **52 deliberately damaged disks** under SeaBIOS — a bad
   header CRC, a bad entry-array CRC, a missing signature, no primary header, an ordinary
   MBR, an entry past the end, a damaged superblock copy, both copies damaged, a wrong magic
   with a valid checksum, a tree that is a cycle, a shared block, an item past the end of its

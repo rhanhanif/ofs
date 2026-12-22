@@ -1290,11 +1290,22 @@ check_kernel() {
     # and the free-space leaf -- and then both superblock copies say generation 2. The
     # second mount is the proof: a commit that only touched a cache would leave the medium
     # at generation 1, and a mount reads the medium.
-    check_marker "$log" "[ofs-kernel] ofsfs: write: generation 2 committed, 2 block(s) written" || fail=1
+    # F8/F9/F15: a file is written by the kernel -- one data block, its extent leaf, the
+    # root tree rebuilt, and the free-space leaf -- and then read back through the read
+    # path after a second mount. The counts are the evidence that it is a real file: six
+    # inodes and five dirents, one more of each than the image shipped with.
+    check_marker "$log" "[ofs-kernel] ofsfs: write: generation 2 committed, 4 block(s) written" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: the file committed" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: /written.txt reads 41 bytes: \"Written by the kernel, not by the image." || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: write: generation 3 committed, 2 block(s) written" || fail=1
     check_marker "$log" "[ofs-kernel] ofsfs: mounting again, to see what the medium says" || fail=1
-    check_marker "$log" "[ofs-kernel] ofsfs: using the primary, generation 2 (the secondary says 2)" || fail=1
+    check_marker "$log" "[ofs-kernel] ofsfs: using the primary, generation 3 (the secondary says 3)" || fail=1
     check_marker "$log" "[ofs-kernel] ofsfs: tree subvolumes: 1 node, 2 items (2 subvolume)" || fail=1
-    check_marker "$log" "[ofs-kernel] ofsfs: 4 trees, 8 nodes, 12 items, every node's checksum verified" || fail=1
+    # Three nodes after the commit, not eight: the rebuild packs the eleven items into one
+    # leaf, so the three-level tree the image shipped with becomes one node. Legal, and
+    # cheaper than the eight it replaced -- a rebuild of a whole tree collapses what the
+    # image built deep on purpose.
+    check_marker "$log" "[ofs-kernel] ofsfs: 4 trees, 3 nodes, 14 items, every node's checksum verified" || fail=1
     if ! grep -qE "^\[ofs-kernel\] ofsfs: the snapshot took [0-9]+ us$" "$log"; then
         echo "  FAIL ofsfs: the snapshot took N us"
         fail=1

@@ -465,7 +465,6 @@ if [[ "$fail" -ne 0 ]]; then
     exit 1
 fi
 
-echo "PASS: storage refusal test ($cases images, each refusal named)"
 
 # The acceptance line's "install, reboot, still present", which no single boot can show:
 # one disk, booted twice, and the second boot must mount what the first committed. The
@@ -491,9 +490,10 @@ persist_boot() {
 }
 persist_boot "$OUT/persist-1.log"
 persist_boot "$OUT/persist-2.log"
+pchecks=0
 persist_check() {
     local name="$1" log="$2" message="$3"
-    cases=$((cases + 1))
+    pchecks=$((pchecks + 1))
     if grep -qF -- "$message" "$log"; then
         echo "  ok   $name: $message"
     else
@@ -502,15 +502,25 @@ persist_check() {
     fi
 }
 persist_check "persist-first-boot" "$OUT/persist-1.log" \
-    "ofsfs: write: generation 2 committed, 2 block(s) written"
+    "ofsfs: write: generation 2 committed, 4 block(s) written"
+persist_check "persist-first-boot" "$OUT/persist-1.log" \
+    "ofsfs: /written.txt reads 41 bytes"
+# The file the first boot wrote is in the second boot's listing: "still present" is a
+# listing and not a count, because a count can be right about the wrong name.
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
-    "ofsfs: using the primary, generation 2 (the secondary says 2)"
+    "ofsfs: /: inode 1, a directory of 5 names, in key order: \"written.txt\", \"readme.txt\", \"hello.txt\", \"docs\", \"sparse.bin\""
+persist_check "persist-second-boot" "$OUT/persist-2.log" \
+    "ofsfs: using the primary, generation 3 (the secondary says 3)"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
     "ofsfs: tree subvolumes: 1 node, 2 items (2 subvolume)"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
-    "ofsfs: free space: 110 blocks in 1 run, the first at 18"
+    "ofsfs: free space: 106 blocks in 1 run, the first at 22"
 persist_check "persist-second-boot" "$OUT/persist-2.log" \
     "ofsfs: write: a subvolume named \"snap1\" is already in the tree, so nothing was written"
+persist_check "persist-second-boot" "$OUT/persist-2.log" \
+    "ofsfs: write: written.txt is already in the root directory"
+persist_check "persist-second-boot" "$OUT/persist-2.log" \
+    "ofsfs: the file did not commit"
 
 echo
-echo "PASS: storage refusal test ($cases images, each refusal named)"
+echo "PASS: storage refusal test ($cases damaged images, each refusal named, plus $pchecks persistence checks)"

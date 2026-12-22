@@ -30,6 +30,12 @@ impl<'a> Item<'a> {
     }
 }
 
+/// One item of an internal node: the first key of the subtree it leads to, and the block.
+pub struct Child {
+    pub key: [u8; walk::KEY],
+    pub block: u64,
+}
+
 /// Why a node could not be built. A refusal, never a panic: the caller is a commit that
 /// can still stop before it has written anything.
 pub enum Full {
@@ -113,6 +119,37 @@ pub fn leaf(generation: u64, items: &[Item<'_>], buffer: &mut [u8]) -> Result<us
         at = end;
     }
     seal(buffer, 2, 0, items.len(), generation);
+    Ok(at)
+}
+
+/// Builds one internal node: each child's first key and its block, at `level` >= 1.
+pub fn internal(
+    generation: u64,
+    level: u8,
+    children: &[Child],
+    buffer: &mut [u8],
+) -> Result<usize, Full> {
+    buffer.fill(0);
+    let mut at = HEADER;
+    let mut previous: Option<[u8; walk::KEY]> = None;
+    for (index, child) in children.iter().enumerate() {
+        if walk::le32(&child.key, 12) != 0 {
+            return Err(Full::Pad { index });
+        }
+        if let Some(before) = previous {
+            if child.key <= before {
+                return Err(Full::Order { index });
+            }
+        }
+        previous = Some(child.key);
+        if at + 32 > BLOCK_BYTES {
+            return Err(Full::Items { count: index });
+        }
+        buffer[at..at + walk::KEY].copy_from_slice(&child.key);
+        le64(buffer, at + 24, child.block);
+        at += 32;
+    }
+    seal(buffer, 1, level, children.len(), generation);
     Ok(at)
 }
 

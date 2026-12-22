@@ -468,17 +468,64 @@ pub fn commit_self_test() {
     let Ok(mut space) = ofsfs::space::FreeSpace::read(&mut held, &superblock) else {
         return;
     };
-    if ofsfs::commit::snapshot(&mut held, &superblock, &mut space, b"snap1").is_err() {
+    // The file first, so the snapshot that follows has something to hold: a snapshot of
+    // nothing is a name and no evidence.
+    let after_file = match ofsfs::commit::create_file(
+        &mut held,
+        &superblock,
+        &mut space,
+        b"written.txt",
+        b"Written by the kernel, not by the image.\n",
+    ) {
+        Ok(after) => {
+            console::println("[ofs-kernel] ofsfs: the file committed");
+            after
+        }
+        Err(()) => {
+            // A second boot finds the file the first one wrote, and that is not a failure
+            // of this boot: the write is refused by name and the boot goes on to ask the
+            // next question. Returning here would make the second boot's log end at the
+            // first thing it could not do.
+            console::println("[ofs-kernel] ofsfs: the file did not commit");
+            superblock
+        }
+    };
+    let Ok(after_snapshot) = ofsfs::commit::snapshot(&mut held, &after_file, &mut space, b"snap1")
+    else {
         console::println("[ofs-kernel] ofsfs: the snapshot did not commit");
         return;
-    }
+    };
+    let _ = after_snapshot;
     let asked = crate::time::boot_micros().saturating_sub(before);
     console::print("[ofs-kernel] ofsfs: the snapshot took ");
     console::print_dec(asked);
     console::println(" us");
     console::println("[ofs-kernel] ofsfs: mounting again, to see what the medium says");
-    if ofsfs::mount(&mut held).is_err() {
+    let Ok(again) = ofsfs::mount(&mut held) else {
         console::println("[ofs-kernel] ofsfs: the second mount failed");
+        return;
+    };
+
+    // Read the file back through the same path the image's files go through. A commit
+    // that wrote blocks a reader cannot find would pass every count above and still be
+    // useless, so the last line of this test is the file's own bytes.
+    let mut reader = ofsfs::read::Reader::new(&mut held, *again.superblock());
+    match reader.resolve("/written.txt") {
+        Ok(inode) => match reader.read("/written.txt", &inode) {
+            Ok(contents) => {
+                console::print("[ofs-kernel] ofsfs: /written.txt reads ");
+                console::print_dec(contents.bytes.len() as u64);
+                console::print(" bytes: \"");
+                for byte in contents.bytes.iter() {
+                    if byte.is_ascii_graphic() || *byte == b' ' || *byte == b'\n' {
+                        console::print(core::str::from_utf8(core::slice::from_ref(byte)).unwrap_or("?"));
+                    }
+                }
+                console::println("\"");
+            }
+            Err(refusal) => refusal.say("/written.txt"),
+        },
+        Err(refusal) => refusal.say("/written.txt"),
     }
 }
 

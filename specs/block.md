@@ -307,9 +307,9 @@ before it proves it can write one.
    the writer, and the line they print — `ofsfs: the read path asked its questions in N
    us` — is the measurement, so moving the boundary did not hide the cost.
 
-   The number is now **1 760 579–1 780 289 µs** over six runs at host load 0.86–1.13,
+   The number is now **1 801 758–1 819 556 µs** over six runs at host load 0.85–1.18,
    with the mount and the walk still inside it, against the 2 000 000 µs clause:
-   220–239 ms of room, 11–12 %. The allocator's four questions add 11 185–12 232 µs and
+   180–198 ms of room, 9–10 %. The allocator's four questions add 11 185–12 232 µs and
    are outside it like the read path's ten. Before the walk it was 1 773 957–1 865 274 µs, and the
    difference is the eight node reads the walk adds — 48–52 ms, measured by timing it,
    not by subtracting two ranges taken at different machine loads. The margin that made

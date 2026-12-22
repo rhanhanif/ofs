@@ -1469,6 +1469,23 @@ with the free space unchanged), and then the rest, after which the list is empty
 questions run after the budget line with the read path's, for the same reason: a boot reads
 its filesystem, and a boot does not ask an allocator what it would hand out.
 
+**A commit writes a file, and the next boot finds it.** The transaction is F15's order:
+every new block first — a data block, the file's extent leaf, the rebuilt root tree, the
+new free-space leaf — then the superblock copy that names them, a flush, the second copy, a
+flush. The file is then read back through the read path after a second mount, which is the
+only evidence that matters: a commit that wrote blocks a reader cannot find passes every
+count and is still useless. The root tree is rebuilt whole rather than path-copied, so a
+commit costs the tree's height in blocks per insert instead of one, and a rebuild collapses
+what the image built deep on purpose — eleven items fit in one leaf, and the second mount
+says `3 nodes, 14 items` where the image's own mount said `8 nodes, 11 items`.
+
+Two bugs came out of running it rather than out of reading it. The second commit built on
+the superblock the first one was given, so both wrote generation 2 and the snapshot's roots
+— read before the file existed — silently undid the file; `Tx::finish` now returns the
+superblock it committed and the next transaction builds on that. And the kernel outgrew the
+BIOS image's 2 MiB reserve by carrying 1.6 MB of debug sections the loader never reads, so
+the image now gets a stripped copy (643 KB) while the target binary keeps its symbols.
+
 **What a damaged disk proves.** `scripts/test-storage.sh` boots fifty-seven of them: the
 fifteen this slice's earlier commits needed — bad header CRC, bad array CRC, missing
 signature, no primary header at all, an ordinary MBR, an entry past the end, a damaged
@@ -1536,8 +1553,8 @@ repository lives on an external HDD and the first probe of a cold image pays for
 whole track. Moving the boundary did not hide the cost; it put a number where a claim had
 been, which is the same move the masked-clock test needed.
 
-The boot now measures 1 760 579–1 780 289 µs over six runs at host load 0.86–1.13, with
-the mount and the walk inside it and 220–239 ms of room. The allocator's own questions cost
+The boot now measures 1 801 758–1 819 556 µs over six runs at host load 0.85–1.18, with
+the mount and the walk inside it and 180–198 ms of room. The allocator's own questions cost
 11 185–12 232 µs, which is where they belong: outside the number. The margin is still printed as a
 range with the load beside it on every run: the argument for measuring it was never that
 the number should be close.
