@@ -63,7 +63,7 @@ assertions the test makes against the serial log and the QEMU exit code.
 
 | Area | State | Proof |
 |---|---|---|
-| Firmware | One kernel, reached by an own PE32+ EFI loader, an own two-stage BIOS loader, and one hybrid ISO that both firmwares boot | 337 assertions on UEFI, 345 on BIOS, 671 from the ISO |
+| Firmware | One kernel, reached by an own PE32+ EFI loader, an own two-stage BIOS loader, and one hybrid ISO that both firmwares boot | 338 assertions on UEFI, 346 on BIOS, 673 from the ISO |
 | Memory | Higher-half kernel with no identity map, own 4-level tables, 2 MiB direct map, frame allocator, demand paging, copy-on-write | a read of the address the kernel used to live at must fault |
 | Interrupts | Own IDT and TSS with IST stacks, 8259 remap, local APIC through the MADT, IO APIC entry by entry with global-system-interrupt translation, 100 Hz timer calibrated against the PIT, keyboard over IRQ 1 | the tick stops under `cli` and resumes after |
 | Processes | ELF64 into per-process windows, ring 3 through `iretq`, syscalls with pointer checks, `fork`/`exec`/`wait`, threads sharing one address space, pipes, a console and a shell | three processes at the same virtual addresses read back their own pids |

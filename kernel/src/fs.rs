@@ -390,7 +390,20 @@ fn disk_path(path: &[u8]) -> Option<&[u8]> {
     }
 }
 
-pub fn open(handles: &mut [OpenFile], path: &[u8], flags: u32, _mode: u32) -> Result<u64, i64> {
+pub fn open(handles: &mut [OpenFile], path: &[u8], flags: u32, mode: u32) -> Result<u64, i64> {
+    open_as(handles, path, flags, mode, crate::storage::app_caps().as_deref())
+}
+
+/// `open` with the caller's capabilities named, which is what a syscall does through
+/// `storage::app_caps` and what a test does by hand: the decision is the same function either
+/// way, and the difference is only who knows whose capability list it is.
+pub fn open_as(
+    handles: &mut [OpenFile],
+    path: &[u8],
+    flags: u32,
+    _mode: u32,
+    caps: Option<&str>,
+) -> Result<u64, i64> {
     if flags & !O_KNOWN != 0 {
         return Err(EINVAL);
     }
@@ -409,6 +422,20 @@ pub fn open(handles: &mut [OpenFile], path: &[u8], flags: u32, _mode: u32) -> Re
         };
         if access == O_WRONLY {
             return Err(EACCES);
+        }
+        // Enforcement, before the filesystem is asked anything (`specs/sandbox.md` §4). The
+        // path is resolved to what it names and matched component by component, and a caller
+        // that is not an installed application has no capability to consult -- which is a
+        // refusal and not a permission.
+        let mut resolved = [0u8; 96];
+        resolved[0] = b'/';
+        let length = rest.len().min(resolved.len() - 1);
+        resolved[1..1 + length].copy_from_slice(&rest[..length]);
+        let path = core::str::from_utf8(&resolved[..1 + length]).unwrap_or("/");
+        let caps = caps;
+        let class = crate::storage::enforce::class_for_open(access != O_RDONLY);
+        if let Err(refusal) = crate::storage::enforce::check(caps, class, path) {
+            return Err(refusal.errno());
         }
         return match crate::storage::disk_open(rest) {
             Ok((inode, size)) => {

@@ -1326,6 +1326,10 @@ check_kernel() {
     # specs/sandbox.md §2: the matcher that will enforce those capabilities, asked the two
     # questions a text prefix match gets wrong.
     check_marker "$log" "[ofs-kernel] sandbox: 6 capability questions answered as specified" || fail=1
+    # specs/sandbox.md §4: the one enforcement point this slice has, asked both ways -- a caller
+    # with no capability is refused with EACCES, and the same caller with the capability it
+    # needs reads the file. A check that only ever says yes is not a check.
+    check_marker "$log" "[ofs-kernel] sandbox: a caller with no capability is refused with 13" || fail=1
     # §4.4 at the package level: the new generation's package set is the previous one's,
     # copied byte for byte, and nothing is deleted.
     check_marker "$log" "[ofs-kernel] pkg: rolled back to generation 9, carrying 78 bytes of package set" || fail=1

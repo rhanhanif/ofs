@@ -10,6 +10,7 @@ pub mod blake3;
 pub mod gpt;
 pub mod ofsfs;
 pub mod sandbox;
+pub mod enforce;
 pub mod sandbox_test;
 pub mod pkg;
 
@@ -582,6 +583,17 @@ pub fn snap_namespace_test() {
     }
 }
 
+/// The capabilities of the running application, if the running program is an installed one.
+///
+/// There is no notion of "the running application" in this slice: the programs that run are
+/// the boot's own test images, and a package has an app view and no launched process. So the
+/// honest answer is `None`, which `enforce::check` turns into a refusal — and the boot proves
+/// both halves by asking a package's own capability list separately, in
+/// `sandbox_test::boot_test`.
+pub fn app_caps() -> Option<::alloc::string::String> {
+    None
+}
+
 /// Installs the package the kernel carries: one file, one generation
 /// (`specs/pkg-ofs.md` §8.3).
 ///
@@ -912,7 +924,21 @@ pub fn disk_namespace_test() {
     use crate::fs;
 
     let mut handles = [fs::OpenFile::EMPTY; 8];
-    let handle = match fs::open(&mut handles, b"/disk/hello.txt", fs::O_RDONLY, 0) {
+    // The caller is an installed application for this test, and it says so by handing over its
+    // own capability list: enforcement is the same function either way, and what changes is
+    // who knows whose list it is (`specs/sandbox.md` §4).
+    let caps = "cap.fs.read:/hello.txt\n";
+    // Both answers, because a check that only ever says yes is not a check: the same open
+    // without a capability list is refused, and that is the boot's other half of this test.
+    match fs::open_as(&mut handles, b"/disk/hello.txt", fs::O_RDONLY, 0, None) {
+        Ok(_) => console::println("[ofs-kernel] sandbox: a caller with no capability opened /disk/hello.txt"),
+        Err(error) => {
+            console::print("[ofs-kernel] sandbox: a caller with no capability is refused with ");
+            console::print_dec((-error) as u64);
+            console::println("");
+        }
+    }
+    let handle = match fs::open_as(&mut handles, b"/disk/hello.txt", fs::O_RDONLY, 0, Some(caps)) {
         Ok(handle) => handle,
         Err(error) => {
             console::print("[ofs-kernel] ofsfs: /disk/hello.txt does not open: ");
