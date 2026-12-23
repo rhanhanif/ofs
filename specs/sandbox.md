@@ -54,6 +54,19 @@ any path outside its own directories.
 
 ## 4. Enforcement points
 
+This slice has one: `file_open` on a path under `/disk/`, which is the store. The decision is
+`storage::sandbox::allows` and the refusal is `-EACCES` before the filesystem is asked anything.
+The caller's capability list comes from `sched::current_app()`, which `proc_exec` sets from the
+path it executes — a program launched from `/apps/<id>/…` is that application, and one launched
+from anywhere else is not, so it may open nothing in the store.
+
+Enforcing against **resolved** paths (§2) has a consequence the default set did not carry: the
+app view's `root` points into `/system`, so an application that only held
+`cap.fs.read:/apps/<id>/**` could not read the objects it was installed from. The installed
+capability list therefore includes `cap.fs.read:/system/**`, and that is a finding rather than a
+detail: a capability set written against the paths a program *sees* is a different set from one
+written against the paths it *touches*, and the second is the one that enforces.
+
 | Point | Mechanism |
 |---|---|
 | Path resolution | VFS checks the capability set on every lookup with a resolved path |

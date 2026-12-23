@@ -157,6 +157,11 @@ struct Process {
     /// line is meant to sit beside; the counter is the per-block evidence
     /// (`specs/tty.md` T4).
     blocked_reported: bool,
+    /// The application this process belongs to, as an index into the store's table, or 0 for
+    /// a program that is not an installed application (`specs/sandbox.md` §4). It is set by
+    /// `exec` and inherited by `fork`, because a child runs the same program as its parent
+    /// until it execs something else.
+    app: u8,
 }
 
 impl Process {
@@ -177,6 +182,7 @@ impl Process {
         user_rsp: 0,
         handles: [OpenFile::EMPTY; MAX_HANDLES],
         blocked_reported: false,
+        app: 0,
     };
 }
 
@@ -1414,6 +1420,29 @@ pub fn handles() -> &'static mut [OpenFile; MAX_HANDLES] {
     unsafe {
         let group = (*process(crate::cpu::percpu::current())).group as usize;
         &mut (*process(group)).handles
+    }
+}
+
+/// The application the running process belongs to, as the store's table indexes it.
+///
+/// Read by the enforcement point, which asks whose capability list it should consult
+/// (`specs/sandbox.md` §4). Zero means "not an installed application", which is a refusal and
+/// not a permission.
+pub fn current_app() -> u8 {
+    // SAFETY: single-threaded; `CURRENT` names a running context, and its group is in range.
+    unsafe {
+        let group = (*process(crate::cpu::percpu::current())).group as usize;
+        (*process(group)).app
+    }
+}
+
+/// Sets the application the running process belongs to, which `exec` does for a path inside
+/// an app view. A process that execs something outside one becomes an ordinary program again.
+pub fn set_current_app(app: u8) {
+    // SAFETY: as above.
+    unsafe {
+        let group = (*process(crate::cpu::percpu::current())).group as usize;
+        (*process(group)).app = app;
     }
 }
 

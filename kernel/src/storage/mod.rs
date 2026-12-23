@@ -591,7 +591,50 @@ pub fn snap_namespace_test() {
 /// both halves by asking a package's own capability list separately, in
 /// `sandbox_test::boot_test`.
 pub fn app_caps() -> Option<::alloc::string::String> {
-    None
+    let app = crate::sched::current_app();
+    if app == 0 {
+        return None;
+    }
+    // The caps file is read through the same read path every other file is, and a failure to
+    // read it is `None` and not a crash: an application whose capability list cannot be read is
+    // an application with no capabilities.
+    // SAFETY: `self_test` wrote this on the boot CPU and finished; nothing writes it after.
+    let mounted = unsafe { MOUNTED };
+    let Some((partition, superblock)) = mounted else {
+        return None;
+    };
+    // SAFETY: bring-up is over and the device is used under the kernel lock by one CPU.
+    let Some(device) = (unsafe { virtio_blk::device() }) else {
+        return None;
+    };
+    let mut held = PartitionDevice::new(device, partition);
+    let mut reader = ofsfs::read::Reader::new(&mut held, superblock);
+    let path = "/apps/com.example.hello/caps";
+    let inode = reader.resolve(path).ok()?;
+    let contents = reader.read(path, &inode).ok()?;
+    core::str::from_utf8(&contents.bytes).ok().map(|text| text.into())
+}
+
+/// The index of the application a path inside `/apps/<id>/…` names, or 0 for a path that is
+/// not inside an app view.
+///
+/// The id is compared against the applications this boot has installed, which is one in this
+/// slice, so the table is a constant and the answer is a comparison rather than a lookup.
+pub fn app_index(path: &[u8]) -> u8 {
+    const INSTALLED: [&str; 1] = ["com.example.hello"];
+    let Some(rest) = path.strip_prefix(b"/apps/") else {
+        return 0;
+    };
+    for (index, id) in INSTALLED.iter().enumerate() {
+        let id = id.as_bytes();
+        if rest.len() > id.len() && rest.starts_with(id) {
+            let tail = &rest[id.len()..];
+            if tail[0] == b'/' {
+                return (index + 1) as u8;
+            }
+        }
+    }
+    0
 }
 
 /// Installs the package the kernel carries: one file, one generation
@@ -823,6 +866,36 @@ pub fn install_self_test() {
                     MOUNTED = Some((partition, done));
                 }
             }
+            // The whole chain, with nobody handing a capability list over: the process is
+            // marked as the application, `app_caps` reads that application's `caps` from the
+            // disk, and the open that was refused before the mark succeeds. Then the mark is
+            // cleared and it is refused again -- the property that makes the check worth having.
+            crate::sched::set_current_app(1);
+            let mut handles = [crate::fs::OpenFile::EMPTY; 8];
+            match crate::fs::open(&mut handles, b"/disk/system/obj-efb4b67d6da198caee12da63663df078", crate::fs::O_RDONLY, 0) {
+                Ok(handle) => {
+                    console::println("[ofs-kernel] sandbox: an application opens its own object with its own caps");
+                    let _ = crate::fs::close(&mut handles, handle);
+                }
+                Err(error) => {
+                    console::print("[ofs-kernel] sandbox: an application was refused its own file with ");
+                    console::print_dec((-error) as u64);
+                    console::println("");
+                }
+            }
+            crate::sched::set_current_app(0);
+            match crate::fs::open(&mut handles, b"/disk/system/obj-efb4b67d6da198caee12da63663df078", crate::fs::O_RDONLY, 0) {
+                Ok(handle) => {
+                    console::println("[ofs-kernel] sandbox: an ordinary program opened an object");
+                    let _ = crate::fs::close(&mut handles, handle);
+                }
+                Err(error) => {
+                    console::print("[ofs-kernel] sandbox: the same file is refused once the app mark is cleared, with ");
+                    console::print_dec((-error) as u64);
+                    console::println("");
+                }
+            }
+            // The `Ok(after)` arm ends here; the probes above are its last statements.
         }
         Err(()) => console::println("[ofs-kernel] pkg: the install did not commit"),
     }
@@ -875,7 +948,7 @@ fn app_view(device: &mut PartitionDevice<'_>, mut superblock: ofsfs::Superblock,
 
     let caps = ::alloc::format!(
         "cap.fs.read:/apps/{0}/**\ncap.fs.read:/state/{0}/**\ncap.fs.write:/state/{0}/**\n\
-         cap.ipc.session\ncap.display.window\n",
+         cap.fs.read:/system/**\ncap.ipc.session\ncap.display.window\n",
         id
     );
     let root = ::alloc::format!("{}/obj-efb4b67d6da198caee12da63663df078\n", store);
@@ -938,8 +1011,7 @@ pub fn disk_namespace_test() {
             console::println("");
         }
     }
-    let handle = match fs::open_as(&mut handles, b"/disk/hello.txt", fs::O_RDONLY, 0, Some(caps)) {
-        Ok(handle) => handle,
+    let handle = match fs::open_as(&mut handles, b"/disk/hello.txt", fs::O_RDONLY, 0, Some(caps)) {        Ok(handle) => handle,
         Err(error) => {
             console::print("[ofs-kernel] ofsfs: /disk/hello.txt does not open: ");
             console::print_dec((-error) as u64);

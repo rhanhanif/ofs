@@ -574,6 +574,11 @@ fn proc_exec(path: u64, argv: u64, envp: u64) -> u64 {
         Err(error) => return error as u64,
     };
 
+    // A path inside an app view makes the caller that application, and a path anywhere else
+    // makes it an ordinary program again (`specs/sandbox.md` §4). The index is looked up once,
+    // here, so the enforcement point never has to parse a path to find out who is asking.
+    crate::sched::set_current_app(crate::storage::app_index(&name[..length]));
+
     // The arguments are read out of the caller's memory here, while it is still the
     // caller's: after the switch there is no such memory to read (`E6`).
     let mut argument_bytes = [[0u8; MAX_EXEC_STRING]; MAX_EXEC_STRINGS];

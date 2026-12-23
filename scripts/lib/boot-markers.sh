@@ -1321,8 +1321,15 @@ check_kernel() {
     check_marker "$log" "[ofs-kernel] pkg: its bytes hash to 1d02b569d4f4dc77" || fail=1
     # docs/05-PACKAGES.md §2 and specs/sandbox.md §3: the app view exists, and its capability
     # list is readable -- a list nobody can find is a list that will not be enforced.
-    check_marker "$log" "[ofs-kernel] pkg: the app view for com.example.hello is in inode 11, 155 bytes of capabilities" || fail=1
-    check_marker "$log" "[ofs-kernel] pkg: /apps/com.example.hello/caps reads 155 bytes" || fail=1
+    check_marker "$log" "[ofs-kernel] pkg: the app view for com.example.hello is in inode 11, 178 bytes of capabilities" || fail=1
+    check_marker "$log" "[ofs-kernel] pkg: /apps/com.example.hello/caps reads 178 bytes" || fail=1
+    # The whole chain, with nobody handing a capability list over: the process is marked as the
+    # application, `app_caps` reads that application's caps from the disk, and the object opens.
+    # Then the mark is cleared and the same open is refused -- the property that makes the check
+    # worth having. `specs/sandbox.md` §2 matches *resolved* paths, which is why the default set
+    # needs `cap.fs.read:/system/**` to let an application read its own objects.
+    check_marker "$log" "[ofs-kernel] sandbox: an application opens its own object with its own caps" || fail=1
+    check_marker "$log" "[ofs-kernel] sandbox: the same file is refused once the app mark is cleared, with 13" || fail=1
     # specs/sandbox.md §2: the matcher that will enforce those capabilities, asked the two
     # questions a text prefix match gets wrong.
     check_marker "$log" "[ofs-kernel] sandbox: 6 capability questions answered as specified" || fail=1
