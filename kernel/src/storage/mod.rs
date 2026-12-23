@@ -956,7 +956,7 @@ fn app_view(device: &mut PartitionDevice<'_>, mut superblock: ofsfs::Superblock,
         (b"caps", caps.as_bytes()),
         (b"root", root.as_bytes()),
     ];
-    match ofsfs::commit::create_in(device, &superblock, &mut space, app, &files) {
+    let committed = match ofsfs::commit::create_in(device, &superblock, &mut space, app, &files) {
         Ok(done) => {
             console::print("[ofs-kernel] pkg: the app view for ");
             console::print(id);
@@ -985,7 +985,48 @@ fn app_view(device: &mut PartitionDevice<'_>, mut superblock: ofsfs::Superblock,
             console::println("[ofs-kernel] pkg: the app view did not commit");
             None
         }
-    }
+    };
+    let Some(mut superblock) = committed else {
+        return None;
+    };
+
+    // `/state/<id>` is the application's writable half (`docs/05-PACKAGES.md` §2), and the caps
+    // file already promises it: a capability that names a directory nobody made is a promise the
+    // filesystem cannot keep.
+    let state = match ofsfs::read::Reader::new(device, superblock).resolve("/state") {
+        Ok(inode) => inode.number,
+        Err(_) => match ofsfs::commit::create_dir(device, &superblock, &mut space, 1, b"state") {
+            Ok((after, inode)) => {
+                superblock = after;
+                inode
+            }
+            Err(()) => {
+                console::println("[ofs-kernel] pkg: /state did not commit");
+                return Some(superblock);
+            }
+        },
+    };
+    let state_path = ::alloc::format!("/state/{}", id);
+    let state_inode = match ofsfs::read::Reader::new(device, superblock).resolve(&state_path) {
+        Ok(inode) => inode.number,
+        Err(_) => match ofsfs::commit::create_dir(device, &superblock, &mut space, state, id.as_bytes())
+        {
+            Ok((after, inode)) => {
+                superblock = after;
+                inode
+            }
+            Err(()) => {
+                console::println("[ofs-kernel] pkg: the state directory did not commit");
+                return Some(superblock);
+            }
+        },
+    };
+    console::print("[ofs-kernel] pkg: the state directory for ");
+    console::print(id);
+    console::print(" is inode ");
+    console::print_dec(state_inode);
+    console::println("");
+    Some(superblock)
 }
 
 /// The disk filesystem through the namespace a program uses (`specs/ramfs.md` F23).

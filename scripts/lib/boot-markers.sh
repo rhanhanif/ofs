@@ -1323,6 +1323,7 @@ check_kernel() {
     # list is readable -- a list nobody can find is a list that will not be enforced.
     check_marker "$log" "[ofs-kernel] pkg: the app view for com.example.hello is in inode 11, 178 bytes of capabilities" || fail=1
     check_marker "$log" "[ofs-kernel] pkg: /apps/com.example.hello/caps reads 178 bytes" || fail=1
+    check_marker "$log" "[ofs-kernel] pkg: the state directory for com.example.hello is inode 15" || fail=1
     # The whole chain, with nobody handing a capability list over: the process is marked as the
     # application, `app_caps` reads that application's caps from the disk, and the object opens.
     # Then the mark is cleared and the same open is refused -- the property that makes the check
