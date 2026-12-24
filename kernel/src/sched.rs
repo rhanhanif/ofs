@@ -162,6 +162,10 @@ struct Process {
     /// `exec` and inherited by `fork`, because a child runs the same program as its parent
     /// until it execs something else.
     app: u8,
+    /// Where this process's heap ends: the program break of `brk`, page-aligned
+    /// (`specs/linux-abi.md` §3). It starts at the data segment's end and grows towards the
+    /// stack, which is the only direction a heap has.
+    brk: u64,
     /// Which ABI this process speaks: 0 for this kernel's own numbers, 1 for Linux's
     /// (`specs/linux-abi.md` §2 rule 1 — one personality, for the process's lifetime, and only
     /// `execve` may change it).
@@ -187,6 +191,7 @@ impl Process {
         handles: [OpenFile::EMPTY; MAX_HANDLES],
         blocked_reported: false,
         app: 0,
+        brk: 0,
         personality: 0,
     };
 }
@@ -1429,6 +1434,40 @@ pub fn handles() -> &'static mut [OpenFile; MAX_HANDLES] {
 }
 
 /// Which ABI the running process speaks (`specs/linux-abi.md` §2 rule 1).
+/// Where the running process's heap ends, or the data segment's end when it has never grown.
+pub fn current_brk() -> u64 {
+    // SAFETY: single-threaded; `CURRENT` names a running context, and its group is in range.
+    unsafe {
+        let group = (*process(crate::cpu::percpu::current())).group as usize;
+        let brk = (*process(group)).brk;
+        if brk != 0 {
+            return brk;
+        }
+        // Where a loader would put it: the end of the last region the image occupies. Starting
+        // at a constant would put the break inside the image's own data segment, and a `brk`
+        // that grows from there maps over the program's globals.
+        let space = (*process(group)).space.as_ref();
+        match space {
+            Some(space) => space
+                .regions()
+                .iter()
+                .map(|region| region.end())
+                .max()
+                .unwrap_or(crate::user::DATA_BASE),
+            None => crate::user::DATA_BASE,
+        }
+    }
+}
+
+/// Sets the running process's program break.
+pub fn set_current_brk(brk: u64) {
+    // SAFETY: as above.
+    unsafe {
+        let group = (*process(crate::cpu::percpu::current())).group as usize;
+        (*process(group)).brk = brk;
+    }
+}
+
 pub fn current_personality() -> u8 {
     // SAFETY: single-threaded; `CURRENT` names a running context, and its group is in range.
     unsafe {

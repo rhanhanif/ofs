@@ -59,6 +59,9 @@ const SYS_TTY_WRITE: u64 = 0x0611;
 const SYS_LOG_WRITE: u64 = 0x0900;
 /// `sys_uname(buf)`: the `utsname` a Linux program asks for (`specs/linux-abi.md` §2 rule 4).
 const SYS_SYS_UNAME: u64 = 0x0901;
+/// `sys_brk(request)`: the program break, which is where the heap ends
+/// (`specs/linux-abi.md` §3, the startup group).
+const SYS_SYS_BRK: u64 = 0x0902;
 
 // --- Error codes (specs/syscall-ofs.md §6) ---------------------------------
 //
@@ -410,6 +413,45 @@ fn uname_into(destination: &mut [u8]) {
         destination[at..at + FIELD].fill(0);
         let length = text.len().min(FIELD - 1);
         destination[at..at + length].copy_from_slice(&text[..length]);
+    }
+}
+
+/// `sys_brk(request)`: move the program break, and answer with where it now is.
+///
+/// A `request` of zero asks without moving anything, which is how a program finds out where the
+/// heap starts. The break is kept per process, rounded up to a page because the page is the unit
+/// the space hands out, and it never goes below the start: a `brk` that shrank into the data
+/// segment would be a `brk` that unmapped the program's own globals.
+///
+/// Failure answers with the *old* break and changes nothing — Linux's rule, and the rule that
+/// makes a program's retry meaningful (`specs/linux-abi.md` §3).
+fn sys_brk(request: u64) -> u64 {
+    let current = sched::current_brk();
+    if request == 0 {
+        return current;
+    }
+    let page = 4096u64;
+    let wanted = (request + page - 1) & !(page - 1);
+    if wanted < current {
+        // Shrinking is a `munmap` of the tail; growing is a `mem_map` of the gap. Both are the
+        // space's business, and both can fail without changing the break.
+        if sched::mem_unmap(wanted, current - wanted).is_err() {
+            return current;
+        }
+        sched::set_current_brk(wanted);
+        return wanted;
+    }
+    if wanted > current {
+        let length = wanted - current;
+        match sched::mem_map(current, length, true, false, true) {
+            Ok(_) => {
+                sched::set_current_brk(wanted);
+                wanted
+            }
+            Err(_) => current,
+        }
+    } else {
+        current
     }
 }
 
@@ -780,13 +822,30 @@ pub fn linux_boot_test() -> bool {
     console::println("\"");
     let refused_pointer = sys_uname(0x4000_1000);
 
+    // `brk`, the answers a kernel context can honestly prove: where the heap would start, that
+    // asking twice says the same thing, and that a request it cannot serve leaves the break
+    // where it was. The growth itself needs an address space, and the boot's own context has
+    // none -- `last message: 0 regions` -- so growing is proved by the user-mode test instead of
+    // pretended here.
+    let start = sys_brk(0);
+    let same = sys_brk(0);
+    let below = sys_brk(start.saturating_sub(4096));
+    console::print("[ofs-kernel] linux: brk says ");
+    console::print_hex(start);
+    console::print(" twice (");
+    console::print_hex(same);
+    console::print(") and a request below it answers ");
+    console::print_hex(below);
+    console::println("");
+    let untouched = start == same && below == start;
+
     // Not `linux != 0`: the boot's own context has no pid, so `getpid` answers zero here and a
     // real pid there. What is asserted is the difference the table makes -- undefined as this
     // kernel's number, answered as Linux's -- and the refusal of a number neither has.
     console::print("[ofs-kernel] linux: uname on a kernel pointer is refused with ");
     console::print_dec((refused_pointer as i64).unsigned_abs());
     console::println("");
-    refused == ENOSYS as u64 && plain != linux && refused_pointer == EFAULT as u64
+    refused == ENOSYS as u64 && plain != linux && refused_pointer == EFAULT as u64 && untouched
 }
 
 /// The dispatch proper, called with the kernel lock held.
@@ -877,6 +936,7 @@ fn dispatch_number(args: &SyscallArgs, number: u64) -> u64 {
         SYS_TTY_WRITE => tty_write(args.a1, args.a2),
         SYS_LOG_WRITE => log_write(args.a1 as u32, args.a2, args.a3),
         SYS_SYS_UNAME => sys_uname(args.a1),
+        SYS_SYS_BRK => sys_brk(args.a1),
         _ => ENOSYS as u64,
     }
 }

@@ -1334,13 +1334,17 @@ check_kernel() {
     # specs/linux-abi.md §3: two number tables, one set of calls. A Linux-numbered `getpid` is
     # undefined in this kernel's table and answered in Linux's, and a number neither has is
     # refused with `ENOSYS` and said once per process.
-    check_marker "$log" "[ofs-kernel] linux: 17 calls are translated, and the rest answer ENOSYS" || fail=1
+    check_marker "$log" "[ofs-kernel] linux: 18 calls are translated, and the rest answer ENOSYS" || fail=1
     # specs/linux-abi.md §2 rule 4: sysname is Linux so software that parses it works, and the
     # release says OFS so a diagnostic does not pretend to be a distribution kernel.
     check_marker "$log" "[ofs-kernel] linux: uname says sysname \"Linux\", nodename \"ofs\", release \"1.0.0-ofs\", version \"#1 OFS operating system from scratch\"" || fail=1
     # … and the negative half: a buffer in kernel memory is refused, which is what a syscall
     # that writes to a user pointer owes every caller.
     check_marker "$log" "[ofs-kernel] linux: uname on a kernel pointer is refused with 7" || fail=1
+    # specs/linux-abi.md §3, the startup group: `brk` answers where the heap is, answers the same
+    # when asked again, and leaves the break alone when it cannot serve the request. Growth needs
+    # an address space, and the boot's own context has none -- that is measured, not assumed.
+    check_marker "$log" "[ofs-kernel] linux: brk says 0x0000000000600000 twice (0x0000000000600000) and a request below it answers 0x0000000000600000" || fail=1
     check_marker "$log" "[ofs-kernel] linux: number 39 is 18446744073709551600 in this kernel's table and 0 when it is Linux's getpid" || fail=1
     check_marker "$log" "[ofs-kernel] linux: pid 0 asked for an unimplemented call (334), which this kernel does not implement" || fail=1
     check_marker "$log" "[ofs-kernel] linux: number 334 is refused with 16" || fail=1
