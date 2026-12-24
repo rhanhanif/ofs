@@ -162,6 +162,10 @@ struct Process {
     /// `exec` and inherited by `fork`, because a child runs the same program as its parent
     /// until it execs something else.
     app: u8,
+    /// Which ABI this process speaks: 0 for this kernel's own numbers, 1 for Linux's
+    /// (`specs/linux-abi.md` §2 rule 1 — one personality, for the process's lifetime, and only
+    /// `execve` may change it).
+    personality: u8,
 }
 
 impl Process {
@@ -183,6 +187,7 @@ impl Process {
         handles: [OpenFile::EMPTY; MAX_HANDLES],
         blocked_reported: false,
         app: 0,
+        personality: 0,
     };
 }
 
@@ -1423,11 +1428,36 @@ pub fn handles() -> &'static mut [OpenFile; MAX_HANDLES] {
     }
 }
 
+/// Which ABI the running process speaks (`specs/linux-abi.md` §2 rule 1).
+pub fn current_personality() -> u8 {
+    // SAFETY: single-threaded; `CURRENT` names a running context, and its group is in range.
+    unsafe {
+        let group = (*process(crate::cpu::percpu::current())).group as usize;
+        (*process(group)).personality
+    }
+}
+
+/// Sets the ABI the running process speaks, which only `execve` may do.
+pub fn set_current_personality(personality: u8) {
+    // SAFETY: as above.
+    unsafe {
+        let group = (*process(crate::cpu::percpu::current())).group as usize;
+        (*process(group)).personality = personality;
+    }
+}
+
 /// The application the running process belongs to, as the store's table indexes it.
 ///
 /// Read by the enforcement point, which asks whose capability list it should consult
 /// (`specs/sandbox.md` §4). Zero means "not an installed application", which is a refusal and
 /// not a permission.
+/// The slot of the group the running context belongs to, which is the unit a per-process fact
+/// is indexed by.
+pub fn current_slot() -> usize {
+    // SAFETY: single-threaded; `CURRENT` names a running context, and its group is in range.
+    unsafe { (*process(crate::cpu::percpu::current())).group as usize }
+}
+
 pub fn current_app() -> u8 {
     // SAFETY: single-threaded; `CURRENT` names a running context, and its group is in range.
     unsafe {

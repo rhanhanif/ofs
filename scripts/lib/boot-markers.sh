@@ -1331,6 +1331,13 @@ check_kernel() {
     # needs `cap.fs.read:/system/**` to let an application read its own objects.
     check_marker "$log" "[ofs-kernel] sandbox: an application opens its own object with its own caps" || fail=1
     check_marker "$log" "[ofs-kernel] sandbox: the same file is refused once the app mark is cleared, with 13" || fail=1
+    # specs/linux-abi.md §3: two number tables, one set of calls. A Linux-numbered `getpid` is
+    # undefined in this kernel's table and answered in Linux's, and a number neither has is
+    # refused with `ENOSYS` and said once per process.
+    check_marker "$log" "[ofs-kernel] linux: 16 calls are translated, and the rest answer ENOSYS" || fail=1
+    check_marker "$log" "[ofs-kernel] linux: number 39 is 18446744073709551600 in this kernel's table and 0 when it is Linux's getpid" || fail=1
+    check_marker "$log" "[ofs-kernel] linux: pid 0 asked for an unimplemented call (334), which this kernel does not implement" || fail=1
+    check_marker "$log" "[ofs-kernel] linux: number 334 is refused with 16" || fail=1
     # specs/sandbox.md §2: the matcher that will enforce those capabilities, asked the two
     # questions a text prefix match gets wrong.
     check_marker "$log" "[ofs-kernel] sandbox: 6 capability questions answered as specified" || fail=1

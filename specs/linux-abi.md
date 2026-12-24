@@ -47,6 +47,28 @@ Baseline target: **Linux 6.x on x86_64**, glibc 2.28 and newer.
 Anything not listed MUST return `ENOSYS`, and the call MUST be logged once per
 process to help identify missing coverage in real applications.
 
+### 3.1 What this slice implements, and how the two tables fit together
+
+The table is in `kernel/src/linux.rs` and holds sixteen rows — the file and process groups
+this kernel already had, plus `gettimeofday`/`clock_gettime`, which share one call. A `LINUX`
+process's number is translated and then dispatched through the same arms every other call
+uses, so there is one implementation of each call and two tables of numbers (§4's "fd is a
+handle" is the same idea: the concept is translated, the implementation is not duplicated).
+
+The personality is decided by `exec` from the image path: anything under `/system/lib/linux/`
+speaks Linux's numbers, everything else speaks this kernel's (`§2` rule 1, `§5`).
+
+A number the table does not have is `-ENOSYS` and one line per process, which is the rule
+above and also the reason the log says *which* call: a program that polls a call it cannot
+have would bury the transcript, so the first one is the information.
+
+Break, recorded: removing the translation branch makes Linux's `getpid` (39) answer
+`-ENOSYS` exactly as an undefined number does in this kernel's own table, and the boot's probe
+prints the same value twice —
+`number 39 is 18446744073709551600 in this kernel's table and 18446744073709551600 when it is
+Linux's getpid`. That pair of numbers is the whole value of the branch: with it, the second is
+a pid; without it, a Linux program cannot call `getpid` at all.
+
 ## 4. Translation policy
 
 | Linux concept | Native operation |

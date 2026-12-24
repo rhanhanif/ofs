@@ -41,6 +41,7 @@ mod drivers;
 mod font;
 mod fs;
 mod kbd;
+mod linux;
 mod mem;
 mod panic;
 mod pipe;
@@ -743,6 +744,8 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     storage::disk_namespace_test();
     storage::snap_namespace_test();
     storage::pkg::boot_test();
+    linux::boot_test();
+    crate::syscall::linux_boot_test();
     storage::sandbox_test::boot_test();
     storage::install_self_test();
     // The same package again, in the same boot: every object is already there, so the second

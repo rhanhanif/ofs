@@ -14,6 +14,7 @@ use core::arch::{asm, global_asm};
 use crate::console;
 use crate::fs;
 use crate::sched;
+use crate::linux;
 use crate::user;
 
 // --- MSRs ------------------------------------------------------------------
@@ -68,6 +69,15 @@ const ENOMEM: i64 = -5;
 const EFAULT: i64 = -7;
 const EINVAL: i64 = -11;
 const ENOSYS: i64 = -16;
+
+/// The personality a process speaks (`specs/linux-abi.md` §2 rule 1): this kernel's own ABI, or
+/// Linux's. The numbers of the two are different tables; the calls behind them are one set.
+const PERSONALITY_LINUX: u8 = 1;
+
+/// Which process slots have already been told that a Linux call is missing, so the line is one
+/// per process and not one per call.
+static mut MISSING_LINUX_REPORTED: [bool; crate::sched::MAX_PROCESSES] =
+    [false; crate::sched::MAX_PROCESSES];
 const ECHILD: i64 = -18;
 
 // --- `mem_map` flags and protections (specs/syscall-ofs.md §7.7) -------------
@@ -553,6 +563,12 @@ fn user_string_array(
 /// Returns only on failure. On success the caller's image has been replaced and
 /// this call never comes back, which is why every check that can fail happens
 /// before anything is allocated (`specs/exec.md` E1, E12).
+/// Whether a path names an image the Linux personality owns: anything under the compatibility
+/// prefix `specs/linux-abi.md` §5 uses.
+fn linux_image(path: &[u8]) -> bool {
+    path.starts_with(b"/system/lib/linux/") || path.starts_with(b"/disk/system/lib/linux/")
+}
+
 fn proc_exec(path: u64, argv: u64, envp: u64) -> u64 {
     // Before the first check: what the log reports as an attempt is every call, so a
     // refused one is visible rather than inferred from the absence of a success.
@@ -578,6 +594,10 @@ fn proc_exec(path: u64, argv: u64, envp: u64) -> u64 {
     // makes it an ordinary program again (`specs/sandbox.md` §4). The index is looked up once,
     // here, so the enforcement point never has to parse a path to find out who is asking.
     crate::sched::set_current_app(crate::storage::app_index(&name[..length]));
+    // The personality is decided by where the image lives, once, here: an image under the Linux
+    // compatibility prefix speaks Linux's numbers, everything else speaks this kernel's
+    // (`specs/linux-abi.md` §2 rule 1, §5).
+    crate::sched::set_current_personality(if linux_image(&name[..length]) { 1 } else { 0 });
 
     // The arguments are read out of the caller's memory here, while it is still the
     // caller's: after the switch there is no such memory to read (`E6`).
@@ -652,12 +672,105 @@ pub extern "C" fn ofs_syscall_dispatch(args: *const SyscallArgs) -> u64 {
     result
 }
 
+/// What the boot asks the two tables, through the same dispatch a program reaches.
+///
+/// A program's road is `dispatch_locked` → `dispatch_number`; this walks it with a frame of its
+/// own so the two answers that matter are observed and not argued: a Linux-numbered `getpid`
+/// answered, and a call this kernel does not have refused with `ENOSYS` and said once.
+pub fn linux_boot_test() -> bool {
+    use crate::console;
+
+    let args = SyscallArgs {
+        number: 39,
+        a1: 0,
+        a2: 0,
+        a3: 0,
+        a4: 0,
+        a5: 0,
+        a6: 0,
+        user_rip: user::CODE_BASE,
+        user_rflags: 0x202,
+        rbx: 0,
+        rbp: 0,
+        r12: 0,
+        r13: 0,
+        r14: 0,
+        r15: 0,
+        user_rsp: 0,
+    };
+
+    // As this kernel's ABI, 39 is a number nothing defines; as Linux's it is `getpid`.
+    let plain = dispatch_number(&args, args.number);
+    crate::sched::set_current_personality(PERSONALITY_LINUX);
+    let linux = dispatch_locked(&args);
+    console::print("[ofs-kernel] linux: number 39 is ");
+    console::print_dec(plain);
+    console::print(" in this kernel's table and ");
+    console::print_dec(linux);
+    console::println(" when it is Linux's getpid");
+
+    // And a call the table does not have: refused through the same branch, once.
+    let missing = SyscallArgs { number: 334, ..args };
+    let refused = dispatch_locked(&missing);
+    crate::sched::set_current_personality(0);
+    console::print("[ofs-kernel] linux: number 334 is refused with ");
+    console::print_dec((refused as i64).unsigned_abs());
+    console::println("");
+
+    // Not `linux != 0`: the boot's own context has no pid, so `getpid` answers zero here and a
+    // real pid there. What is asserted is the difference the table makes -- undefined as this
+    // kernel's number, answered as Linux's -- and the refusal of a number neither has.
+    refused == ENOSYS as u64 && plain != linux
+}
+
 /// The dispatch proper, called with the kernel lock held.
 fn dispatch_locked(args: *const SyscallArgs) -> u64 {
     // SAFETY: the caller built this frame on the kernel stack and passed its
     // address; nothing else has a reference to it.
     let args = unsafe { &*args };
+    // A `LINUX` process writes Linux's numbers, and the translation is a table because those
+    // numbers are not ordered by anything (`specs/linux-abi.md` §3). A number the table does
+    // not have is `ENOSYS` and a line, once per process, so the coverage list grows from what
+    // real programs ask for instead of from what a reader imagined.
+    if sched::current_personality() == PERSONALITY_LINUX {
+        let Some(translated) = linux::translate(args.number) else {
+            note_missing_linux_call(args.number);
+            return ENOSYS as u64;
+        };
+        return dispatch_number(args, translated);
+    }
+    dispatch_number(args, args.number)
+}
 
+/// Says once, per process, which Linux call was missing.
+///
+/// Once and not per call: a program that polls a call it cannot have would bury every other
+/// line in the log, and the first one is the information (`specs/linux-abi.md` §3).
+fn note_missing_linux_call(number: u64) {
+    // SAFETY: single-threaded under the kernel lock; `CURRENT` names a running context.
+    let slot = crate::sched::current_slot();
+    // SAFETY: single-threaded under the kernel lock; `CURRENT` names a running context, and the
+    // table is indexed by its slot, which is in range by construction.
+    let reported = unsafe { &mut MISSING_LINUX_REPORTED[slot] };
+    if *reported {
+        return;
+    }
+    *reported = true;
+    console::print("[ofs-kernel] linux: pid ");
+    console::print_dec(crate::sched::current_pid());
+    console::print(" asked for ");
+    console::print(linux::name(number));
+    console::print(" (");
+    console::print_dec(number);
+    console::println("), which this kernel does not implement");
+}
+
+/// The dispatch, with the number as the caller wrote it.
+///
+/// A `LINUX` personality process writes Linux's numbers, so the number is translated first and
+/// then dispatched through the same arms: one implementation of every call, two tables of
+/// numbers (`specs/linux-abi.md` §3, §4).
+fn dispatch_number(args: &SyscallArgs, number: u64) -> u64 {
     // `sysretq` puts %rcx back into RIP and does not check it. If the value is
     // outside the user window the CPU faults at CPL0, with the program's address in
     // %rcx — a user mistake turned into a kernel panic. The value is the address of
@@ -670,7 +783,7 @@ fn dispatch_locked(args: *const SyscallArgs) -> u64 {
         sched::exit_current(0x100, true);
     }
 
-    match args.number {
+    match number {
         SYS_PROC_EXIT => sched::exit_current(args.a1, false),
         SYS_PROC_FORK => sched::fork_current(args),
         SYS_PROC_EXEC => proc_exec(args.a1, args.a2, args.a3),
