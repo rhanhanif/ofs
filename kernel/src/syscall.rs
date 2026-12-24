@@ -68,6 +68,13 @@ const SYS_SYS_ARCH_PRCTL: u64 = 0x0903;
 const SYS_SYS_SET_TID_ADDRESS: u64 = 0x0904;
 /// `sys_set_robust_list(ptr, len)`: the head of the robust futex list.
 const SYS_SYS_SET_ROBUST_LIST: u64 = 0x0905;
+/// The file group (`specs/linux-abi.md` §3, §4): `openat`, `fstat` in Linux's 144-byte layout,
+/// `getdents64`, and the two positioned reads and writes.
+const SYS_SYS_OPENAT: u64 = 0x0910;
+const SYS_SYS_FSTAT: u64 = 0x0911;
+const SYS_SYS_GETDENTS64: u64 = 0x0912;
+const SYS_SYS_PREAD64: u64 = 0x0913;
+const SYS_SYS_PWRITE64: u64 = 0x0914;
 
 // --- Error codes (specs/syscall-ofs.md §6) ---------------------------------
 //
@@ -459,6 +466,126 @@ fn sys_brk(request: u64) -> u64 {
     } else {
         current
     }
+}
+
+/// `AT_FDCWD`: the one directory these calls accept, because the namespace has one root.
+const AT_FDCWD: u64 = (-100i64) as u64;
+
+/// `openat(dirfd, path, flags, mode)`.
+///
+/// A translation and not a second implementation: the handle is this kernel's, and what changes is
+/// the spelling of the flags. A real directory handle is refused rather than guessed at, because a
+/// relative path resolved against the wrong directory is a file nobody named.
+fn sys_openat(dirfd: u64, path: u64, flags: u64, mode: u64) -> u64 {
+    if dirfd != AT_FDCWD {
+        return EINVAL as u64;
+    }
+    let Some(flags) = linux::linux_flags(flags) else {
+        return EINVAL as u64;
+    };
+    let mut name = [0u8; 96];
+    let length = match user_cstring(path, &mut name) {
+        Ok(length) => length,
+        Err(error) => return error as u64,
+    };
+    match fs::open(sched::handles(), &name[..length], flags, mode as u32) {
+        Ok(handle) => handle,
+        Err(error) => error as u64,
+    }
+}
+
+/// `fstat(fd, buf)`: Linux's 144-byte `struct stat` (`specs/linux-abi.md` §4).
+fn sys_fstat(handle: u64, buffer: u64) -> u64 {
+    let entry = match fs::stat(sched::handles(), handle) {
+        Ok(entry) => entry,
+        Err(error) => return error as u64,
+    };
+    let mut size_bytes = [0u8; 8];
+    size_bytes.copy_from_slice(&entry[0..8]);
+    let size = u64::from_le_bytes(size_bytes);
+    let mut kind_bytes = [0u8; 4];
+    kind_bytes.copy_from_slice(&entry[8..12]);
+    let kind = u32::from_le_bytes(kind_bytes);
+    let mode = if kind == fs::KIND_DIR { 0o040755 } else { 0o100644 };
+    let Ok(out) = user_bytes_mut(buffer, 144) else {
+        return EFAULT as u64;
+    };
+    out.copy_from_slice(&linux::stat_x86_64(size, mode));
+    0
+}
+/// `getdents64(fd, buf, count)`: the directory as `linux_dirent64` records.
+///
+/// A record is `ino: u64`, `off: u64`, `reclen: u16`, `type: u8`, `name`. The namespace already
+/// answers with 32-byte records of its own, so this reads one of those and lays it out the way a
+/// Linux program expects — and returns 0 at the end, which is how a program stops.
+fn sys_getdents64(handle: u64, buffer: u64, count: u64) -> u64 {
+    if count == 0 || count > MAX_FILE_IO {
+        return EINVAL as u64;
+    }
+    let mut record = [0u8; 32];
+    let Ok(read) = fs::readdir(sched::handles(), handle, &mut record) else {
+        return EINVAL as u64;
+    };
+    if read == 0 {
+        return 0;
+    }
+    let mut ino = [0u8; 8];
+    ino.copy_from_slice(&record[0..8]);
+    let mut kind = [0u8; 4];
+    kind.copy_from_slice(&record[8..12]);
+    let name_bytes = &record[16..32];
+    let name_end = name_bytes.iter().position(|byte| *byte == 0).unwrap_or(16);
+    let name = &name_bytes[..name_end];
+    // 19 bytes of header, the name, and padding to eight: the record a program can walk.
+    let needed = (19 + name.len() + 7) & !7usize;
+    if needed as u64 > count {
+        return EINVAL as u64;
+    }
+    let Ok(out) = user_bytes_mut(buffer, needed as u64) else {
+        return EFAULT as u64;
+    };
+    out.fill(0);
+    out[0..8].copy_from_slice(&ino);
+    out[8..16].copy_from_slice(&0u64.to_le_bytes());
+    out[16..18].copy_from_slice(&(needed as u16).to_le_bytes());
+    out[18] = if u32::from_le_bytes(kind) == fs::KIND_DIR { 4 } else { 8 };
+    out[19..19 + name.len()].copy_from_slice(name);
+    needed as u64
+}
+
+/// `pread64(fd, buf, count, offset)`: a read at a position that does not move the handle.
+///
+/// The offset is put where the read will look and put back afterwards, so a program that mixes
+/// `read` and `pread64` sees one offset and not two.
+fn sys_pread64(handle: u64, buffer: u64, count: u64, offset: u64) -> u64 {
+    if count > MAX_FILE_IO {
+        return EINVAL as u64;
+    }
+    let Ok(saved) = fs::seek(sched::handles(), handle, 0, 1) else {
+        return EINVAL as u64;
+    };
+    if fs::seek(sched::handles(), handle, offset as i64, 0).is_err() {
+        return EINVAL as u64;
+    }
+    let answer = file_read(handle, buffer, count);
+    let _ = fs::seek(sched::handles(), handle, saved as i64, 0);
+    answer
+}
+
+/// `pwrite64(fd, buf, count, offset)`: a write at a position that does not move the handle.
+fn sys_pwrite64(handle: u64, buffer: u64, count: u64, offset: u64) -> u64 {
+    if count > MAX_FILE_IO {
+        return EINVAL as u64;
+    }
+    let Ok(saved) = fs::seek(sched::handles(), handle, 0, 1) else {
+        return EINVAL as u64;
+    };
+    if fs::seek(sched::handles(), handle, offset as i64, 0).is_err() {
+        return EINVAL as u64;
+    }
+    let answer = file_write(handle, buffer, count);
+    let _ = fs::seek(sched::handles(), handle, saved as i64, 0);
+    answer
 }
 
 /// `arch_prctl`: only the two codes a 64-bit program's `_start` uses.
@@ -910,13 +1037,36 @@ pub fn linux_boot_test() -> bool {
     console::println("");
     let startup_ok = robust_ok == 0 && robust_bad == EINVAL as u64 && prctl_bad == EINVAL as u64;
 
+    // The file group, the part a kernel context can prove: Linux's `struct stat` has the offsets
+    // and the two mode bits a program compiles against, and a path handed over in kernel memory is
+    // refused rather than read. The handle path itself belongs to the user-mode test -- the same
+    // lesson `uname` taught, and the reason both probes ask the encoding and the check.
+    let stat = linux::stat_x86_64(1024, 0o100644);
+    let mut size = [0u8; 8];
+    size.copy_from_slice(&stat[48..56]);
+    let mut mode = [0u8; 4];
+    mode.copy_from_slice(&stat[24..28]);
+    console::print("[ofs-kernel] linux: a stat of 1024 bytes is ");
+    console::print_dec(u64::from_le_bytes(size));
+    console::print(" bytes, mode ");
+    console::print_hex(u64::from(u32::from_le_bytes(mode)) as u64);
+    console::print(", and a kernel path is refused with ");
+    let mut name = [0u8; 16];
+    name[..5].copy_from_slice(b"/motd");
+    let refused_path = sys_openat(AT_FDCWD, name.as_ptr() as u64, 0, 0);
+    console::print_dec((refused_path as i64).unsigned_abs());
+    console::println("");
+    let file_ok = u64::from_le_bytes(size) == 1024
+        && u32::from_le_bytes(mode) == 0o100644
+        && refused_path == EFAULT as u64;
+
     // Not `linux != 0`: the boot's own context has no pid, so `getpid` answers zero here and a
     // real pid there. What is asserted is the difference the table makes -- undefined as this
     // kernel's number, answered as Linux's -- and the refusal of a number neither has.
     console::print("[ofs-kernel] linux: uname on a kernel pointer is refused with ");
     console::print_dec((refused_pointer as i64).unsigned_abs());
     console::println("");
-    refused == ENOSYS as u64 && plain != linux && refused_pointer == EFAULT as u64 && untouched && startup_ok
+    refused == ENOSYS as u64 && plain != linux && refused_pointer == EFAULT as u64 && untouched && startup_ok && file_ok
 }
 
 /// The dispatch proper, called with the kernel lock held.
@@ -1011,6 +1161,11 @@ fn dispatch_number(args: &SyscallArgs, number: u64) -> u64 {
         SYS_SYS_ARCH_PRCTL => sys_arch_prctl(args.a1, args.a2),
         SYS_SYS_SET_TID_ADDRESS => sys_set_tid_address(args.a1),
         SYS_SYS_SET_ROBUST_LIST => sys_set_robust_list(args.a1, args.a2),
+        SYS_SYS_OPENAT => sys_openat(args.a1, args.a2, args.a3, args.a4),
+        SYS_SYS_FSTAT => sys_fstat(args.a1, args.a2),
+        SYS_SYS_GETDENTS64 => sys_getdents64(args.a1, args.a2, args.a3),
+        SYS_SYS_PREAD64 => sys_pread64(args.a1, args.a2, args.a3, args.a4),
+        SYS_SYS_PWRITE64 => sys_pwrite64(args.a1, args.a2, args.a3, args.a4),
         _ => ENOSYS as u64,
     }
 }

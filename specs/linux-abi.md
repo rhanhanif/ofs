@@ -96,6 +96,31 @@ What the boot cannot prove is what needs a space: the kernel's own context has *
 (measured, and the helpers that measured it were deleted once the number was recorded), so
 `brk`'s growth and the FS base's effect on a running thread belong to the user-mode tests.
 
+### 3.3 The file group
+
+Five calls, and the layout is the work: `openat`, `fstat`, `getdents64`, `pread64`, `pwrite64`.
+
+- `fstat` answers with Linux's 144-byte `struct stat`, laid out at the offsets a program compiled
+  against: `st_mode` at 24, `st_rdev` at 40, `st_size` at 48, `st_blksize` at 56, `st_blocks` at
+  64. A field in the wrong place is not a wrong value, it is a wrong program, so the boot reads
+  the numbers back through those offsets rather than through the builder's own idea of them.
+- `openat` accepts `AT_FDCWD` and nothing else, because the namespace has one root; a real
+  directory handle is `-EINVAL` rather than guessed at, since a relative path resolved against the
+  wrong directory is a file nobody named. The flags are Linux's already — `O_ACCMODE`, `O_CREAT`,
+  `O_TRUNC` are matched as themselves — and an unknown bit is `-EINVAL`, not a silent drop.
+- `getdents64` lays the namespace's 32-byte record out as `linux_dirent64`: a 19-byte header, the
+  name, padding to eight, type 4 for a directory and 8 for a file, and `0` at the end. Records are
+  whole and never partial, which is what a program's walk depends on.
+- `pread64`/`pwrite64` read and write at an offset without moving the handle: the position is
+  saved, the call is made, the position is put back, so a program mixing `read` and `pread64` sees
+  one offset and not two.
+
+Break, recorded: the first version of the probe asked `openat`/`fstat` with buffers on the kernel
+stack and got `-7` (`EFAULT`) and then `-3` (`EBADF`) — a kernel context has no user window, which
+is the same lesson `uname` taught. The probe now proves what a kernel context can: the layout,
+through Linux's offsets, and the pointer check, from the refusing side.
+
+
 
 ## 4. Translation policy
 
