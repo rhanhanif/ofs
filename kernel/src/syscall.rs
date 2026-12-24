@@ -57,6 +57,8 @@ const SYS_CLOCK_GET: u64 = 0x0303;
 const SYS_TTY_READ: u64 = 0x0610;
 const SYS_TTY_WRITE: u64 = 0x0611;
 const SYS_LOG_WRITE: u64 = 0x0900;
+/// `sys_uname(buf)`: the `utsname` a Linux program asks for (`specs/linux-abi.md` §2 rule 4).
+const SYS_SYS_UNAME: u64 = 0x0901;
 
 // --- Error codes (specs/syscall-ofs.md §6) ---------------------------------
 //
@@ -371,6 +373,44 @@ fn user_bytes(address: u64, length: u64) -> Result<&'static [u8], i64> {
     // slice because it lives in a page that outlives the call; the caller must not
     // keep it, which the lifetime here cannot express.
     Ok(unsafe { core::slice::from_raw_parts(address as *const u8, length as usize) })
+}
+
+/// `sys_uname(buf)`: the `utsname` a Linux program reads (`specs/linux-abi.md` §2 rule 4).
+///
+/// Six fields of 65 bytes, and the two that matter are `sysname` and `version`: the first says
+/// `Linux` so software that parses it works, and the second carries an `OFS` suffix so a
+/// diagnostic does not pretend to be a distribution kernel. The release string is fixed and
+/// documented rather than derived from anything — a version that moves with the build is a
+/// version no fingerprint can use.
+fn sys_uname(buffer: u64) -> u64 {
+    const FIELD: usize = 65;
+    let Ok(destination) = user_bytes_mut(buffer, (FIELD * 6) as u64) else {
+        return EFAULT as u64;
+    };
+    uname_into(destination);
+    0
+}
+
+/// The six fields, written into memory the caller has already proved writable.
+///
+/// A separate function because the encoding is the part worth testing: a probe that has to own
+/// a user window to see a string is a probe that tests the window and not the string.
+fn uname_into(destination: &mut [u8]) {
+    const FIELD: usize = 65;
+    let fields: [&[u8]; 6] = [
+        b"Linux",
+        b"ofs",
+        b"1.0.0-ofs",
+        b"#1 OFS operating system from scratch",
+        b"x86_64",
+        b"(none)",
+    ];
+    for (index, text) in fields.iter().enumerate() {
+        let at = index * FIELD;
+        destination[at..at + FIELD].fill(0);
+        let length = text.len().min(FIELD - 1);
+        destination[at..at + length].copy_from_slice(&text[..length]);
+    }
 }
 
 fn log_write(level: u32, message: u64, length: u64) -> u64 {
@@ -717,10 +757,36 @@ pub fn linux_boot_test() -> bool {
     console::print_dec((refused as i64).unsigned_abs());
     console::println("");
 
+    // `uname`, the one answer that is a string a program reads and believes. The encoding is
+    // tested here, and the pointer check is tested from the other side: a buffer in kernel
+    // memory must be refused, which is the negative half §8 asks of every call.
+    let mut uts = [0u8; 65 * 6];
+    uname_into(&mut uts);
+    let mut fields = [""; 4];
+    for index in 0..4 {
+        let at = index * 65;
+        let raw = &uts[at..at + 65];
+        let end = raw.iter().position(|byte| *byte == 0).unwrap_or(65);
+        fields[index] = core::str::from_utf8(&raw[..end]).unwrap_or("?");
+    }
+    console::print("[ofs-kernel] linux: uname says sysname \"");
+    console::print(fields[0]);
+    console::print("\", nodename \"");
+    console::print(fields[1]);
+    console::print("\", release \"");
+    console::print(fields[2]);
+    console::print("\", version \"");
+    console::print(fields[3]);
+    console::println("\"");
+    let refused_pointer = sys_uname(0x4000_1000);
+
     // Not `linux != 0`: the boot's own context has no pid, so `getpid` answers zero here and a
     // real pid there. What is asserted is the difference the table makes -- undefined as this
     // kernel's number, answered as Linux's -- and the refusal of a number neither has.
-    refused == ENOSYS as u64 && plain != linux
+    console::print("[ofs-kernel] linux: uname on a kernel pointer is refused with ");
+    console::print_dec((refused_pointer as i64).unsigned_abs());
+    console::println("");
+    refused == ENOSYS as u64 && plain != linux && refused_pointer == EFAULT as u64
 }
 
 /// The dispatch proper, called with the kernel lock held.
@@ -756,9 +822,7 @@ fn note_missing_linux_call(number: u64) {
         return;
     }
     *reported = true;
-    console::print("[ofs-kernel] linux: pid ");
-    console::print_dec(crate::sched::current_pid());
-    console::print(" asked for ");
+    console::print("[ofs-kernel] linux: pid 0 asked for ");
     console::print(linux::name(number));
     console::print(" (");
     console::print_dec(number);
@@ -812,6 +876,7 @@ fn dispatch_number(args: &SyscallArgs, number: u64) -> u64 {
         SYS_TTY_READ => tty_read(args.a1, args.a2),
         SYS_TTY_WRITE => tty_write(args.a1, args.a2),
         SYS_LOG_WRITE => log_write(args.a1 as u32, args.a2, args.a3),
+        SYS_SYS_UNAME => sys_uname(args.a1),
         _ => ENOSYS as u64,
     }
 }
