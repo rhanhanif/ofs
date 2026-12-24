@@ -21,7 +21,7 @@ pub struct Row {
 /// reaches for first. The startup group is mostly absent, and its absence is the honest
 /// reason a glibc binary still cannot run: `arch_prctl`, `set_tid_address` and `rseq` are not
 /// in this table.
-pub const TABLE: [Row; 26] = [
+pub const TABLE: [Row; 27] = [
     Row { linux: 0, ofs: 0x0102, name: "read" },
     Row { linux: 1, ofs: 0x0103, name: "write" },
     Row { linux: 3, ofs: 0x0101, name: "close" },
@@ -32,8 +32,9 @@ pub const TABLE: [Row; 26] = [
     Row { linux: 12, ofs: 0x0902, name: "brk" },
     Row { linux: 17, ofs: 0x0913, name: "pread64" },
     Row { linux: 18, ofs: 0x0914, name: "pwrite64" },
-    Row { linux: 37, ofs: 0x0007, name: "getppid" },
+    Row { linux: 37, ofs: 0x0906, name: "getppid" },
     Row { linux: 39, ofs: 0x0005, name: "getpid" },
+    Row { linux: 56, ofs: 0x0907, name: "clone" },
     Row { linux: 57, ofs: 0x0002, name: "fork" },
     Row { linux: 59, ofs: 0x0003, name: "execve" },
     Row { linux: 60, ofs: 0x0001, name: "exit" },
@@ -110,7 +111,9 @@ pub fn boot_test() -> bool {
         (231, Some(0x0001)),
         (39, Some(0x0005)),
         // Not implemented, and the answer has to be `None` and not zero: zero is `read`.
-        (56, None),
+        // `clone3` (435) is deliberately absent: its argument is a structure, and reading one
+        // belongs to the slice that can parse it rather than refuse it.
+        (435, None),
         (334, None),
     ];
 

@@ -1334,7 +1334,12 @@ check_kernel() {
     # specs/linux-abi.md §3: two number tables, one set of calls. A Linux-numbered `getpid` is
     # undefined in this kernel's table and answered in Linux's, and a number neither has is
     # refused with `ENOSYS` and said once per process.
-    check_marker "$log" "[ofs-kernel] linux: 26 calls are translated, and the rest answer ENOSYS" || fail=1
+    check_marker "$log" "[ofs-kernel] linux: a stat of 1024 bytes is 1024 bytes, mode 0x00000000000081a4, and a kernel path is refused with 7" || fail=1
+    # specs/linux-abi.md §8 rule 3: `clone` rejects unknown flag bits rather than approximating
+    # them. CLONE_VM promises a shared address space and a named stack promises a new one, and
+    # neither is a promise this kernel can keep, so both are EINVAL and the boot says so.
+    check_marker "$log" "[ofs-kernel] linux: 27 calls are translated, and the rest answer ENOSYS" || fail=1
+    check_marker "$log" "[ofs-kernel] linux: getppid says 0, clone of CLONE_VM is refused with 11 and a named stack with 11" || fail=1
     # specs/linux-abi.md §2 rule 4: sysname is Linux so software that parses it works, and the
     # release says OFS so a diagnostic does not pretend to be a distribution kernel.
     check_marker "$log" "[ofs-kernel] linux: uname says sysname \"Linux\", nodename \"ofs\", release \"1.0.0-ofs\", version \"#1 OFS operating system from scratch\"" || fail=1
@@ -1353,7 +1358,6 @@ check_kernel() {
     # x86_64 Linux's `struct stat`, and a field in the wrong place is a wrong program -- so the
     # probe reads the numbers back through those offsets and not through the builder's own idea
     # of them.
-    check_marker "$log" "[ofs-kernel] linux: a stat of 1024 bytes is 1024 bytes, mode 0x00000000000081a4, and a kernel path is refused with 7" || fail=1
     check_marker "$log" "[ofs-kernel] linux: number 39 is 18446744073709551600 in this kernel's table and 0 when it is Linux's getpid" || fail=1
     check_marker "$log" "[ofs-kernel] linux: pid 0 asked for an unimplemented call (334), which this kernel does not implement" || fail=1
     check_marker "$log" "[ofs-kernel] linux: number 334 is refused with 16" || fail=1

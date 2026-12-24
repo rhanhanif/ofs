@@ -75,6 +75,10 @@ const SYS_SYS_FSTAT: u64 = 0x0911;
 const SYS_SYS_GETDENTS64: u64 = 0x0912;
 const SYS_SYS_PREAD64: u64 = 0x0913;
 const SYS_SYS_PWRITE64: u64 = 0x0914;
+/// The process group (`specs/linux-abi.md` §3): `getppid`, and `clone` limited to the one shape
+/// this kernel's fork can honour.
+const SYS_SYS_GETPPID: u64 = 0x0906;
+const SYS_SYS_CLONE: u64 = 0x0907;
 
 // --- Error codes (specs/syscall-ofs.md §6) ---------------------------------
 //
@@ -466,6 +470,49 @@ fn sys_brk(request: u64) -> u64 {
     } else {
         current
     }
+}
+
+/// `clone(flags, stack)`: this kernel's `fork`, and only for the flags it can honour.
+///
+/// `specs/linux-abi.md` §8 requires a `clone` to reject unknown flag bits rather than approximate
+/// them, and this slice can honour exactly one shape: `SIGCHLD` (17), or nothing at all, with the
+/// child on the caller's own stack. A separate address space, a thread sharing one, a namespace —
+/// each is a promise this kernel cannot keep yet, so each is `-EINVAL` and said out loud instead of
+/// being trimmed away.
+fn sys_clone(flags: u64, stack: u64) -> u64 {
+    const SIGCHLD: u64 = 17;
+    if flags != 0 && flags != SIGCHLD {
+        return EINVAL as u64;
+    }
+    if stack != 0 {
+        return EINVAL as u64;
+    }
+    let mut args = SyscallArgs {
+        number: SYS_PROC_FORK,
+        a1: 0,
+        a2: 0,
+        a3: 0,
+        a4: 0,
+        a5: 0,
+        a6: 0,
+        user_rip: 0,
+        user_rflags: 0,
+        rbx: 0,
+        rbp: 0,
+        r12: 0,
+        r13: 0,
+        r14: 0,
+        r15: 0,
+        user_rsp: 0,
+    };
+    let _ = &mut args;
+    sched::fork_current(&args)
+}
+
+/// `getppid` through the same dispatch a program reaches, so the probe and a syscall take one
+/// road and not two.
+fn sys_dispatch_getppid() -> u64 {
+    sched::current_parent_pid()
 }
 
 /// `AT_FDCWD`: the one directory these calls accept, because the namespace has one root.
@@ -1060,13 +1107,28 @@ pub fn linux_boot_test() -> bool {
         && u32::from_le_bytes(mode) == 0o100644
         && refused_path == EFAULT as u64;
 
+    // The process group, the half a kernel context can answer: the parent pid, and `clone`'s
+    // rejection of a flag this kernel cannot honour. `specs/linux-abi.md` §8 rule 3 demands the
+    // rejection rather than an approximation, and the probe asks for it on purpose.
+    let parent = sys_dispatch_getppid();
+    let refused_flags = sys_clone(0x0000_0100, 0); // CLONE_VM: a shared address space
+    let refused_stack = sys_clone(17, 0x7000_0000); // a new stack this kernel cannot build
+    console::print("[ofs-kernel] linux: getppid says ");
+    console::print_dec(parent);
+    console::print(", clone of CLONE_VM is refused with ");
+    console::print_dec((refused_flags as i64).unsigned_abs());
+    console::print(" and a named stack with ");
+    console::print_dec((refused_stack as i64).unsigned_abs());
+    console::println("");
+    let process_ok = refused_flags == EINVAL as u64 && refused_stack == EINVAL as u64;
+
     // Not `linux != 0`: the boot's own context has no pid, so `getpid` answers zero here and a
     // real pid there. What is asserted is the difference the table makes -- undefined as this
     // kernel's number, answered as Linux's -- and the refusal of a number neither has.
     console::print("[ofs-kernel] linux: uname on a kernel pointer is refused with ");
     console::print_dec((refused_pointer as i64).unsigned_abs());
     console::println("");
-    refused == ENOSYS as u64 && plain != linux && refused_pointer == EFAULT as u64 && untouched && startup_ok && file_ok
+    refused == ENOSYS as u64 && plain != linux && refused_pointer == EFAULT as u64 && untouched && startup_ok && file_ok && process_ok
 }
 
 /// The dispatch proper, called with the kernel lock held.
@@ -1166,6 +1228,8 @@ fn dispatch_number(args: &SyscallArgs, number: u64) -> u64 {
         SYS_SYS_GETDENTS64 => sys_getdents64(args.a1, args.a2, args.a3),
         SYS_SYS_PREAD64 => sys_pread64(args.a1, args.a2, args.a3, args.a4),
         SYS_SYS_PWRITE64 => sys_pwrite64(args.a1, args.a2, args.a3, args.a4),
+        SYS_SYS_GETPPID => sched::current_parent_pid(),
+        SYS_SYS_CLONE => sys_clone(args.a1, args.a2),
         _ => ENOSYS as u64,
     }
 }

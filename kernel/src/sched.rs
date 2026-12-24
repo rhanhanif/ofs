@@ -2518,6 +2518,18 @@ pub fn fault_current(vector: u64) -> ! {
 /// A thread is not a process: `proc_getpid` in a thread answers with the pid the
 /// leader was given, which is also the number a log line from a thread is prefixed
 /// with (`specs/threads.md` T3).
+/// The pid of the process that forked the running one, or 0 when the kernel created it.
+///
+/// `getppid`'s answer, and the reason it is a process and not a context: a thread's parent is the
+/// parent of the process it belongs to (`specs/linux-abi.md` §3, process group).
+pub fn current_parent_pid() -> u64 {
+    // SAFETY: single-threaded; `CURRENT` names a running context, and its group is in range.
+    unsafe {
+        let group = (*process(crate::cpu::percpu::current())).group as usize;
+        (*process(group)).parent
+    }
+}
+
 /// The tid of the running context, which is the caller's own identifier and not the process's.
 pub fn current_tid() -> u64 {
     // SAFETY: single-threaded, and the running context is in range.

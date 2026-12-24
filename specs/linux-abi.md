@@ -120,6 +120,25 @@ stack and got `-7` (`EFAULT`) and then `-3` (`EBADF`) — a kernel context has n
 is the same lesson `uname` taught. The probe now proves what a kernel context can: the layout,
 through Linux's offsets, and the pointer check, from the refusing side.
 
+### 3.4 The process group, one call at a time
+
+`getppid` and `clone` are in the table; twenty-seven rows. `kill`, `tgkill`, `setpgid` and
+`setsid` are deliberately absent, because each needs something this kernel does not have yet
+(signals, process groups) and an unimplemented call is `ENOSYS` and a line, not a stub that
+answers zero.
+
+- `getppid` answers the parent of the running process, or 0 for one the kernel created.
+- `clone` accepts exactly the shape this kernel's `fork` can honour: `SIGCHLD` (17) or nothing at
+  all, the caller's own stack. Everything else — a shared address space, a separate one, a thread,
+  a namespace — is `-EINVAL` and named, which is §8 rule 3's demand that unknown flag bits be
+  rejected rather than approximated. `clone3` is absent entirely for the same reason: its
+  argument is a structure, and parsing one belongs to the slice that can.
+
+The boot's own table test had to move with it: number 56 was its "not implemented" example, and
+it is `clone` now, so the example became `clone3` (435). A test that asserted a number stays
+missing while the table grows would be a test that forbids the work it is testing.
+
+
 
 
 ## 4. Translation policy
