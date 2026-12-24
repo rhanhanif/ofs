@@ -21,7 +21,7 @@ pub struct Row {
 /// reaches for first. The startup group is mostly absent, and its absence is the honest
 /// reason a glibc binary still cannot run: `arch_prctl`, `set_tid_address` and `rseq` are not
 /// in this table.
-pub const TABLE: [Row; 18] = [
+pub const TABLE: [Row; 21] = [
     Row { linux: 0, ofs: 0x0102, name: "read" },
     Row { linux: 1, ofs: 0x0103, name: "write" },
     Row { linux: 3, ofs: 0x0101, name: "close" },
@@ -37,7 +37,10 @@ pub const TABLE: [Row; 18] = [
     Row { linux: 61, ofs: 0x0004, name: "wait4" },
     Row { linux: 63, ofs: 0x0901, name: "uname" },
     Row { linux: 96, ofs: 0x0303, name: "gettimeofday" },
+    Row { linux: 158, ofs: 0x0903, name: "arch_prctl" },
     Row { linux: 186, ofs: 0x0006, name: "gettid" },
+    Row { linux: 218, ofs: 0x0904, name: "set_tid_address" },
+    Row { linux: 387, ofs: 0x0905, name: "set_robust_list" },
     Row { linux: 228, ofs: 0x0303, name: "clock_gettime" },
     Row { linux: 231, ofs: 0x0001, name: "exit_group" },
 ];

@@ -69,6 +69,34 @@ prints the same value twice —
 Linux's getpid`. That pair of numbers is the whole value of the branch: with it, the second is
 a pid; without it, a Linux program cannot call `getpid` at all.
 
+### 3.2 The startup group
+
+Four calls now, of the six §3 lists: `brk`, `arch_prctl`, `set_tid_address`, `set_robust_list`.
+They are the ones `_start` makes before it calls `main`, which is why they came first.
+
+- `brk` answers where the heap ends, rounds a request up to a page, grows through the space and
+  shrinks through it, and answers the **old** break when it cannot serve the request — Linux's
+  rule, and what makes a program's retry meaningful. The break starts at the end of the last
+  region the image occupies, because a constant would put it inside the image's own data
+  segment.
+- `arch_prctl` implements `ARCH_SET_FS` (0x1002) and `ARCH_GET_FS` (0x1003) and nothing else:
+  the first writes `IA32_FS_BASE` (0xC000_0100), which is where a long-mode thread pointer is
+  read from, and every other code is `-EINVAL` rather than a guess.
+- `set_tid_address` remembers the address a clearing futex writes to and answers with the
+  caller's tid.
+- `set_robust_list` remembers the list's head and refuses a length other than 24 — the length
+  is what the kernel would walk at thread exit, and a length it does not understand is one it
+  would walk wrongly.
+
+Breaks, recorded: removing the robust-list length check makes `set_robust_list(…, 16)` answer
+0 instead of `EINVAL`, and the boot's line changes from `and 11 for 16` to `and 0 for 16`.
+`arch_prctl`'s unlisted codes and `brk`'s unchanged-break rule are asserted in the same probe.
+
+What the boot cannot prove is what needs a space: the kernel's own context has **no regions**
+(measured, and the helpers that measured it were deleted once the number was recorded), so
+`brk`'s growth and the FS base's effect on a running thread belong to the user-mode tests.
+
+
 ## 4. Translation policy
 
 | Linux concept | Native operation |

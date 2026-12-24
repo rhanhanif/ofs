@@ -166,6 +166,15 @@ struct Process {
     /// (`specs/linux-abi.md` §3). It starts at the data segment's end and grows towards the
     /// stack, which is the only direction a heap has.
     brk: u64,
+    /// The three things `_start` sets up before it calls `main` (`specs/linux-abi.md` §3,
+    /// startup group): the thread-local base in `IA32_FS_BASE`, the address the kernel writes
+    /// when this thread exits, and the robust futex list's head. They are kept per process
+    /// because that is what a program expects of them, and the FS base is also written to the
+    /// MSR when the process is switched in.
+    fs_base: u64,
+    tid_address: u64,
+    robust_list: u64,
+    robust_length: u64,
     /// Which ABI this process speaks: 0 for this kernel's own numbers, 1 for Linux's
     /// (`specs/linux-abi.md` §2 rule 1 — one personality, for the process's lifetime, and only
     /// `execve` may change it).
@@ -192,6 +201,10 @@ impl Process {
         blocked_reported: false,
         app: 0,
         brk: 0,
+        fs_base: 0,
+        tid_address: 0,
+        robust_list: 0,
+        robust_length: 0,
         personality: 0,
     };
 }
@@ -1434,6 +1447,59 @@ pub fn handles() -> &'static mut [OpenFile; MAX_HANDLES] {
 }
 
 /// Which ABI the running process speaks (`specs/linux-abi.md` §2 rule 1).
+/// The startup group's three facts, read and written by the calls that own them.
+pub fn startup_state() -> (u64, u64, u64, u64) {
+    // SAFETY: single-threaded; `CURRENT` names a running context, and its group is in range.
+    unsafe {
+        let group = (*process(crate::cpu::percpu::current())).group as usize;
+        let slot = &*process(group);
+        (slot.fs_base, slot.tid_address, slot.robust_list, slot.robust_length)
+    }
+}
+
+pub fn set_fs_base(base: u64) {
+    // SAFETY: as above.
+    unsafe {
+        let group = (*process(crate::cpu::percpu::current())).group as usize;
+        (*process(group)).fs_base = base;
+    }
+    write_fs_base(base);
+}
+
+pub fn set_tid_address(address: u64) {
+    // SAFETY: as above.
+    unsafe {
+        let group = (*process(crate::cpu::percpu::current())).group as usize;
+        (*process(group)).tid_address = address;
+    }
+}
+
+pub fn set_robust_list(address: u64, length: u64) {
+    // SAFETY: as above.
+    unsafe {
+        let group = (*process(crate::cpu::percpu::current())).group as usize;
+        (*process(group)).robust_list = address;
+        (*process(group)).robust_length = length;
+    }
+}
+
+/// `IA32_FS_BASE`: the MSR a 64-bit program's thread pointer lives in.
+const IA32_FS_BASE: u32 = 0xC000_0100;
+
+fn write_fs_base(base: u64) {
+    // SAFETY: IA32_FS_BASE exists on every x86_64 processor, and writing it is what
+    // `ARCH_SET_FS` means. `wrmsr` needs the value split because that is the instruction's shape.
+    unsafe {
+        core::arch::asm!(
+            "wrmsr",
+            in("ecx") IA32_FS_BASE,
+            in("eax") base as u32,
+            in("edx") (base >> 32) as u32,
+            options(nostack)
+        );
+    }
+}
+
 /// Where the running process's heap ends, or the data segment's end when it has never grown.
 pub fn current_brk() -> u64 {
     // SAFETY: single-threaded; `CURRENT` names a running context, and its group is in range.
@@ -2452,6 +2518,19 @@ pub fn fault_current(vector: u64) -> ! {
 /// A thread is not a process: `proc_getpid` in a thread answers with the pid the
 /// leader was given, which is also the number a log line from a thread is prefixed
 /// with (`specs/threads.md` T3).
+/// The tid of the running context, which is the caller's own identifier and not the process's.
+pub fn current_tid() -> u64 {
+    // SAFETY: single-threaded, and the running context is in range.
+    unsafe {
+        let context = &*process(crate::cpu::percpu::current());
+        if context.tid != 0 {
+            context.tid
+        } else {
+            (*process(context.group as usize)).tid
+        }
+    }
+}
+
 pub fn current_pid() -> u64 {
     // SAFETY: single-threaded, and the group of the running context is in range.
     unsafe {

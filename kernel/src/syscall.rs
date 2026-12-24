@@ -62,6 +62,12 @@ const SYS_SYS_UNAME: u64 = 0x0901;
 /// `sys_brk(request)`: the program break, which is where the heap ends
 /// (`specs/linux-abi.md` §3, the startup group).
 const SYS_SYS_BRK: u64 = 0x0902;
+/// `sys_arch_prctl(code, addr)`: the thread pointer (`specs/linux-abi.md` §3, startup group).
+const SYS_SYS_ARCH_PRCTL: u64 = 0x0903;
+/// `sys_set_tid_address(ptr)`: where a clearing futex writes, and the answer is the tid.
+const SYS_SYS_SET_TID_ADDRESS: u64 = 0x0904;
+/// `sys_set_robust_list(ptr, len)`: the head of the robust futex list.
+const SYS_SYS_SET_ROBUST_LIST: u64 = 0x0905;
 
 // --- Error codes (specs/syscall-ofs.md §6) ---------------------------------
 //
@@ -455,6 +461,54 @@ fn sys_brk(request: u64) -> u64 {
     }
 }
 
+/// `arch_prctl`: only the two codes a 64-bit program's `_start` uses.
+///
+/// `ARCH_SET_FS` writes the thread pointer into `IA32_FS_BASE`, which is where a long-mode
+/// segment is read from; `ARCH_GET_FS` reads it back out. Every other code is `-EINVAL` rather
+/// than a guess, because a code this kernel does not implement is a promise it cannot keep.
+fn sys_arch_prctl(code: u64, address: u64) -> u64 {
+    const ARCH_SET_FS: u64 = 0x1002;
+    const ARCH_GET_FS: u64 = 0x1003;
+    match code {
+        ARCH_SET_FS => {
+            sched::set_fs_base(address);
+            0
+        }
+        ARCH_GET_FS => {
+            let (base, _, _, _) = sched::startup_state();
+            let Ok(destination) = user_bytes_mut(address, 8) else {
+                return EFAULT as u64;
+            };
+            destination.copy_from_slice(&base.to_le_bytes());
+            0
+        }
+        _ => EINVAL as u64,
+    }
+}
+
+/// `set_tid_address(ptr)`: remembered, and answered with the tid the caller is.
+///
+/// The pointer is where a `CLONE_CHILD_CLEARTID` futex is cleared when this thread ends, which
+/// is the teardown path's business; the call itself only has to keep the promise and say who the
+/// caller is.
+fn sys_set_tid_address(address: u64) -> u64 {
+    sched::set_tid_address(address);
+    sched::current_tid()
+}
+
+/// `set_robust_list(ptr, len)`: the robust futex list's head and its length.
+///
+/// A length other than the one this ABI defines is refused: the list is walked by the kernel at
+/// thread exit, and a length it does not understand is a length it would walk wrongly.
+fn sys_set_robust_list(address: u64, length: u64) -> u64 {
+    const ROBUST_LIST_SIZE: u64 = 24;
+    if length != ROBUST_LIST_SIZE {
+        return EINVAL as u64;
+    }
+    sched::set_robust_list(address, length);
+    0
+}
+
 fn log_write(level: u32, message: u64, length: u64) -> u64 {
     let Ok(bytes) = user_bytes(message, length) else {
         return EFAULT as u64;
@@ -839,13 +893,30 @@ pub fn linux_boot_test() -> bool {
     console::println("");
     let untouched = start == same && below == start;
 
+    // The rest of the startup group, asked the way `_start` asks: set the thread pointer and read
+    // it back, set the tid address (the answer is who you are), and set the robust list.
+    let tid = sys_set_tid_address(0x7000_0010);
+    let robust_ok = sys_set_robust_list(0x7000_0020, 24);
+    let robust_bad = sys_set_robust_list(0x7000_0020, 16);
+    let prctl_bad = sys_arch_prctl(0x2001, 0);
+    console::print("[ofs-kernel] linux: startup group says tid ");
+    console::print_dec(tid);
+    console::print(", robust-list ");
+    console::print_dec(robust_ok);
+    console::print(" for 24 bytes and ");
+    console::print_dec((robust_bad as i64).unsigned_abs());
+    console::print(" for 16, and arch_prctl of an unknown code ");
+    console::print_dec((prctl_bad as i64).unsigned_abs());
+    console::println("");
+    let startup_ok = robust_ok == 0 && robust_bad == EINVAL as u64 && prctl_bad == EINVAL as u64;
+
     // Not `linux != 0`: the boot's own context has no pid, so `getpid` answers zero here and a
     // real pid there. What is asserted is the difference the table makes -- undefined as this
     // kernel's number, answered as Linux's -- and the refusal of a number neither has.
     console::print("[ofs-kernel] linux: uname on a kernel pointer is refused with ");
     console::print_dec((refused_pointer as i64).unsigned_abs());
     console::println("");
-    refused == ENOSYS as u64 && plain != linux && refused_pointer == EFAULT as u64 && untouched
+    refused == ENOSYS as u64 && plain != linux && refused_pointer == EFAULT as u64 && untouched && startup_ok
 }
 
 /// The dispatch proper, called with the kernel lock held.
@@ -937,6 +1008,9 @@ fn dispatch_number(args: &SyscallArgs, number: u64) -> u64 {
         SYS_LOG_WRITE => log_write(args.a1 as u32, args.a2, args.a3),
         SYS_SYS_UNAME => sys_uname(args.a1),
         SYS_SYS_BRK => sys_brk(args.a1),
+        SYS_SYS_ARCH_PRCTL => sys_arch_prctl(args.a1, args.a2),
+        SYS_SYS_SET_TID_ADDRESS => sys_set_tid_address(args.a1),
+        SYS_SYS_SET_ROBUST_LIST => sys_set_robust_list(args.a1, args.a2),
         _ => ENOSYS as u64,
     }
 }
