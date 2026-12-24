@@ -87,18 +87,23 @@ derived from its content, so an object that is already there is never written tw
 An object is named `obj-<32 hex>` — the first sixteen bytes of BLAKE3 over the file's bytes,
 in lowercase hex — and install does this:
 
-1. resolve `/system`, making it with one directory commit if it is not there;
+1. resolve `/system/store`, making `/system` and then `store` with one directory commit each if
+   they are not there;
 2. hash the payload file;
-3. look `obj-<hash>` up inside `/system`;
+3. look `obj-<hash>` up inside `/system/store`;
 4. if it is there, **reuse** it: nothing is written, and the install says so;
 5. if it is not, write it in the same transaction as everything else, so the generation that
    names it names it once.
 
 The directory is the part of §2 that this filesystem could not reach before: a store needs
 somewhere to hang, and `/system` is a directory inode with a dirent of type 2 in the root,
-which `commit::create_dir` writes. What is still missing is the two-level fan-out of §2
-(`<hh>/<blake3>`), the profile (`g<N>`, `current`) and the refcount the GC will need — a flat
-`/system` holds the objects of a handful of packages and would not hold thousands.
+which `commit::create_dir` writes. The profile lives beside the objects, in the same directory
+and the same transaction, so a generation that has a profile has the objects it names.
+
+What is still missing from §2 is the two-level fan-out (`<hh>/<blake3>`) and the refcount the GC
+will need. The fan-out is for a filesystem with thousands of objects — with a handful, the level
+that matters is the one that makes the path the documented one, and 256 directories is a
+question to answer when the first profile holds that many packages.
 
 
 ### 4.2 Update

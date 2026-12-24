@@ -1308,22 +1308,22 @@ check_kernel() {
     check_marker "$log" "[ofs-kernel] pkg: the payload's hello.txt is 21 bytes: \"Hello from a package.\"" || fail=1
     # specs/pkg-ofs.md §8.3 and the acceptance line's "install, reboot, still present": the
     # payload is written through the commit path, and then read back through the read path.
-    check_marker "$log" "[ofs-kernel] pkg: installed 3 files in one generation, at generation 8, 0 object(s) were already there" || fail=1
+    check_marker "$log" "[ofs-kernel] pkg: installed 3 files in one generation, at generation 9, 0 object(s) were already there" || fail=1
     # §3.1: the profile is the generation's manifest, written in the same transaction as the
     # objects it names, and read back by name through the read path.
-    check_marker "$log" "[ofs-kernel] pkg: /system/profile-8 is 135 bytes of manifest" || fail=1
+    check_marker "$log" "[ofs-kernel] pkg: /system/store/profile-9 is 135 bytes of manifest" || fail=1
     # §4.4: a rollback needs the previous generation's package set, and the cheapest honest way
     # to say "the same packages" is the array's bytes verbatim -- re-encoding could differ in
     # key order, and canonical form is the one thing the profile may not differ in.
     check_marker "$log" "[ofs-kernel] pkg: its packages array is 78 bytes" || fail=1
     # The cross-implementation check this format owed: the host's `mkpkg.py` builds the same
     # canonical map for the same inputs, and the two hash to the same eight bytes.
-    check_marker "$log" "[ofs-kernel] pkg: its bytes hash to 1d02b569d4f4dc77" || fail=1
+    check_marker "$log" "[ofs-kernel] pkg: its bytes hash to 9291f8d75e931c42" || fail=1
     # docs/05-PACKAGES.md §2 and specs/sandbox.md §3: the app view exists, and its capability
     # list is readable -- a list nobody can find is a list that will not be enforced.
-    check_marker "$log" "[ofs-kernel] pkg: the app view for com.example.hello is in inode 11, 178 bytes of capabilities" || fail=1
+    check_marker "$log" "[ofs-kernel] pkg: the app view for com.example.hello is in inode 12, 178 bytes of capabilities" || fail=1
     check_marker "$log" "[ofs-kernel] pkg: /apps/com.example.hello/caps reads 178 bytes" || fail=1
-    check_marker "$log" "[ofs-kernel] pkg: the state directory for com.example.hello is inode 15" || fail=1
+    check_marker "$log" "[ofs-kernel] pkg: the state directory for com.example.hello is inode 16" || fail=1
     # The whole chain, with nobody handing a capability list over: the process is marked as the
     # application, `app_caps` reads that application's caps from the disk, and the object opens.
     # Then the mark is cleared and the same open is refused -- the property that makes the check
@@ -1340,11 +1340,11 @@ check_kernel() {
     check_marker "$log" "[ofs-kernel] sandbox: a caller with no capability is refused with 13" || fail=1
     # §4.4 at the package level: the new generation's package set is the previous one's,
     # copied byte for byte, and nothing is deleted.
-    check_marker "$log" "[ofs-kernel] pkg: rolled back to generation 9, carrying 78 bytes of package set" || fail=1
+    check_marker "$log" "[ofs-kernel] pkg: rolled back to generation 10, carrying 78 bytes of package set" || fail=1
     # The store is a directory, and the objects live inside it — `specs/generations.md` §2's
     # `/system/store/` as far as a flat-namespace filesystem can get, with the path resolving
     # through the directory the writer created.
-    check_marker "$log" "[ofs-kernel] pkg: /system/obj-efb4b67d6da198caee12da63663df078 reads \"Hello from a package.\" after the install" || fail=1
+    check_marker "$log" "[ofs-kernel] pkg: /system/store/obj-efb4b67d6da198caee12da63663df078 reads \"Hello from a package.\" after the install" || fail=1
     check_marker "$log" "[ofs-kernel] pkg: nothing to write, 2 object(s) were already there" || fail=1
     check_marker "$log" "[ofs-kernel] pkg: signed: flags 1, and this kernel does not verify signatures yet" || fail=1
     if ! grep -qE "^\[ofs-kernel\] ofsfs: the read path asked its questions in [0-9]+ us$" "$log"; then

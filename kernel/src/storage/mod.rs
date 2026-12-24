@@ -699,6 +699,27 @@ pub fn install_self_test() {
             (after, inode)
         }
     };
+    // `/system/store` is the directory `specs/generations.md` §2 names. The two-level fan-out
+    // under it is for a filesystem with thousands of objects; with two, the level that matters
+    // is the one that makes the path the documented one.
+    let (superblock, objects) = match ofsfs::read::Reader::new(&mut held, superblock)
+        .resolve("/system/store")
+    {
+        Ok(inode) => (superblock, inode.number),
+        Err(_) => {
+            let Ok((after, inode)) =
+                ofsfs::commit::create_dir(&mut held, &superblock, &mut space, store, b"store")
+            else {
+                console::println("[ofs-kernel] pkg: /system/store did not commit");
+                return;
+            };
+            // SAFETY: as above: one writer, under the kernel lock.
+            unsafe {
+                MOUNTED = Some((partition, after));
+            }
+            (after, inode)
+        }
+    };
     let mut reader = ofsfs::read::Reader::new(&mut held, superblock);
     console::print("[ofs-kernel] pkg: the store is inode ");
     console::print_dec(store);
@@ -708,7 +729,7 @@ pub fn install_self_test() {
             Ok(file) => {
                 let object = pkg::object_name(file.data);
                 let text = core::str::from_utf8(&object).unwrap_or("");
-                let path = ::alloc::format!("/system/{}", text);
+                let path = ::alloc::format!("/system/store/{}", text);
                 if reader.resolve(&path).is_ok() {
                     reused += 1;
                     continue;
@@ -753,7 +774,7 @@ pub fn install_self_test() {
     let Ok(mut space) = ofsfs::space::FreeSpace::read(&mut held, &superblock) else {
         return;
     };
-    match ofsfs::commit::create_in(&mut held, &superblock, &mut space, store, &borrowed) {
+    match ofsfs::commit::create_in(&mut held, &superblock, &mut space, objects, &borrowed) {
         Ok(after) => {
             // SAFETY: one writer, under the kernel lock, on the boot CPU's thread of control.
             unsafe {
@@ -772,7 +793,7 @@ pub fn install_self_test() {
             let mut reader = ofsfs::read::Reader::new(&mut held, after);
             let hello = pkg::object_name(b"Hello from a package.");
             let hello_text = core::str::from_utf8(&hello).unwrap_or("");
-            let hello_path = ::alloc::format!("/system/{}", hello_text);
+            let hello_path = ::alloc::format!("/system/store/{}", hello_text);
             match reader.resolve(&hello_path) {
                 Ok(inode) => match reader.read(&hello_path, &inode) {
                     Ok(contents) => {
@@ -793,7 +814,7 @@ pub fn install_self_test() {
             let mut packages_copy: ::alloc::vec::Vec<u8> = ::alloc::vec::Vec::new();
             let profile = pkg::profile_name(after.generation);
             let profile_text = core::str::from_utf8(&profile).unwrap_or("");
-            let profile_path = ::alloc::format!("/system/{}", profile_text);
+            let profile_path = ::alloc::format!("/system/store/{}", profile_text);
             match reader.resolve(&profile_path) {
                 Ok(inode) => {
                     console::print("[ofs-kernel] pkg: ");
@@ -839,7 +860,7 @@ pub fn install_self_test() {
                 match ofsfs::space::FreeSpace::read(&mut held, &after) {
                     Ok(mut space) => {
                         let one: [(&[u8], &[u8]); 1] = [(name.as_slice(), rolled.as_slice())];
-                        match ofsfs::commit::create_in(&mut held, &after, &mut space, store, &one) {
+                        match ofsfs::commit::create_in(&mut held, &after, &mut space, objects, &one) {
                             Ok(done) => {
                                 console::print("[ofs-kernel] pkg: rolled back to generation ");
                                 console::print_dec(done.generation);
@@ -858,7 +879,7 @@ pub fn install_self_test() {
             // its capabilities and a pointer to its objects. A symlink would be
             // `/apps/<id>/root`; this filesystem has no symlinks yet, so the pointer is a
             // file naming the directory, and `specs/pkg-ofs.md` §8.4 says so.
-            if let Some(done) = app_view(&mut held, after, store) {
+            if let Some(done) = app_view(&mut held, after) {
                 // SAFETY: one writer, under the kernel lock, on the boot CPU's thread of
                 // control. Without this the next self test builds on the generation before
                 // the app view and commits that number again, replacing it.
@@ -872,7 +893,7 @@ pub fn install_self_test() {
             // cleared and it is refused again -- the property that makes the check worth having.
             crate::sched::set_current_app(1);
             let mut handles = [crate::fs::OpenFile::EMPTY; 8];
-            match crate::fs::open(&mut handles, b"/disk/system/obj-efb4b67d6da198caee12da63663df078", crate::fs::O_RDONLY, 0) {
+            match crate::fs::open(&mut handles, b"/disk/system/store/obj-efb4b67d6da198caee12da63663df078", crate::fs::O_RDONLY, 0) {
                 Ok(handle) => {
                     console::println("[ofs-kernel] sandbox: an application opens its own object with its own caps");
                     let _ = crate::fs::close(&mut handles, handle);
@@ -884,7 +905,7 @@ pub fn install_self_test() {
                 }
             }
             crate::sched::set_current_app(0);
-            match crate::fs::open(&mut handles, b"/disk/system/obj-efb4b67d6da198caee12da63663df078", crate::fs::O_RDONLY, 0) {
+            match crate::fs::open(&mut handles, b"/disk/system/store/obj-efb4b67d6da198caee12da63663df078", crate::fs::O_RDONLY, 0) {
                 Ok(handle) => {
                     console::println("[ofs-kernel] sandbox: an ordinary program opened an object");
                     let _ = crate::fs::close(&mut handles, handle);
@@ -907,7 +928,7 @@ pub fn install_self_test() {
 /// and this filesystem has none, so the pointer is a file naming the store directory. The
 /// capabilities are `specs/sandbox.md` §3's default set — an application with an empty `caps`
 /// block gets its own directories and a window, and nothing else.
-fn app_view(device: &mut PartitionDevice<'_>, mut superblock: ofsfs::Superblock, store: u64)
+fn app_view(device: &mut PartitionDevice<'_>, mut superblock: ofsfs::Superblock)
     -> Option<ofsfs::Superblock> {
     use crate::console;
     let id = "com.example.hello";
@@ -951,7 +972,7 @@ fn app_view(device: &mut PartitionDevice<'_>, mut superblock: ofsfs::Superblock,
          cap.fs.read:/system/**\ncap.ipc.session\ncap.display.window\n",
         id
     );
-    let root = ::alloc::format!("{}/obj-efb4b67d6da198caee12da63663df078\n", store);
+    let root = ::alloc::format!("/system/store/obj-efb4b67d6da198caee12da63663df078\n");
     let files: [(&[u8], &[u8]); 2] = [
         (b"caps", caps.as_bytes()),
         (b"root", root.as_bytes()),
