@@ -3618,6 +3618,12 @@ pub fn scheduler_loop(is_ap: bool) {
         // pump, which writes to the console, and then a fresh decision.
         KERNEL_LOCK.leave();
 
+        // No context runs on this CPU now: drop the address space it last loaded,
+        // before its owner can end elsewhere and free it. Returning to the boot
+        // code must leave the kernel's tables active.
+        // SAFETY: interrupts are off and the kernel's tables map code and stack.
+        unsafe { paging::load_cr3(paging::kernel_pml4()) };
+
         // A scripted keystroke is offered before the decision to sleep: this is
         // the moment the machine has nothing to run, which is exactly when a test
         // waiting for input should be answered (`specs/resilience.md` R8).
