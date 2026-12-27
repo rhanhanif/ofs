@@ -47,6 +47,7 @@ mod panic;
 mod pipe;
 mod sched;
 mod serial;
+mod signal;
 mod storage;
 mod syscall;
 mod time;
@@ -746,6 +747,9 @@ pub extern "C" fn kmain(boot_info: *const BootInfo) -> ! {
     storage::pkg::boot_test();
     linux::boot_test();
     crate::syscall::linux_boot_test();
+    // The user-mode half: a Linux-personality program exercises descriptors, signals,
+    // fork/wait status words and fault-to-signal delivery from ring 3.
+    sched::linux_abi_self_test();
     storage::sandbox_test::boot_test();
     storage::install_self_test();
     // The same package again, in the same boot: every object is already there, so the second

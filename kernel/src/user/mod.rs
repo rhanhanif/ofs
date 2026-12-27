@@ -81,6 +81,9 @@ pub const STRESSCHILD_IMAGE: &[u8] =
 /// because the kernel's own test creates it (`specs/vma.md` §5).
 pub const VM_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vm.elf"));
 pub const VMCHILD_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vmchild.elf"));
+/// The Linux ABI test, created directly with the `LINUX` personality. Not in [`IMAGES`]:
+/// the kernel's own test runs it, and its syscalls are Linux's numbers.
+pub const LINUX_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/linux.elf"));
 
 /// How long the stress image was built to run, in seconds.
 ///

@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-const PROGRAMS: [&str; 19] = [
+const PROGRAMS: [&str; 20] = [
     "init",
     "rogue",
     "fork",
@@ -32,6 +32,7 @@ const PROGRAMS: [&str; 19] = [
     "stresschild",
     "vm",
     "vmchild",
+    "linux",
 ];
 
 fn run(program: &str, args: &[&str]) {

@@ -41,6 +41,7 @@ document changes first.
 | [`higher-half.md`](higher-half.md) | Kernel at `0xFFFF_FFFF_8000_0000`, no identity map | draft |
 | [`syscall-ofs.md`](syscall-ofs.md) | Native syscall numbering and conventions | draft |
 | [`linux-abi.md`](linux-abi.md) | Linux syscall coverage, personality rules, vDSO | draft |
+| [`signals.md`](signals.md) | Linux signal calls, frames, masks, delivery, fault signals, fork/exec inheritance | normative |
 | [`pkg-ofs.md`](pkg-ofs.md) | `.ofs` package container, manifest, signatures | draft |
 | [`sandbox.md`](sandbox.md) | Capability names, namespace behaviour, syscall filter | draft |
 | [`generations.md`](generations.md) | Store, profiles, garbage collection, rollback | draft |

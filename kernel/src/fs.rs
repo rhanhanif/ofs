@@ -126,10 +126,12 @@ pub struct OpenFile {
     /// `O_RDONLY`, `O_WRONLY` or `O_RDWR`, kept because the file's own flags say
     /// what the *entry* allows and this says what the *caller* asked for.
     access: u32,
+    /// `FD_CLOEXEC`: the handle is closed when the process replaces its image.
+    cloexec: bool,
 }
 
 impl OpenFile {
-    pub const EMPTY: Self = Self { object: Object::Free, offset: 0, access: 0 };
+    pub const EMPTY: Self = Self { object: Object::Free, offset: 0, access: 0, cloexec: false };
 
     pub fn is_open(&self) -> bool {
         self.object != Object::Free
@@ -443,6 +445,7 @@ pub fn open_as(
                     object: Object::Disk { inode, size },
                     offset: 0,
                     access,
+                    cloexec: false,
                 };
                 Ok((slot + 1) as u64)
             }
@@ -502,9 +505,98 @@ pub fn open_as(
         object: Object::File(index as u8),
         offset: 0,
         access,
+        cloexec: false,
     };
     // Handle 0 is never valid, so the first slot is handle 1 (`specs/ramfs.md` F5).
     Ok(slot as u64 + 1)
+}
+
+/// True when `handle` names an open slot — what `fcntl`'s two questions ask.
+pub fn valid(handles: &[OpenFile], handle: u64) -> bool {
+    slot_of(handles, handle).is_ok()
+}
+
+/// `fcntl` `F_GETFD`: 1 when the handle is close-on-exec, 0 when it is not.
+pub fn cloexec(handles: &[OpenFile], handle: u64) -> Result<bool, i64> {
+    Ok(handles[slot_of(handles, handle)?].cloexec)
+}
+
+/// `fcntl` `F_SETFD`: records `FD_CLOEXEC` (bit 0), which `exec` then honours.
+pub fn set_cloexec(handles: &mut [OpenFile], handle: u64, on: bool) -> Result<(), i64> {
+    let slot = slot_of(handles, handle)?;
+    handles[slot].cloexec = on;
+    Ok(())
+}
+
+/// Closes every handle marked close-on-exec, which is what `exec` does before the new image
+/// starts with the handles that did not ask to close.
+pub fn close_cloexec(handles: &mut [OpenFile]) {
+    for index in 0..handles.len() {
+        if handles[index].is_open() && handles[index].cloexec {
+            let _ = close(handles, index as u64 + 1);
+        }
+    }
+}
+
+/// Counts one more handle on a pipe end: a duplicate and a copy both hold the pipe open, and
+/// the last close is what turns the other end's block into end-of-file (`specs/pipe.md` P11).
+fn hold_pipe(object: Object) {
+    match object {
+        Object::PipeRead(id) => crate::pipe::add_reader(id),
+        Object::PipeWrite(id) => crate::pipe::add_writer(id),
+        _ => {}
+    }
+}
+
+/// `dup(old)`: the lowest free slot, pointing at the same object.
+///
+/// The offset is copied with the handle: in this kernel a handle owns its position, so two
+/// duplicates start at the same byte and then move independently. Linux's "same file
+/// description" sharing is a named deviation (`specs/linux-abi.md` §3.5) until offsets move out
+/// of the handle.
+pub fn dup(handles: &mut [OpenFile], old: u64) -> Result<u64, i64> {
+    let source = slot_of(handles, old)?;
+    let Some(slot) = handles.iter().position(|handle| !handle.is_open()) else {
+        return Err(ENOSPC);
+    };
+    handles[slot] = handles[source];
+    hold_pipe(handles[slot].object);
+    Ok(slot as u64 + 1)
+}
+
+/// `dup2(old, new)`: point `new`'s slot at what `old` holds, closing whatever was there.
+///
+/// The handle is an index and the table is the process's own, so a duplicate is a second index to
+/// the same object. `new == old` is the one no-op Linux allows, answered with `new` itself.
+pub fn dup2(handles: &mut [OpenFile], old: u64, new: u64) -> Result<u64, i64> {
+    if new == 0 || new > handles.len() as u64 {
+        return Err(EBADF);
+    }
+    if old == new {
+        let _ = slot_of(handles, old)?;
+        return Ok(new);
+    }
+    let source = slot_of(handles, old)?;
+    let target = (new - 1) as usize;
+    if handles[target].is_open() {
+        // Closing first, exactly as Linux does, so dup2 onto a busy slot is atomic in this
+        // single-threaded kernel: there is no moment where the old object is gone and the new
+        // one not yet placed.
+        let object = handles[target].object;
+        handles[target] = OpenFile::EMPTY;
+        match object {
+            Object::PipeRead(id) => {
+                let _ = crate::pipe::close(id, true);
+            }
+            Object::PipeWrite(id) => {
+                let _ = crate::pipe::close(id, false);
+            }
+            _ => {}
+        }
+    }
+    handles[target] = handles[source];
+    hold_pipe(handles[target].object);
+    Ok(new)
 }
 
 /// `file_close(handle)`.
@@ -548,11 +640,13 @@ pub fn pipe_pair(handles: &mut [OpenFile]) -> Result<(u64, u64), i64> {
         object: Object::PipeRead(id),
         offset: 0,
         access: O_RDONLY,
+        cloexec: false,
     };
     handles[slots[1]] = OpenFile {
         object: Object::PipeWrite(id),
         offset: 0,
         access: O_WRONLY,
+        cloexec: false,
     };
     // Handles are slots plus one, and 0 is never a handle (`specs/ramfs.md` F5).
     Ok((slots[0] as u64 + 1, slots[1] as u64 + 1))
@@ -696,7 +790,11 @@ pub fn write(handles: &mut [OpenFile], handle: u64, src: &[u8]) -> Result<u64, i
     if offset as usize > body.len() {
         body.resize(offset as usize, 0);
     }
-    body.resize(end, 0);
+    // A write replaces bytes at its window and leaves the rest of the file alone; only a
+    // write that reaches past the old end grows it (`specs/ramfs.md` F12).
+    if end > body.len() {
+        body.resize(end, 0);
+    }
     body[offset as usize..end].copy_from_slice(src);
     handles[slot].offset = end as u64;
     Ok(src.len() as u64)

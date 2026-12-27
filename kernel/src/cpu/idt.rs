@@ -740,6 +740,13 @@ fn dispatch_locked(frame: *mut InterruptFrame) -> u64 {
                 return next;
             }
         }
+        // A Linux process's pending signal is taken on the way out of an interrupt too, not
+        // only on the way out of a syscall (`specs/signals.md` F21). A handler entered here
+        // rewrites the frame in place, so the `iretq` below lands in it.
+        if f.cs & 3 == 3 {
+            // SAFETY: the stub built this frame on this CPU's kernel stack.
+            unsafe { crate::signal::deliver_on_interrupt(frame) };
+        }
         return here;
     }
 
@@ -753,6 +760,13 @@ fn dispatch_locked(frame: *mut InterruptFrame) -> u64 {
         // instruction that faulted runs again (`specs/cow.md` §3.3). Everything
         // the window cannot answer ends the process as any other fault does.
         if f.vector == 14 && crate::sched::serve_page_fault(f.error, read_cr2()) {
+            return here;
+        }
+        // `specs/signals.md` F24: for a Linux process a fault is a signal first, with the
+        // faulting linear address in `si_addr`. A caught handler runs in this frame; without
+        // one the ordinary fault path below ends the process.
+        // SAFETY: the stub built this frame on this CPU's kernel stack.
+        if unsafe { crate::signal::deliver_fault_signal(frame, read_cr2()) } {
             return here;
         }
         user_fault(f);

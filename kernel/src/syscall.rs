@@ -54,6 +54,14 @@ const SYS_SNAP_CREATE: u64 = 0x0120;
 const SYS_SNAP_ACTIVATE: u64 = 0x0121;
 const SYS_PIPE: u64 = 0x0204;
 const SYS_CLOCK_GET: u64 = 0x0303;
+/// `gettimeofday(tv, tz)`: Linux's call differs from `clock_get` in its argument order and in
+/// the second field's unit (microseconds vs nanoseconds), so it gets its own arm and shape.
+/// This is an internal OFS number in the Linux group (`0x091b`), not in the public OFS table.
+const SYS_GETTIMEOFDAY: u64 = 0x091b;
+/// The running context's own identifier (`specs/linux-abi.md` §3.5). Internal, like the
+/// Linux group it belongs to: this kernel's `gettid` is the tid of a thread, and `0x0006` in
+/// the public OFS table is `proc_spawn`.
+const SYS_GETTID: u64 = 0x091c;
 const SYS_TTY_READ: u64 = 0x0610;
 const SYS_TTY_WRITE: u64 = 0x0611;
 const SYS_LOG_WRITE: u64 = 0x0900;
@@ -79,6 +87,24 @@ const SYS_SYS_PWRITE64: u64 = 0x0914;
 /// this kernel's fork can honour.
 const SYS_SYS_GETPPID: u64 = 0x0906;
 const SYS_SYS_CLONE: u64 = 0x0907;
+/// `dup2(old, new)`, `fcntl` for the one command glibc's stdio asks, `readv`/`writev`: the calls
+/// every C program makes before `main` (`specs/linux-abi.md` §3).
+const SYS_SYS_DUP2: u64 = 0x0908;
+const SYS_SYS_FCNTL: u64 = 0x0909;
+const SYS_SYS_READV: u64 = 0x090a;
+const SYS_SYS_WRITEV: u64 = 0x090b;
+const SYS_SYS_DUP: u64 = 0x090c;
+/// The identity group: one user owns every process, so the four questions answer zero.
+const SYS_SYS_GETUID: u64 = 0x0917;
+const SYS_SYS_GETGID: u64 = 0x0918;
+const SYS_SYS_GETEUID: u64 = 0x0919;
+const SYS_SYS_GETEGID: u64 = 0x091a;
+/// The signal calls (`specs/signals.md`): actions and masks, return, and the two senders.
+const SYS_SYS_RT_SIGACTION: u64 = 0x090d;
+const SYS_SYS_RT_SIGPROCMASK: u64 = 0x090e;
+const SYS_SYS_RT_SIGRETURN: u64 = 0x090f;
+const SYS_SYS_KILL: u64 = 0x0915;
+const SYS_SYS_TGKILL: u64 = 0x0916;
 
 // --- Error codes (specs/syscall-ofs.md §6) ---------------------------------
 //
@@ -110,6 +136,7 @@ const ECHILD: i64 = -18;
 const PROT_READ: u64 = 1 << 0;
 const PROT_WRITE: u64 = 1 << 1;
 const PROT_EXEC: u64 = 1 << 2;
+const MAP_PRIVATE: u64 = 0x02;
 const MAP_FIXED: u64 = 0x10;
 const MAP_ANONYMOUS: u64 = 0x20;
 
@@ -126,6 +153,7 @@ const MAP_ANONYMOUS: u64 = 0x20;
 /// the second entry would overwrite the first and the first would return to the
 /// wrong stack (L17).
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct SyscallArgs {
     pub number: u64,
     pub a1: u64,
@@ -366,7 +394,7 @@ pub fn init_ap() {
 /// Both halves matter: the range must be below the user limit so it cannot name
 /// kernel memory, and every page it touches must actually be mapped for ring 3, so
 /// that a wild pointer is an error return instead of a page fault at ring 0.
-fn user_bytes(address: u64, length: u64) -> Result<&'static [u8], i64> {
+pub(crate) fn user_bytes(address: u64, length: u64) -> Result<&'static [u8], i64> {
     if length == 0 {
         return Ok(&[]);
     }
@@ -479,7 +507,7 @@ fn sys_brk(request: u64) -> u64 {
 /// child on the caller's own stack. A separate address space, a thread sharing one, a namespace —
 /// each is a promise this kernel cannot keep yet, so each is `-EINVAL` and said out loud instead of
 /// being trimmed away.
-fn sys_clone(flags: u64, stack: u64) -> u64 {
+fn sys_clone(flags: u64, stack: u64, caller: &SyscallArgs) -> u64 {
     const SIGCHLD: u64 = 17;
     if flags != 0 && flags != SIGCHLD {
         return EINVAL as u64;
@@ -487,32 +515,150 @@ fn sys_clone(flags: u64, stack: u64) -> u64 {
     if stack != 0 {
         return EINVAL as u64;
     }
-    let mut args = SyscallArgs {
-        number: SYS_PROC_FORK,
-        a1: 0,
-        a2: 0,
-        a3: 0,
-        a4: 0,
-        a5: 0,
-        a6: 0,
-        user_rip: 0,
-        user_rflags: 0,
-        rbx: 0,
-        rbp: 0,
-        r12: 0,
-        r13: 0,
-        r14: 0,
-        r15: 0,
-        user_rsp: 0,
-    };
-    let _ = &mut args;
-    sched::fork_current(&args)
+    // The child continues from the caller's own frame: its `%rip` is the instruction after
+    // `syscall` and its `%rsp` is the stack the caller used. Building a frame from zeroes here
+    // would return the child to address zero, which is a fault, not a fork.
+    sched::fork_current(caller)
 }
 
 /// `getppid` through the same dispatch a program reaches, so the probe and a syscall take one
 /// road and not two.
 fn sys_dispatch_getppid() -> u64 {
     sched::current_parent_pid()
+}
+
+/// `dup2(old, new)`: a second handle to the same object, which is what "same file description"
+/// means (`specs/linux-abi.md` §4: an fd is a handle).
+fn sys_dup2(old: u64, new: u64) -> u64 {
+    match fs::dup2(sched::handles(), old, new) {
+        Ok(handle) => handle,
+        Err(error) => error as u64,
+    }
+}
+
+/// `fcntl(fd, cmd, arg)`: the descriptor questions glibc's stdio asks before `main`.
+///
+/// `F_GETFD` (1) and `F_SETFD` (2) read and set `FD_CLOEXEC`; `F_DUPFD` (0) and
+/// `F_DUPFD_CLOEXEC` (1030) duplicate at or above `argument` — by duplicating into the lowest
+/// free slot and refusing a handle below the minimum, which is the same answer for the tables
+/// this kernel has. Any other command is `-EINVAL`: a command not implemented is a promise this
+/// kernel cannot keep.
+fn sys_fcntl(handle: u64, command: u64, argument: u64) -> u64 {
+    const F_DUPFD: u64 = 0;
+    const F_GETFD: u64 = 1;
+    const F_SETFD: u64 = 2;
+    const F_DUPFD_CLOEXEC: u64 = 1030;
+    match command {
+        F_GETFD => match fs::cloexec(sched::handles(), handle) {
+            Ok(true) => 1,
+            Ok(false) => 0,
+            Err(error) => error as u64,
+        },
+        F_SETFD => match fs::set_cloexec(sched::handles(), handle, argument & 1 != 0) {
+            Ok(()) => 0,
+            Err(error) => error as u64,
+        },
+        F_DUPFD | F_DUPFD_CLOEXEC => {
+            if !fs::valid(sched::handles(), handle) {
+                return fs::EBADF as u64;
+            }
+            let minimum = if argument == 0 { 1 } else { argument };
+            let duplicated = fs::dup(sched::handles(), handle);
+            match duplicated {
+                Ok(new) if new >= minimum => {
+                    if command == F_DUPFD_CLOEXEC {
+                        let _ = fs::set_cloexec(sched::handles(), new, true);
+                    }
+                    new
+                }
+                // The lowest free slot is below the caller's floor: put it back rather than
+                // hand a handle the caller said not to use.
+                Ok(new) => {
+                    let _ = fs::close(sched::handles(), new);
+                    EINVAL as u64
+                }
+                Err(error) => error as u64,
+            }
+        }
+        _ => EINVAL as u64,
+    }
+}
+/// Reads the caller's iovec array, checking the array itself the way one long buffer would be
+/// checked: a scatter list the kernel cannot read is refused whole, and the reason travels out
+/// (`EINVAL` for a count outside the range, `EFAULT` for an unreadable list).
+fn iovs(vectors: u64, count: u64) -> Result<alloc::vec::Vec<(u64, u64)>, i64> {
+    if count == 0 || count > 1024 {
+        return Err(EINVAL);
+    }
+    let bytes = user_bytes(vectors, count * 16)?;
+    let mut parts = alloc::vec::Vec::new();
+    for index in 0..count as usize {
+        let at = index * 16;
+        let mut base = [0u8; 8];
+        base.copy_from_slice(&bytes[at..at + 8]);
+        let mut length = [0u8; 8];
+        length.copy_from_slice(&bytes[at + 8..at + 16]);
+        parts.push((u64::from_le_bytes(base), u64::from_le_bytes(length)));
+    }
+    Ok(parts)
+}
+
+/// `readv(fd, iov, count)`: many buffers, one read.
+///
+/// The vectors are filled in order, so what a program sees in its buffers is what one long read
+/// would have left there; a short read ends the scatter, and the sum is what arrived.
+fn sys_readv(handle: u64, vectors: u64, count: u64) -> u64 {
+    let parts = match iovs(vectors, count) {
+        Ok(parts) => parts,
+        Err(error) => return error as u64,
+    };
+    let mut total = 0u64;
+    for (base, length) in parts.iter() {
+        if *length == 0 {
+            continue;
+        }
+        let moved = file_read(handle, *base, *length);
+        if moved > (i64::MAX as u64) {
+            return if total > 0 { total } else { moved };
+        }
+        total += moved;
+        if moved < *length {
+            break;
+        }
+    }
+    total
+}
+
+/// `writev(fd, iov, count)`: many buffers, one write, in the same order and with the same
+/// list check.
+fn sys_writev(handle: u64, vectors: u64, count: u64) -> u64 {
+    let parts = match iovs(vectors, count) {
+        Ok(parts) => parts,
+        Err(error) => return error as u64,
+    };
+    let mut total = 0u64;
+    for (base, length) in parts.iter() {
+        if *length == 0 {
+            continue;
+        }
+        let moved = file_write(handle, *base, *length);
+        if moved > (i64::MAX as u64) {
+            return if total > 0 { total } else { moved };
+        }
+        total += moved;
+        if moved < *length {
+            break;
+        }
+    }
+    total
+}
+
+/// `dup(fd)`: the lowest free handle naming the same object.
+fn sys_dup(old: u64) -> u64 {
+    match fs::dup(sched::handles(), old) {
+        Ok(handle) => handle,
+        Err(error) => error as u64,
+    }
 }
 
 /// `AT_FDCWD`: the one directory these calls accept, because the namespace has one root.
@@ -757,9 +903,11 @@ fn check_status_pointer(address: u64) -> Result<(), i64> {
 /// the child is still alive, so the caller gives up the CPU and is resumed here
 /// when the child ends (`specs/process-lifecycle.md` L8–L13).
 fn proc_wait(pid: u64, status: u64, flags: u64) -> u64 {
-    // A negative pid is reserved for the `wait4`-style group selectors that do
-    // not exist yet; rejecting it beats pretending to understand it.
-    if flags != 0 || (pid as i64) < 0 {
+    // `WNOHANG` is Linux's 1: report a child that has not ended instead of waiting for it.
+    // A negative pid is reserved for the `wait4`-style group selectors that do not
+    // exist yet; rejecting it beats pretending to understand it.
+    const WNOHANG: u64 = 1;
+    if flags & !WNOHANG != 0 || (pid as i64) < 0 {
         return EINVAL as u64;
     }
     if status != 0 {
@@ -772,7 +920,17 @@ fn proc_wait(pid: u64, status: u64, flags: u64) -> u64 {
     loop {
         if let Some(child) = sched::collect_child(pid, me) {
             if status != 0 {
-                let encoded = if child.faulted {
+                let encoded = if sched::current_personality() == PERSONALITY_LINUX {
+                    // Linux's wait word: a signalled child carries the signal in the low seven
+                    // bits, an exited child carries the status in bits 8..15. The values this
+                    // kernel stores are 128+signum (or a fault vector) with `faulted` set, so
+                    // the low bits are the signal in both cases.
+                    if child.faulted {
+                        (child.value & 0x7f) as u32
+                    } else {
+                        ((child.value & 0xff) << 8) as u32
+                    }
+                } else if child.faulted {
                     // The high bit is clear for a process that chose to end, so
                     // "the program said 0x42" and "the CPU stopped it at vector
                     // 13" cannot be confused (`specs/process-lifecycle.md` §5).
@@ -788,6 +946,9 @@ fn proc_wait(pid: u64, status: u64, flags: u64) -> u64 {
         }
         if !sched::has_child(pid, me) {
             return ECHILD as u64;
+        }
+        if flags & WNOHANG != 0 {
+            return 0;
         }
         sched::block_until(sched::WaitFor::Child(pid));
     }
@@ -972,7 +1133,7 @@ fn read_thread_request(request: u64) -> Result<[u64; 4], i64> {
 /// A syscall number the kernel does not have returns `-ENOSYS`; it is not an
 /// exception, and a program discovering what the kernel can do is normal.
 #[no_mangle]
-pub extern "C" fn ofs_syscall_dispatch(args: *const SyscallArgs) -> u64 {
+pub extern "C" fn ofs_syscall_dispatch(args: *mut SyscallArgs) -> u64 {
     // Taken here and released on the way out, with every context switch inside
     // releasing it in between (`specs/smp.md` M5, M8).
     let lock = &crate::cpu::percpu::KERNEL_LOCK;
@@ -990,7 +1151,7 @@ pub extern "C" fn ofs_syscall_dispatch(args: *const SyscallArgs) -> u64 {
 pub fn linux_boot_test() -> bool {
     use crate::console;
 
-    let args = SyscallArgs {
+    let mut args = SyscallArgs {
         number: 39,
         a1: 0,
         a2: 0,
@@ -1010,9 +1171,9 @@ pub fn linux_boot_test() -> bool {
     };
 
     // As this kernel's ABI, 39 is a number nothing defines; as Linux's it is `getpid`.
-    let plain = dispatch_number(&args, args.number);
+    let plain = dispatch_number(&mut args, args.number);
     crate::sched::set_current_personality(PERSONALITY_LINUX);
-    let linux = dispatch_locked(&args);
+    let linux = dispatch_locked(&mut args);
     console::print("[ofs-kernel] linux: number 39 is ");
     console::print_dec(plain);
     console::print(" in this kernel's table and ");
@@ -1020,8 +1181,8 @@ pub fn linux_boot_test() -> bool {
     console::println(" when it is Linux's getpid");
 
     // And a call the table does not have: refused through the same branch, once.
-    let missing = SyscallArgs { number: 334, ..args };
-    let refused = dispatch_locked(&missing);
+    let mut missing = SyscallArgs { number: 334, ..args };
+    let refused = dispatch_locked(&mut missing);
     crate::sched::set_current_personality(0);
     console::print("[ofs-kernel] linux: number 334 is refused with ");
     console::print_dec((refused as i64).unsigned_abs());
@@ -1111,8 +1272,8 @@ pub fn linux_boot_test() -> bool {
     // rejection of a flag this kernel cannot honour. `specs/linux-abi.md` §8 rule 3 demands the
     // rejection rather than an approximation, and the probe asks for it on purpose.
     let parent = sys_dispatch_getppid();
-    let refused_flags = sys_clone(0x0000_0100, 0); // CLONE_VM: a shared address space
-    let refused_stack = sys_clone(17, 0x7000_0000); // a new stack this kernel cannot build
+    let refused_flags = sys_clone(0x0000_0100, 0, &args); // CLONE_VM: a shared address space
+    let refused_stack = sys_clone(17, 0x7000_0000, &args); // a new stack this kernel cannot build
     console::print("[ofs-kernel] linux: getppid says ");
     console::print_dec(parent);
     console::print(", clone of CLONE_VM is refused with ");
@@ -1122,32 +1283,173 @@ pub fn linux_boot_test() -> bool {
     console::println("");
     let process_ok = refused_flags == EINVAL as u64 && refused_stack == EINVAL as u64;
 
+    // --- the Linux boundary: translated errors and the new call groups ------------
+    // The probes below go through `dispatch_locked` as a `LINUX` process would, so the
+    // numbers printed are the ones a program actually hears: Linux's errno numbers, not this
+    // kernel's. A kernel-side probe that called an arm directly would print the native error
+    // and the two would be indistinguishable from a broken translation.
+    crate::sched::set_current_personality(PERSONALITY_LINUX);
+    let err_close = kernel_call(3, 999, 0, 0, 0, 0, 0);
+    let err_dup = kernel_call(32, 999, 0, 0, 0, 0, 0);
+    let err_dup2 = kernel_call(33, 999, 2, 0, 0, 0, 0);
+    let err_fcntl = kernel_call(72, 0, 3, 0, 0, 0, 0);
+    let err_readv_size = kernel_call(19, 999, 0x7000_0000, 0, 0, 0, 0);
+    let err_readv_fault = kernel_call(19, 999, 0x7000_0000, 1, 0, 0, 0);
+    let err_kill_pid = kernel_call(62, 0, 10, 0, 0, 0, 0);
+    let err_kill_dead = kernel_call(62, 99_999, 0, 0, 0, 0, 0);
+    let err_kill_sig = kernel_call(62, 99_999, 65, 0, 0, 0, 0);
+    let err_tgkill_dead = kernel_call(234, 99_999, 99_999, 0, 0, 0, 0);
+    let err_action_kill = kernel_call(13, 9, 0, 0, 8, 0, 0);
+    let err_action_stop = kernel_call(13, 19, 0, 0, 8, 0, 0);
+    let err_action_size = kernel_call(13, 10, 0, 0, 4, 0, 0);
+    let err_action_old = kernel_call(13, 10, 0, 0x7000_0000, 8, 0, 0);
+    let err_mask_how = kernel_call(14, 3, 0, 0, 8, 0, 0);
+    let err_mask_size = kernel_call(14, 0, 0, 0, 4, 0, 0);
+    let uid = kernel_call(102, 0, 0, 0, 0, 0, 0);
+    let gid = kernel_call(104, 0, 0, 0, 0, 0, 0);
+    let euid = kernel_call(107, 0, 0, 0, 0, 0, 0);
+    let egid = kernel_call(108, 0, 0, 0, 0, 0, 0);
+    let yield_ok = kernel_call(24, 0, 0, 0, 0, 0, 0);
+    crate::sched::set_current_personality(0);
+
+    let negative = |value: u64| (value as i64).unsigned_abs();
+    console::print("[ofs-kernel] linux: through the table a bad close answers ");
+    console::print_dec(negative(err_close));
+    console::print(", dup ");
+    console::print_dec(negative(err_dup));
+    console::print(", dup2 ");
+    console::print_dec(negative(err_dup2));
+    console::print(", an unknown fcntl command ");
+    console::print_dec(negative(err_fcntl));
+    console::print(", a readv of no vectors ");
+    console::print_dec(negative(err_readv_size));
+    console::print(" and a readv list in kernel memory ");
+    console::print_dec(negative(err_readv_fault));
+    console::println("");
+    let errno_ok = err_close == (-9i64) as u64
+        && err_dup == (-9i64) as u64
+        && err_dup2 == (-9i64) as u64
+        && err_fcntl == (-22i64) as u64
+        && err_readv_size == (-22i64) as u64
+        && err_readv_fault == (-14i64) as u64;
+
+    console::print("[ofs-kernel] linux: kill and signals through the table answer ");
+    console::print_dec(negative(err_kill_pid));
+    console::print(", ");
+    console::print_dec(negative(err_kill_dead));
+    console::print(", ");
+    console::print_dec(negative(err_kill_sig));
+    console::print(", ");
+    console::print_dec(negative(err_tgkill_dead));
+    console::print(", ");
+    console::print_dec(negative(err_action_kill));
+    console::print(", ");
+    console::print_dec(negative(err_action_stop));
+    console::print(", ");
+    console::print_dec(negative(err_action_size));
+    console::print(", ");
+    console::print_dec(negative(err_action_old));
+    console::print(", ");
+    console::print_dec(negative(err_mask_how));
+    console::print(" and ");
+    console::print_dec(negative(err_mask_size));
+    console::println("");
+    let signal_calls_ok = err_kill_pid == (-22i64) as u64
+        && err_kill_dead == (-3i64) as u64
+        && err_kill_sig == (-22i64) as u64
+        && err_tgkill_dead == (-3i64) as u64
+        && err_action_kill == (-22i64) as u64
+        && err_action_stop == (-22i64) as u64
+        && err_action_size == (-22i64) as u64
+        && err_action_old == (-14i64) as u64
+        && err_mask_how == (-22i64) as u64
+        && err_mask_size == (-22i64) as u64;
+
+    console::print("[ofs-kernel] linux: uid, gid, euid, egid and sched_yield answer ");
+    console::print_dec(uid);
+    console::print(", ");
+    console::print_dec(gid);
+    console::print(", ");
+    console::print_dec(euid);
+    console::print(", ");
+    console::print_dec(egid);
+    console::print(" and ");
+    console::print_dec(yield_ok);
+    console::println("");
+    let identity_ok = uid == 0 && gid == 0 && euid == 0 && egid == 0 && yield_ok == 0;
+
     // Not `linux != 0`: the boot's own context has no pid, so `getpid` answers zero here and a
     // real pid there. What is asserted is the difference the table makes -- undefined as this
-    // kernel's number, answered as Linux's -- and the refusal of a number neither has.
+    // kernel's number, answered as Linux's -- and the refusal of a number neither has. The
+    // refusal is Linux's 38 because it came back through the translation (`linux::errno`).
     console::print("[ofs-kernel] linux: uname on a kernel pointer is refused with ");
     console::print_dec((refused_pointer as i64).unsigned_abs());
     console::println("");
-    refused == ENOSYS as u64 && plain != linux && refused_pointer == EFAULT as u64 && untouched && startup_ok && file_ok && process_ok
+    refused == ((-linux::errno(-ENOSYS)) as u64)
+        && plain != linux
+        && refused_pointer == EFAULT as u64
+        && untouched
+        && startup_ok
+        && file_ok
+        && process_ok
+        && errno_ok
+        && signal_calls_ok
+        && identity_ok
+}
+
+/// Builds a syscall frame the boot can ask the dispatcher a question with, as if the running
+/// context were the program in that frame. The caller sets the personality first.
+fn kernel_call(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> u64 {
+    let mut frame = SyscallArgs {
+        number,
+        a1,
+        a2,
+        a3,
+        a4,
+        a5,
+        a6,
+        user_rip: user::CODE_BASE,
+        user_rflags: 0x202,
+        rbx: 0,
+        rbp: 0,
+        r12: 0,
+        r13: 0,
+        r14: 0,
+        r15: 0,
+        user_rsp: 0,
+    };
+    dispatch_locked(&mut frame)
 }
 
 /// The dispatch proper, called with the kernel lock held.
-fn dispatch_locked(args: *const SyscallArgs) -> u64 {
-    // SAFETY: the caller built this frame on the kernel stack and passed its
-    // address; nothing else has a reference to it.
-    let args = unsafe { &*args };
+///
+/// The frame is mutable because a delivered signal rewrites it: a caught signal enters its
+/// handler with the interrupted registers saved in a frame on the user stack, and `rt_sigreturn`
+/// writes the saved registers back into this very frame before the stub restores them.
+fn dispatch_locked(args: *mut SyscallArgs) -> u64 {
+    // SAFETY: the caller built this frame on the kernel stack and passed its address; nothing
+    // else has a reference to it.
+    let number = unsafe { (*args).number };
     // A `LINUX` process writes Linux's numbers, and the translation is a table because those
     // numbers are not ordered by anything (`specs/linux-abi.md` §3). A number the table does
     // not have is `ENOSYS` and a line, once per process, so the coverage list grows from what
     // real programs ask for instead of from what a reader imagined.
     if sched::current_personality() == PERSONALITY_LINUX {
-        let Some(translated) = linux::translate(args.number) else {
-            note_missing_linux_call(args.number);
-            return ENOSYS as u64;
+        let Some(translated) = linux::translate(number) else {
+            note_missing_linux_call(number);
+            return linux::errno_result(ENOSYS as u64);
         };
-        return dispatch_number(args, translated);
+        let raw = dispatch_number(args, translated);
+        // `rt_sigreturn` puts the interrupted call's `%rax` back into the frame as part of
+        // restoring the context; that value is already a program value, not this kernel's errno.
+        let result = if translated == SYS_SYS_RT_SIGRETURN {
+            raw
+        } else {
+            linux::errno_result(raw)
+        };
+        return crate::signal::deliver_on_syscall_return(args, result);
     }
-    dispatch_number(args, args.number)
+    dispatch_number(args, number)
 }
 
 /// Says once, per process, which Linux call was missing.
@@ -1176,7 +1478,11 @@ fn note_missing_linux_call(number: u64) {
 /// A `LINUX` personality process writes Linux's numbers, so the number is translated first and
 /// then dispatched through the same arms: one implementation of every call, two tables of
 /// numbers (`specs/linux-abi.md` §3, §4).
-fn dispatch_number(args: &SyscallArgs, number: u64) -> u64 {
+fn dispatch_number(frame: *mut SyscallArgs, number: u64) -> u64 {
+    // SAFETY: the frame lives on the kernel stack for the duration of the call. It is copied so
+    // that no reference to it is held while a handler such as `rt_sigreturn` writes through the
+    // pointer; the copy is what the match arms read.
+    let args = unsafe { *frame };
     // `sysretq` puts %rcx back into RIP and does not check it. If the value is
     // outside the user window the CPU faults at CPL0, with the program's address in
     // %rcx — a user mistake turned into a kernel panic. The value is the address of
@@ -1191,7 +1497,7 @@ fn dispatch_number(args: &SyscallArgs, number: u64) -> u64 {
 
     match number {
         SYS_PROC_EXIT => sched::exit_current(args.a1, false),
-        SYS_PROC_FORK => sched::fork_current(args),
+        SYS_PROC_FORK => sched::fork_current(&args),
         SYS_PROC_EXEC => proc_exec(args.a1, args.a2, args.a3),
         SYS_PROC_WAIT => proc_wait(args.a1, args.a2, args.a3),
         SYS_PROC_GETPID => sched::current_pid(),
@@ -1215,6 +1521,8 @@ fn dispatch_number(args: &SyscallArgs, number: u64) -> u64 {
         SYS_SNAP_ACTIVATE => snap_activate(args.a1, args.a2),
         SYS_PIPE => pipe(args.a1),
         SYS_CLOCK_GET => clock_get(args.a1 as u32, args.a2),
+        SYS_GETTIMEOFDAY => gettimeofday(args.a1, args.a2),
+        SYS_GETTID => sched::current_tid(),
         SYS_TTY_READ => tty_read(args.a1, args.a2),
         SYS_TTY_WRITE => tty_write(args.a1, args.a2),
         SYS_LOG_WRITE => log_write(args.a1 as u32, args.a2, args.a3),
@@ -1229,7 +1537,23 @@ fn dispatch_number(args: &SyscallArgs, number: u64) -> u64 {
         SYS_SYS_PREAD64 => sys_pread64(args.a1, args.a2, args.a3, args.a4),
         SYS_SYS_PWRITE64 => sys_pwrite64(args.a1, args.a2, args.a3, args.a4),
         SYS_SYS_GETPPID => sched::current_parent_pid(),
-        SYS_SYS_CLONE => sys_clone(args.a1, args.a2),
+        SYS_SYS_CLONE => sys_clone(args.a1, args.a2, &args),
+        SYS_SYS_DUP2 => sys_dup2(args.a1, args.a2),
+        SYS_SYS_FCNTL => sys_fcntl(args.a1, args.a2, args.a3),
+        SYS_SYS_READV => sys_readv(args.a1, args.a2, args.a3),
+        SYS_SYS_WRITEV => sys_writev(args.a1, args.a2, args.a3),
+        SYS_SYS_DUP => sys_dup(args.a1),
+        SYS_SYS_GETUID => 0,
+        SYS_SYS_GETGID => 0,
+        SYS_SYS_GETEUID => 0,
+        SYS_SYS_GETEGID => 0,
+        SYS_SYS_RT_SIGACTION => crate::signal::rt_sigaction(args.a1, args.a2, args.a3, args.a4),
+        SYS_SYS_RT_SIGPROCMASK => {
+            crate::signal::rt_sigprocmask(args.a1, args.a2, args.a3, args.a4)
+        }
+        SYS_SYS_RT_SIGRETURN => crate::signal::rt_sigreturn(frame),
+        SYS_SYS_KILL => crate::signal::kill(args.a1, args.a2),
+        SYS_SYS_TGKILL => crate::signal::tgkill(args.a1, args.a2, args.a3),
         _ => ENOSYS as u64,
     }
 }
@@ -1244,7 +1568,9 @@ fn dispatch_number(args: &SyscallArgs, number: u64) -> u64 {
 fn mem_map(hint: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
     // A flag this kernel does not implement is a promise it cannot keep, and a
     // program that asked for it would rather be told than silently get less.
-    if flags & !(MAP_FIXED | MAP_ANONYMOUS) != 0 {
+    // `MAP_PRIVATE` is what every mapping here already is, so it is accepted; `MAP_SHARED`
+    // and the rest are not this kernel's to offer.
+    if flags & !(MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS) != 0 {
         return EINVAL;
     }
     // `PROT_NONE` is refused rather than approximated. A present page is readable
@@ -1262,7 +1588,10 @@ fn mem_map(hint: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64
     if flags & MAP_ANONYMOUS == 0 {
         return ENOSYS;
     }
-    if fd != 0 || off != 0 {
+    // Linux callers pass fd = -1 with `MAP_ANONYMOUS` (glibc does), and this kernel's own
+    // callers pass 0; both mean "no file". Any other descriptor or a non-zero offset asks
+    // for something else and is refused.
+    if (fd != 0 && fd != (-1i64 as u64)) || off != 0 {
         return EINVAL;
     }
     let write = prot & PROT_WRITE != 0;
@@ -1299,7 +1628,7 @@ fn map_errno(error: crate::mem::address_space::MapError) -> i64 {
 /// The same checks as `user_bytes`, with the writability this time: a read into a
 /// read-only page is a kernel page fault, so it has to be refused before the copy
 /// rather than after (`specs/ramfs.md` F11).
-fn user_bytes_mut(address: u64, length: u64) -> Result<&'static mut [u8], i64> {
+pub(crate) fn user_bytes_mut(address: u64, length: u64) -> Result<&'static mut [u8], i64> {
     if length == 0 {
         return Ok(&mut []);
     }
@@ -1445,6 +1774,42 @@ fn clock_get(clock: u32, out: u64) -> u64 {
     let nanos = ((millis % 1000) * 1_000_000) as i64;
     destination[0..8].copy_from_slice(&seconds.to_le_bytes());
     destination[8..16].copy_from_slice(&nanos.to_le_bytes());
+    0
+}
+
+/// `gettimeofday(struct timeval *tv, struct timezone *tz)`: the Linux call.
+///
+/// Same monotonic clock as `clock_gettime`, in Linux's `timeval` (seconds and microseconds).
+/// `tz` is legacy and ignored by Linux since 2.6; when non-null it is written as two zero
+/// 32-bit fields, which is a defined answer instead of a lie about an offset. Both pointers
+/// are proved before either is written, so a bad `tz` does not leave `tv` half-updated.
+fn gettimeofday(tv: u64, tz: u64) -> u64 {
+    let tv_out = if tv != 0 {
+        match user_bytes_mut(tv, 16) {
+            Ok(out) => Some(out),
+            Err(error) => return error as u64,
+        }
+    } else {
+        None
+    };
+    let tz_out = if tz != 0 {
+        match user_bytes_mut(tz, 8) {
+            Ok(out) => Some(out),
+            Err(error) => return error as u64,
+        }
+    } else {
+        None
+    };
+    if let Some(out) = tv_out {
+        let millis = crate::time::uptime_millis();
+        let seconds = (millis / 1000) as i64;
+        let micros = ((millis % 1000) * 1000) as i64;
+        out[0..8].copy_from_slice(&seconds.to_le_bytes());
+        out[8..16].copy_from_slice(&micros.to_le_bytes());
+    }
+    if let Some(out) = tz_out {
+        out.fill(0);
+    }
     0
 }
 

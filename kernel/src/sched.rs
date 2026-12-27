@@ -112,6 +112,22 @@ enum State {
     Zombie,
 }
 
+/// One signal's disposition, in the layout x86_64 Linux's `rt_sigaction` carries in its
+/// `struct sigaction` (`specs/signals.md` §3): the handler, the flags, the restorer trampoline
+/// the handler returns through, and the mask that joins the blocked set while it runs.
+#[derive(Clone, Copy)]
+pub struct SigAction {
+    pub handler: u64,
+    pub flags: u64,
+    pub restorer: u64,
+    pub mask: u64,
+}
+
+impl SigAction {
+    /// Linux's `SIG_DFL`: terminate, or ignore for the default-ignore signals.
+    pub const DEFAULT: Self = Self { handler: 0, flags: 0, restorer: 0, mask: 0 };
+}
+
 struct Process {
     state: State,
     /// The CPU running this context, or [`NONE_CPU`] when it is not running.
@@ -179,6 +195,15 @@ struct Process {
     /// (`specs/linux-abi.md` §2 rule 1 — one personality, for the process's lifetime, and only
     /// `execve` may change it).
     personality: u8,
+    /// Signal dispositions, indexed by signal number minus one (`specs/signals.md` §2).
+    sig_actions: [SigAction; 64],
+    /// Signals blocked for this context; per thread, like Linux's mask.
+    sig_mask: u64,
+    /// Signals pending for this context alone, which is what `tgkill` marks.
+    sig_pending: u64,
+    /// Signals pending for the whole process, which is what `kill` marks. Read through the
+    /// group leader, so every thread sees the same bit.
+    sig_group_pending: u64,
 }
 
 impl Process {
@@ -206,6 +231,10 @@ impl Process {
         robust_list: 0,
         robust_length: 0,
         personality: 0,
+        sig_actions: [SigAction::DEFAULT; 64],
+        sig_mask: 0,
+        sig_pending: 0,
+        sig_group_pending: 0,
     };
 }
 
@@ -614,13 +643,24 @@ fn entry_frame(top: u64, entry: u64, stack: u64, argument: u64) -> u64 {
 /// whose fields were still half written (`specs/smp.md` M4).
 pub fn create(image: &[u8], poison: bool) -> Option<u64> {
     KERNEL_LOCK.enter();
-    let created = create_locked(image, poison);
+    let created = create_locked(image, poison, 0);
+    KERNEL_LOCK.leave();
+    created
+}
+
+/// Creates a process that speaks Linux's numbers (`specs/linux-abi.md` §2).
+///
+/// A program that arrives through `exec` gets this personality from its path; a self test
+/// created directly by the kernel has no path to decide it, so the harness says so here.
+pub fn create_linux(image: &[u8], poison: bool) -> Option<u64> {
+    KERNEL_LOCK.enter();
+    let created = create_locked(image, poison, 1);
     KERNEL_LOCK.leave();
     created
 }
 
 /// [`create`], with the kernel lock already held.
-fn create_locked(image: &[u8], poison: bool) -> Option<u64> {
+fn create_locked(image: &[u8], poison: bool, personality: u8) -> Option<u64> {
     // Find a free slot. The scan is in table order, so slot reuse is predictable
     // and the self test can say which slot a pid landed in.
     let mut slot = None;
@@ -698,6 +738,22 @@ fn create_locked(image: &[u8], poison: bool) -> Option<u64> {
         process.rsp = rsp;
         process.handles = [OpenFile::EMPTY; MAX_HANDLES];
         process.blocked_reported = false;
+        // Every per-process fact is reset here, not only the fields a fresh slot happened to
+        // need: a slot reused after an `exec` or a Linux program once carried another
+        // process's break, thread pointer and disposition, and a new process that inherited
+        // them would be a process with somebody else's memory map.
+        process.user_rsp = 0;
+        process.app = 0;
+        process.brk = 0;
+        process.fs_base = 0;
+        process.tid_address = 0;
+        process.robust_list = 0;
+        process.robust_length = 0;
+        process.personality = personality;
+        process.sig_actions = [SigAction::DEFAULT; 64];
+        process.sig_mask = 0;
+        process.sig_pending = 0;
+        process.sig_group_pending = 0;
         process.space = Some(space);
     }
 
@@ -986,6 +1042,17 @@ impl Process {
         self.user_rsp = 0;
         self.handles = [OpenFile::EMPTY; MAX_HANDLES];
         self.blocked_reported = false;
+        self.app = 0;
+        self.brk = 0;
+        self.fs_base = 0;
+        self.tid_address = 0;
+        self.robust_list = 0;
+        self.robust_length = 0;
+        self.personality = 0;
+        self.sig_actions = [SigAction::DEFAULT; 64];
+        self.sig_mask = 0;
+        self.sig_pending = 0;
+        self.sig_group_pending = 0;
     }
 }
 
@@ -2102,6 +2169,16 @@ fn exec_replace(
         console::print_dec(envp.len() as u64);
         console::println("");
 
+        // `specs/signals.md` F26: caught dispositions are reset to default, ignored ones stay
+        // ignored, and the blocked mask survives the image. The close-on-exec handles close
+        // here, the only place that knows the image is being replaced.
+        for action in (*process(current)).sig_actions.iter_mut() {
+            if action.handler != 0 && action.handler != 1 {
+                *action = SigAction::DEFAULT;
+            }
+        }
+        crate::fs::close_cloexec(&mut (*process(current)).handles);
+
         // New space first, old space second (`E5`).
         space.activate();
         if let Some(old) = (*process(current)).space.replace(space) {
@@ -2238,12 +2315,25 @@ pub fn fork_current(args: &syscall::SyscallArgs) -> u64 {
         child.rsp = rsp;
         child.user_rsp = 0;
         child.blocked_reported = false;
+        child.app = (*process(current)).app;
+        child.brk = (*process(current)).brk;
+        child.fs_base = (*process(current)).fs_base;
+        child.tid_address = (*process(current)).tid_address;
+        child.robust_list = (*process(current)).robust_list;
+        child.robust_length = (*process(current)).robust_length;
         // L7a: the same entries at the same offsets, in the child's own table. The
         // body is shared, the position in it is not.
         child.handles = (*process(current)).handles;
         // A copied handle is one more holder: a pipe stays open until every copy
         // has closed or ended (`specs/pipe.md` P11).
         crate::fs::inherit_handles(&child.handles);
+        // `specs/signals.md` F25: dispositions and the blocked mask cross a fork; pending
+        // signals do not, because the child has not been sent anything yet.
+        child.sig_actions = (*process(current)).sig_actions;
+        child.sig_mask = (*process(current)).sig_mask;
+        child.sig_pending = 0;
+        child.sig_group_pending = 0;
+        child.personality = (*process(current)).personality;
         child.space = Some(space);
         FORKS += 1;
 
@@ -2553,6 +2643,146 @@ pub fn current_pid() -> u64 {
             (*process(context.group as usize)).pid
         }
     }
+}
+
+// --- Signal state (`specs/signals.md`) -------------------------------------
+//
+// The disposition table is per process (the group leader's), the blocked mask and the
+// thread-directed pending set are per context, and the process-directed pending set lives on
+// the leader where every thread reads it.
+
+/// The disposition of `signum`, 1..=64.
+pub fn sig_action(signum: u64) -> SigAction {
+    // SAFETY: single-threaded; the running context and its group are in range.
+    unsafe {
+        let group = (*process(crate::cpu::percpu::current())).group as usize;
+        (*process(group)).sig_actions[(signum - 1) as usize]
+    }
+}
+
+/// Replaces the disposition of `signum`, 1..=64.
+pub fn set_sig_action(signum: u64, action: SigAction) {
+    // SAFETY: as above.
+    unsafe {
+        let group = (*process(crate::cpu::percpu::current())).group as usize;
+        (*process(group)).sig_actions[(signum - 1) as usize] = action;
+    }
+}
+
+/// The blocked mask of the running context.
+pub fn current_sig_mask() -> u64 {
+    // SAFETY: single-threaded; the running context is in range.
+    unsafe { (*process(crate::cpu::percpu::current())).sig_mask }
+}
+
+/// Replaces the blocked mask of the running context.
+pub fn set_current_sig_mask(mask: u64) {
+    // SAFETY: as above.
+    unsafe {
+        (*process(crate::cpu::percpu::current())).sig_mask = mask;
+    }
+}
+
+/// Every signal pending for the running context: its own thread-directed bits and its process's.
+pub fn current_pending_signals() -> u64 {
+    // SAFETY: single-threaded; the running context and its group are in range.
+    unsafe {
+        let current = crate::cpu::percpu::current();
+        let context = &*process(current);
+        context.sig_pending | (*process(context.group as usize)).sig_group_pending
+    }
+}
+
+/// Clears `signum`'s bit from both pending sets the running context reads.
+pub fn clear_current_pending(signum: u64) {
+    // SAFETY: as above.
+    unsafe {
+        let current = crate::cpu::percpu::current();
+        let context = &mut *process(current);
+        let bit = 1u64 << (signum - 1);
+        context.sig_pending &= !bit;
+        let leader = &mut *process(context.group as usize);
+        leader.sig_group_pending &= !bit;
+    }
+}
+
+/// Marks `signum` pending on the running process's group: a process-directed signal.
+pub fn raise_current_group(signum: u64) {
+    // SAFETY: single-threaded; the running context and its group are in range.
+    unsafe {
+        let group = (*process(crate::cpu::percpu::current())).group as usize;
+        (*process(group)).sig_group_pending |= 1u64 << (signum - 1);
+    }
+}
+
+/// `kill(pid, sig)`: marks `signum` pending on the live process `pid`, or `Err(20)` (`ESRCH`).
+pub fn raise_pid(pid: u64, signum: u64) -> Result<(), i64> {
+    // SAFETY: single-threaded; every slot is in range.
+    unsafe {
+        for index in 0..MAX_PROCESSES {
+            let target = &mut *process(index);
+            if target.state == State::Free
+                || target.state == State::Dead
+                || target.pid == 0
+                || target.pid != pid
+            {
+                continue;
+            }
+            target.sig_group_pending |= 1u64 << (signum - 1);
+            return Ok(());
+        }
+    }
+    Err(20)
+}
+
+/// True when `pid` names a process that has not been reaped — what `kill(pid, 0)` asks.
+pub fn pid_exists(pid: u64) -> bool {
+    // SAFETY: single-threaded; every slot is in range.
+    unsafe {
+        (0..MAX_PROCESSES).any(|index| {
+            let target = &*process(index);
+            target.state != State::Free
+                && target.state != State::Dead
+                && target.pid != 0
+                && target.pid == pid
+        })
+    }
+}
+
+/// True when `tid` names a live context whose process is `tgid` — what `tgkill(tgid, tid, 0)`
+/// asks before a signal is sent.
+pub fn tid_owned_by(tgid: u64, tid: u64) -> bool {
+    // SAFETY: single-threaded; every slot is in range and a group names a leader slot.
+    unsafe {
+        (0..MAX_PROCESSES).any(|index| {
+            let target = &*process(index);
+            if target.state == State::Free || target.state == State::Dead || target.tid != tid {
+                return false;
+            }
+            (*process(target.group as usize)).pid == tgid
+        })
+    }
+}
+
+/// `tgkill(tgid, tid, sig)`: marks `signum` pending on the context `tid` of process `tgid`, or
+/// `Err(20)` (`ESRCH`) when no such context belongs to that process.
+pub fn raise_tid(tgid: u64, tid: u64, signum: u64) -> Result<(), i64> {
+    // SAFETY: single-threaded; every slot is in range and a group names a leader slot.
+    unsafe {
+        for index in 0..MAX_PROCESSES {
+            let target = &mut *process(index);
+            if target.state == State::Free || target.state == State::Dead || target.tid != tid {
+                continue;
+            }
+            let owner = (*process(target.group as usize)).pid;
+            if owner != tgid {
+                continue;
+            }
+            target.sig_pending |= 1u64 << (signum - 1);
+            return Ok(());
+        }
+    }
+    Err(20)
 }
 
 /// True when any context of the group led by `index` is running.
@@ -4300,6 +4530,74 @@ pub fn vm_self_test() {
     }
 
     console::println("[ofs-kernel] vm self test passed");
+}
+
+/// Runs the user-mode Linux ABI test (`user/linux.asm`) and checks its outcomes.
+///
+/// The program exits 0 on success, and its six children end with deterministic statuses:
+/// one terminated by SIGTERM (143, faulted), one caught-SIGSEGV child exiting 77, one
+/// uncaught-SIGSEGV child (139, faulted), one fork-inheritance child exiting 0, one
+/// bad-rt_sigreturn child (139, faulted), and one SIGKILL child (137, faulted).
+pub fn linux_abi_self_test() {
+    console::println("[ofs-kernel] linux: user-mode self test");
+
+    // SAFETY: single-threaded, and previous tests have finished.
+    unsafe {
+        OUTCOME_COUNT = 0;
+    }
+
+    if create_linux(user::LINUX_IMAGE, false).is_none() {
+        crate::panic::panic_now("cannot create the Linux ABI test process");
+    }
+    run();
+
+    let outcomes = outcomes();
+    for outcome in outcomes {
+        console::print("[ofs-kernel] linux: pid ");
+        console::print_dec(outcome.pid);
+        if outcome.faulted {
+            console::print(" faulted, value ");
+            console::print_dec(outcome.value);
+            console::println("");
+        } else {
+            console::print(" exited with status ");
+            console::print_dec(outcome.value);
+            console::println("");
+        }
+    }
+
+    let expected: [(u64, bool); 7] = [
+        (143, true),
+        (77, false),
+        (139, true),
+        (0, false),
+        (139, true),
+        (137, true),
+        (0, false),
+    ];
+    if outcomes.len() != expected.len() {
+        crate::panic::panic_now("the Linux ABI test produced the wrong number of outcomes");
+    }
+    for (index, outcome) in outcomes.iter().enumerate() {
+        let (value, faulted) = expected[index];
+        if outcome.value != value || outcome.faulted != faulted {
+            console::print("[ofs-kernel] linux: outcome ");
+            console::print_dec(index as u64);
+            console::print(" was ");
+            console::print_dec(outcome.value);
+            console::print(" faulted ");
+            console::print_dec(outcome.faulted as u64);
+            console::print(", expected ");
+            console::print_dec(value);
+            console::print(" faulted ");
+            console::print_dec(faulted as u64);
+            console::println("");
+            crate::panic::panic_now("the Linux ABI test reported a failed check");
+        }
+    }
+    console::print("[ofs-kernel] linux: user-mode self test passed: ");
+    console::print_dec(outcomes.len() as u64);
+    console::println(" processes ended as expected");
 }
 
 /// How many pages the last cow test shared, copied and filled.

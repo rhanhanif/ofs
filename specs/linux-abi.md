@@ -49,11 +49,19 @@ process to help identify missing coverage in real applications.
 
 ### 3.1 What this slice implements, and how the two tables fit together
 
-The table is in `kernel/src/linux.rs` and holds sixteen rows — the file and process groups
-this kernel already had, plus `gettimeofday`/`clock_gettime`, which share one call. A `LINUX`
-process's number is translated and then dispatched through the same arms every other call
-uses, so there is one implementation of each call and two tables of numbers (§4's "fd is a
-handle" is the same idea: the concept is translated, the implementation is not duplicated).
+The table is in `kernel/src/linux.rs` and holds forty-two rows: startup (`uname`, `brk`,
+`arch_prctl`, `set_tid_address`, `set_robust_list`), files (`openat`, `fstat`, `getdents64`,
+`pread64`, `pwrite64`, `readv`, `writev`), descriptors (`dup`, `dup2`, `fcntl`), process
+(`fork`, `clone`, `execve`, `exit`, `exit_group`, `wait4`, `getpid`, `gettid`, `getppid`),
+signals (`rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, `kill`, `tgkill`), clocks
+(`clock_gettime`, `gettimeofday`, the latter with its own internal row `0x091b` — earlier it
+was wrongly mapped onto `clock_get`'s argument shape), and the identity group (`getuid`,
+`getgid`, `geteuid`, `getegid`, `sched_yield`). The Linux-only calls live in internal
+numbers `0x0901..0x091c`; `0x0900` remains the public OFS `log_write`, and none of these
+internal numbers are in the public OFS table (`specs/syscall-ofs.md`). A `LINUX` process's
+number is translated and then dispatched through the same arms every other call uses, so
+there is one implementation of each call and two tables of numbers (§4's "fd is a handle"
+is the same idea: the concept is translated, the implementation is not duplicated).
 
 The personality is decided by `exec` from the image path: anything under `/system/lib/linux/`
 speaks Linux's numbers, everything else speaks this kernel's (`§2` rule 1, `§5`).
@@ -122,21 +130,59 @@ through Linux's offsets, and the pointer check, from the refusing side.
 
 ### 3.4 The process group, one call at a time
 
-`getppid` and `clone` are in the table; twenty-seven rows. `kill`, `tgkill`, `setpgid` and
-`setsid` are deliberately absent, because each needs something this kernel does not have yet
-(signals, process groups) and an unimplemented call is `ENOSYS` and a line, not a stub that
-answers zero.
+`getppid`, `clone`, `kill` and `tgkill` are in the table, which now holds forty-two rows.
+`setpgid` and `setsid` are deliberately absent, because they need process groups; `kill` and
+`tgkill` follow `specs/signals.md`.
 
 - `getppid` answers the parent of the running process, or 0 for one the kernel created.
 - `clone` accepts exactly the shape this kernel's `fork` can honour: `SIGCHLD` (17) or nothing at
-  all, the caller's own stack. Everything else — a shared address space, a separate one, a thread,
-  a namespace — is `-EINVAL` and named, which is §8 rule 3's demand that unknown flag bits be
-  rejected rather than approximated. `clone3` is absent entirely for the same reason: its
-  argument is a structure, and parsing one belongs to the slice that can.
+  all, stack = 0. Everything else — a shared address space, a separate one, a thread, a namespace,
+  a caller-supplied stack — is `-EINVAL`, which is §8 rule 3's demand that unknown flag bits be
+  rejected rather than approximated. The child continues from the caller's own frame (its `%rip`
+  is the instruction after `syscall`); an earlier version built the child frame from zeroes and
+  would have returned it to address 0. `clone3` is absent entirely.
+- `kill`, `tgkill`, `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn` are specified in
+  `specs/signals.md`, with fault-to-signal delivery and fork/exec inheritance.
 
 The boot's own table test had to move with it: number 56 was its "not implemented" example, and
 it is `clone` now, so the example became `clone3` (435). A test that asserted a number stays
 missing while the table grows would be a test that forbids the work it is testing.
+
+### 3.5 Descriptors, identity, errors and clocks
+
+- Descriptors: `dup`, `dup2`, `fcntl` (`F_GETFD`, `F_SETFD`, `F_DUPFD`, `F_DUPFD_CLOEXEC`).
+  A duplicate copies the handle's offset and access; because the offset lives in the handle
+  rather than a shared file description, two duplicates start at the same byte and then move
+  independently — a named deviation from Linux. `F_DUPFD` below the caller's floor returns
+  `-EINVAL` and leaves the slot closed; `exec` closes `FD_CLOEXEC` handles.
+- Identity: `getuid`, `getgid`, `geteuid`, `getegid` answer 0 (one user owns the machine in
+  this slice) and `sched_yield` answers 0.
+- `mmap`: accepts `MAP_PRIVATE` (anonymous mappings are private), `MAP_ANONYMOUS`,
+  `MAP_FIXED`, and `fd` 0 or -1 (glibc passes -1) with offset 0; `MAP_SHARED` and other flags
+  are `-EINVAL`.
+- Errors: a Linux-personality call's result is translated at the dispatch boundary by
+  `linux::errno` — 20 native magnitudes map to Linux numbers (`close` EBADF 3→9,
+  `EINVAL` 11→22, `EFAULT` 7→14, `ESRCH` 20→3, …). A value that is not a negative error in
+  `-1..=-4095` is a success and untouched. An error with no row answers `EIO` (5) and logs
+  `linux: native error N has no Linux row; answering EIO`; `rt_sigreturn`'s restored `rax` is
+  never translated.
+- `gettimeofday` uses the same monotonic clock as `clock_gettime` (seconds and microseconds),
+  writes a zeroed 8-byte `timezone` when non-null, and validates both pointers before writing.
+- A write to `/hello.txt` replaces only its window and never truncates the tail; the user-mode
+  test caught the earlier `Vec::resize` shrinking the file on a one-byte `pwrite64`.
+- `wait4` accepts `WNOHANG` (1); a Linux parent sees `value & 0x7f` for a signalled/faulted
+  child and `(value & 0xff) << 8` for an exited one (77 → 0x4D00), while the OFS status shape
+  is unchanged.
+
+### 3.6 Verification
+
+The kernel-context probe (`syscall.rs` `linux_boot_test`) checks 42 rows, the errno map
+(including the unknown-error line), and refusal answers reached through the table. The
+user-mode half is `user/linux.asm`, run as a Linux-personality process by
+`sched::linux_abi_self_test`: it opens `/motd` and `/hello.txt`, checks `fstat` offsets,
+`readv`/`writev`, `pread64`/`pwrite64`, `dup`/`dup2`/`fcntl`/close errors, `brk`, `mmap`,
+signals and fault delivery, and forks children whose wait statuses and outcomes are asserted
+by the harness (`specs/signals.md` §10).
 
 
 

@@ -1338,7 +1338,21 @@ check_kernel() {
     # specs/linux-abi.md §8 rule 3: `clone` rejects unknown flag bits rather than approximating
     # them. CLONE_VM promises a shared address space and a named stack promises a new one, and
     # neither is a promise this kernel can keep, so both are EINVAL and the boot says so.
-    check_marker "$log" "[ofs-kernel] linux: 27 calls are translated, and the rest answer ENOSYS" || fail=1
+    check_marker "$log" "[ofs-kernel] linux: 42 calls are translated, and the rest answer ENOSYS" || fail=1
+    # specs/linux-abi.md §2 rule 3: this kernel's error numbers are not Linux's. Every native
+    # error has a translated row, an error with no row is loud and answers EIO, and a success
+    # value is left alone.
+    check_marker "$log" "[ofs-kernel] linux: 20 native errors map to Linux numbers, an unknown one answers 5, and a success value is untouched" || fail=1
+    check_marker "$log" "[ofs-kernel] linux: native error 99 has no Linux row; answering EIO" || fail=1
+    # The probes above and below call the arms directly, so they see this kernel's numbers;
+    # these four go through the dispatcher as a LINUX process does and must see Linux's.
+    check_marker "$log" "[ofs-kernel] linux: through the table a bad close answers 9, dup 9, dup2 9, an unknown fcntl command 22, a readv of no vectors 22 and a readv list in kernel memory 14" || fail=1
+    # specs/signals.md §6: kill and tgkill refuse what they cannot name -- a pid of zero, a
+    # signal above 64, a dead pid, a tgid/tid pair that owns nothing -- and rt_sigaction
+    # refuses SIGKILL, SIGSTOP, a wrong sigsetsize, an unknown flag and an unwritable oldact.
+    check_marker "$log" "[ofs-kernel] linux: kill and signals through the table answer 22, 3, 22, 3, 22, 22, 22, 14, 22 and 22" || fail=1
+    # specs/linux-abi.md §3.5: the identity calls answer zero, the same as root in a namespace.
+    check_marker "$log" "[ofs-kernel] linux: uid, gid, euid, egid and sched_yield answer 0, 0, 0, 0 and 0" || fail=1
     check_marker "$log" "[ofs-kernel] linux: getppid says 0, clone of CLONE_VM is refused with 11 and a named stack with 11" || fail=1
     # specs/linux-abi.md §2 rule 4: sysname is Linux so software that parses it works, and the
     # release says OFS so a diagnostic does not pretend to be a distribution kernel.
@@ -1360,7 +1374,10 @@ check_kernel() {
     # of them.
     check_marker "$log" "[ofs-kernel] linux: number 39 is 18446744073709551600 in this kernel's table and 0 when it is Linux's getpid" || fail=1
     check_marker "$log" "[ofs-kernel] linux: pid 0 asked for an unimplemented call (334), which this kernel does not implement" || fail=1
-    check_marker "$log" "[ofs-kernel] linux: number 334 is refused with 16" || fail=1
+    check_marker "$log" "[ofs-kernel] linux: number 334 is refused with 38" || fail=1
+    # specs/signals.md §10: the user-mode half, run as a Linux-personality process. The
+    # harness asserts all seven process outcomes and panics before this line otherwise.
+    check_marker "$log" "[ofs-kernel] linux: user-mode self test passed: 7 processes ended as expected" || fail=1
     # specs/sandbox.md §2: the matcher that will enforce those capabilities, asked the two
     # questions a text prefix match gets wrong.
     check_marker "$log" "[ofs-kernel] sandbox: 6 capability questions answered as specified" || fail=1
