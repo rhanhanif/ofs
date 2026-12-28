@@ -44,7 +44,7 @@ command -v nasm >/dev/null || { echo "missing nasm"; exit 1; }
 
 echo "[1/3] building kernel"
 (cd "$ROOT/kernel" && cargo build --release --quiet)
-KERNEL="$ROOT/kernel/target/x86_64-unknown-none/release/ofs-kernel"
+KERNEL="${CARGO_TARGET_DIR:-$ROOT/kernel/target}/x86_64-unknown-none/release/ofs-kernel"
 [[ -f "$KERNEL" ]] || { echo "kernel binary not produced"; exit 1; }
 
 echo "[2/3] building the BIOS image"

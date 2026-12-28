@@ -22,8 +22,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="$ROOT/build/iso"
 ISO="$ROOT/build/ofs.iso"
 
-KERNEL="${KERNEL:-$ROOT/kernel/target/x86_64-unknown-none/release/ofs-kernel}"
-EFI_APP="${EFI_APP:-$ROOT/boot/uefi/target/x86_64-unknown-uefi/release/bootx64.efi}"
+KERNEL="${KERNEL:-${CARGO_TARGET_DIR:-$ROOT/kernel/target}/x86_64-unknown-none/release/ofs-kernel}"
+EFI_APP="${EFI_APP:-${CARGO_TARGET_DIR:-$ROOT/boot/uefi/target}/x86_64-unknown-uefi/release/bootx64.efi}"
 
 for tool in nasm xorriso mformat mcopy; do
     command -v "$tool" >/dev/null || { echo "missing $tool"; exit 1; }

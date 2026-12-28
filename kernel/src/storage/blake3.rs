@@ -259,7 +259,7 @@ pub fn truncated(input: &[u8]) -> [u8; 16] {
 pub fn self_test() {
     use crate::console;
 
-    let mut pattern = [0u8; 31744];
+    let mut pattern = alloc::vec![0u8; 31744];
     for (index, byte) in pattern.iter_mut().enumerate() {
         *byte = (index % 251) as u8;
     }

@@ -41,13 +41,13 @@ echo "[1/5] building bootloader"
 
 echo "[2/5] building kernel"
 (cd "$ROOT/kernel" && cargo build --release --quiet)
-KERNEL="$ROOT/kernel/target/x86_64-unknown-none/release/ofs-kernel"
+KERNEL="${CARGO_TARGET_DIR:-$ROOT/kernel/target}/x86_64-unknown-none/release/ofs-kernel"
 [[ -f "$KERNEL" ]] || { echo "kernel binary not produced"; exit 1; }
 
 echo "[3/5] preparing ESP"
 rm -rf "$OUT"
 mkdir -p "$ESP/EFI/BOOT" "$ESP/EFI/OFS"
-cp "$ROOT/boot/uefi/target/x86_64-unknown-uefi/release/bootx64.efi" "$ESP/EFI/BOOT/BOOTX64.EFI"
+cp "${CARGO_TARGET_DIR:-$ROOT/boot/uefi/target}/x86_64-unknown-uefi/release/bootx64.efi" "$ESP/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL" "$ESP/EFI/OFS/KERNEL.ELF"
 cp "$OVMF_VARS" "$OUT/OVMF_VARS.fd"
 
@@ -63,21 +63,35 @@ cat "$ESP/EFI/BOOT/BOOTX64.EFI" "$ESP/EFI/OFS/KERNEL.ELF" >/dev/null
 "$ROOT/scripts/mkdisk.py" --path "$DISK" >/dev/null
 
 echo "[4/5] booting QEMU (UEFI, headless)"
+QEMU_OVMF_CODE="$OVMF_CODE"
+QEMU_OVMF_VARS="$OUT/OVMF_VARS.fd"
+QEMU_ESP="$ESP"
+QEMU_DISK="$DISK"
+QEMU_LOG="$LOG"
+case "$(uname -s 2>/dev/null || echo unknown)" in
+    MINGW*|MSYS*|CYGWIN*)
+        QEMU_OVMF_CODE="$(cygpath -w "$OVMF_CODE")"
+        QEMU_OVMF_VARS="$(cygpath -w "$OUT/OVMF_VARS.fd")"
+        QEMU_ESP="$(cygpath -w "$ESP")"
+        QEMU_DISK="$(cygpath -w "$DISK")"
+        QEMU_LOG="$(cygpath -w "$LOG")"
+        ;;
+esac
 set +e
 timeout 60 qemu-system-x86_64 \
     -machine q35 \
     -smp 4 \
     -m 512 \
     -cpu qemu64 \
-    -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
-    -drive if=pflash,format=raw,file="$OUT/OVMF_VARS.fd" \
-    -drive format=raw,file=fat:rw:"$ESP" \
-    -drive format=raw,file="$DISK",if=none,id=disk0 \
+    -drive if=pflash,format=raw,readonly=on,file="$QEMU_OVMF_CODE" \
+    -drive if=pflash,format=raw,file="$QEMU_OVMF_VARS" \
+    -drive format=raw,file=fat:rw:"$QEMU_ESP" \
+    -drive format=raw,file="$QEMU_DISK",if=none,id=disk0 \
     -device virtio-blk-pci,drive=disk0,disable-legacy=on \
     -device isa-debug-exit,iobase=0x501,iosize=0x04 \
     -net none \
     -display none \
-    -serial "file:$LOG" \
+    -serial "file:$QEMU_LOG" \
     -no-reboot \
     >/dev/null 2>&1
 QEMU_STATUS=$?

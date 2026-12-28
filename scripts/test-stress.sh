@@ -48,13 +48,13 @@ echo "[1/4] building bootloader"
 
 echo "[2/4] building kernel with OFS_STRESS_SECONDS=$SECONDS_TARGET"
 (cd "$ROOT/kernel" && OFS_STRESS_SECONDS="$SECONDS_TARGET" cargo build --release --quiet)
-KERNEL="$ROOT/kernel/target/x86_64-unknown-none/release/ofs-kernel"
+KERNEL="${CARGO_TARGET_DIR:-$ROOT/kernel/target}/x86_64-unknown-none/release/ofs-kernel"
 [[ -f "$KERNEL" ]] || { echo "kernel binary not produced"; exit 1; }
 
 echo "[3/4] preparing ESP"
 rm -rf "$OUT"
 mkdir -p "$ESP/EFI/BOOT" "$ESP/EFI/OFS"
-cp "$ROOT/boot/uefi/target/x86_64-unknown-uefi/release/bootx64.efi" "$ESP/EFI/BOOT/BOOTX64.EFI"
+cp "${CARGO_TARGET_DIR:-$ROOT/boot/uefi/target}/x86_64-unknown-uefi/release/bootx64.efi" "$ESP/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL" "$ESP/EFI/OFS/KERNEL.ELF"
 cp "$OVMF_VARS" "$OUT/OVMF_VARS.fd"
 

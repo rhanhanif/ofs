@@ -139,9 +139,9 @@ const BOOT_PD_HHDM_OFFSET: u64 = 6 * 4096;
 /// which is why the field has no readers.
 #[repr(align(16))]
 #[allow(dead_code)]
-struct BootStack([u8; 16 * 1024]);
+struct BootStack([u8; 64 * 1024]);
 #[no_mangle]
-static mut BOOT_STACK: BootStack = BootStack([0; 16 * 1024]);
+static mut BOOT_STACK: BootStack = BootStack([0; 64 * 1024]);
 
 global_asm!(
     r#"

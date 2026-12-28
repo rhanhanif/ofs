@@ -14,23 +14,36 @@
 
 ENTRY(_start)
 
+/*
+ * The two load segments are named explicitly so both GNU ld and LLD lay them out
+ * the same way: one RX segment for code and read-only data, one RW segment for
+ * writable data. Without PHDRS, LLD splits .text and .rodata into separate LOAD
+ * segments that share a 2 MiB slot but carry different permissions, which the
+ * kernel's loader rejects (it maps one 2 MiB slot with one permission set).
+ */
+PHDRS
+{
+    text PT_LOAD FLAGS(5); /* PF_R | PF_X */
+    data PT_LOAD FLAGS(6); /* PF_R | PF_W */
+}
+
 SECTIONS
 {
     . = 0x400000;
 
     .text : {
         *(.text*)
-    }
+    } :text
 
     .rodata : {
         *(.rodata*)
-    }
+    } :text
 
     . = 0x600000;
 
     .data : {
         *(.data*)
-    }
+    } :data
 
     /* The `.bss` starts a page above `.data`, at a fixed address, for two reasons.
      * A program's writable memory is what its segments declare, and nothing else:
@@ -44,7 +57,7 @@ SECTIONS
     .bss (NOLOAD) : {
         *(.bss*)
         *(COMMON)
-    }
+    } :data
 
     /DISCARD/ : {
         *(.comment)

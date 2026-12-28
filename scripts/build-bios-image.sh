@@ -17,7 +17,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="$ROOT/build/bios"
 
-KERNEL="${KERNEL:-$ROOT/kernel/target/x86_64-unknown-none/release/ofs-kernel}"
+KERNEL="${KERNEL:-${CARGO_TARGET_DIR:-$ROOT/kernel/target}/x86_64-unknown-none/release/ofs-kernel}"
 
 STAGE2_LBA=2
 STAGE2_SECTORS=32
